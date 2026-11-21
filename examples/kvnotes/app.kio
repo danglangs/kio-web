@@ -33,11 +33,7 @@ fn handle(r: web::Request, notes: Kv) -> web::Response {
 }
 
 fn note(id: Int, title: Str, body: Str) -> Json {
-    let mut o: Map<Str, Json> = Map::new();
-    o.insert("id", Json::Num(id));
-    o.insert("title", Json::Str(title));
-    o.insert("body", Json::Str(body));
-    Json::Obj(o)
+    Json::obj().with("id", Json::Num(id)).with("title", Json::Str(title)).with("body", Json::Str(body))
 }
 
 fn io_error() -> web::Response { api::error(500, "storage error") }

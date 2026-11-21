@@ -8,7 +8,7 @@ pub fn ingest(key: Hmac, db: Db, now_ms: Int, sig: Option<Str>, body: Bytes) -> 
         Ok(j) => j,
         Err(e) => return api::error(400, e),
     };
-    let Some(id) = api::str_field(j, "id") else { return api::error(400, "missing string field \"id\""); };
+    let Some(id) = j.get_str("id") else { return api::error(400, "missing string field \"id\""); };
     match store(db, id, text, now_ms) {
         Ok(true) => accepted("accepted"),
         Ok(false) => accepted("duplicate"),
@@ -17,9 +17,7 @@ pub fn ingest(key: Hmac, db: Db, now_ms: Int, sig: Option<Str>, body: Bytes) -> 
 }
 
 fn accepted(what: Str) -> web::Response {
-    let mut o: Map<Str, Json> = Map::new();
-    o.insert(what, Json::Bool(true));
-    api::json(if what == "accepted" { 202 } else { 200 }, Json::Obj(o))
+    api::json(if what == "accepted" { 202 } else { 200 }, Json::obj().with(what, Json::Bool(true)))
 }
 
 // Add the job: Ok(true) when new, Ok(false) when the id exists.
@@ -38,15 +36,7 @@ pub fn store(db: Db, id: Str, body: Str, now_ms: Int) -> Result<Bool, Str> {
 pub fn rows(db: Db) -> List<Str> {
     let found = db.query("SELECT id, body, state, attempts, received_ms FROM jobs ORDER BY rowid", []);
     let Ok(rs) = found else { return []; };
-    rs.map(|r| text_of(r[0]) + "|" + text_of(r[1]) + "|" + text_of(r[2]) + "|" + int_of(r[3]).to_str() + "|" + int_of(r[4]).to_str())
-}
-
-fn text_of(v: SqlValue) -> Str {
-    match v { SqlValue::Text(s) => s, _ => "" }
-}
-
-fn int_of(v: SqlValue) -> Int {
-    match v { SqlValue::Int(n) => n, _ => 0 }
+    rs.map(|r| r[0].as_str().unwrap_or("") + "|" + r[1].as_str().unwrap_or("") + "|" + r[2].as_str().unwrap_or("") + "|" + r[3].as_int().unwrap_or(0).to_str() + "|" + r[4].as_int().unwrap_or(0).to_str())
 }
 
 // ---- F1.2, the worker. Job states: pending | claimed | retry | done | dead.
@@ -79,7 +69,7 @@ pub fn try_claim(db: Db, id: Str, seen: Int, now: Int, lease_ms: Int, limit: Int
     let got = db.query("SELECT body FROM jobs WHERE id = ?", [SqlValue::Text(id)]);
     let Ok(rs) = got else { return None; };
     if rs.len() != 1 { return None; }
-    Some(Job { id: id, body: text_of(rs[0][0]), attempts: seen + 1 })
+    Some(Job { id: id, body: rs[0][0].as_str().unwrap_or(""), attempts: seen + 1 })
 }
 
 // The next due job, claimed. A claimed job whose lease expired at the limit is dead first.
@@ -90,7 +80,7 @@ pub fn claim(db: Db, now: Int, lease_ms: Int, limit: Int) -> Option<Job> {
         [SqlValue::Int(limit), SqlValue::Int(now), SqlValue::Int(now)]);
     let Ok(rs) = found else { return None; };
     for r in rs {
-        let got = try_claim(db, text_of(r[0]), int_of(r[1]), now, lease_ms, limit);
+        let got = try_claim(db, r[0].as_str().unwrap_or(""), r[1].as_int().unwrap_or(0), now, lease_ms, limit);
         if got.is_some() { return got; }
     }
     None
@@ -114,5 +104,5 @@ pub fn finish(db: Db, job: Job, ok: Bool, now: Int, limit: Int) -> Bool {
 pub fn jobs(db: Db) -> List<Str> {
     let found = db.query("SELECT id, state, attempts, lease, lease_until, next_ms FROM jobs ORDER BY rowid", []);
     let Ok(rs) = found else { return []; };
-    rs.map(|r| text_of(r[0]) + "|" + text_of(r[1]) + "|" + int_of(r[2]).to_str() + "|" + int_of(r[3]).to_str() + "|" + int_of(r[4]).to_str() + "|" + int_of(r[5]).to_str())
+    rs.map(|r| r[0].as_str().unwrap_or("") + "|" + r[1].as_str().unwrap_or("") + "|" + r[2].as_int().unwrap_or(0).to_str() + "|" + r[3].as_int().unwrap_or(0).to_str() + "|" + r[4].as_int().unwrap_or(0).to_str() + "|" + r[5].as_int().unwrap_or(0).to_str())
 }

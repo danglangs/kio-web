@@ -62,9 +62,7 @@ fn handle(r: web::Request, stripe: Hmac, now: Clock, db: Db) -> Answer {
 }
 
 fn received(key: Str) -> web::Response {
-    let mut o: Map<Str, Json> = Map::new();
-    o.insert(key, Json::Bool(true));
-    api::json(200, Json::Obj(o))
+    api::json(200, Json::obj().with(key, Json::Bool(true)))
 }
 
 fn receive(r: web::Request, stripe: Hmac, now: Clock, db: Db) -> Answer {
@@ -95,10 +93,8 @@ fn deliver(db: Db, slack: Http, id: Str, text: Str, attempts: Int) -> Str {
     let claimed = db.exec("UPDATE events SET attempts = attempts + 1 WHERE id = ? AND status = 'pending' AND attempts = ?",
         [SqlValue::Text(id), SqlValue::Int(attempts)]);
     let Ok(1) = claimed else { return "pending"; };
-    let mut o: Map<Str, Json> = Map::new();
-    o.insert("text", Json::Str(text));
     let sent = slack.send_all([HttpRequest { method: "POST", path: "/hook", headers: ["content-type: application/json"],
-        body: Json::Obj(o).to_json().to_bytes(), timeout_ms: 2000 }]);
+        body: Json::obj().with("text", Json::Str(text)).to_json().to_bytes(), timeout_ms: 2000 }]);
     let ok = match sent[0] {
         Ok(r) => r.status >= 200 && r.status < 300,
         Err(_) => false,
@@ -122,28 +118,20 @@ fn retry_pending(db: Db, slack: Http, log: Log, skip: Str) {
         [SqlValue::Int(MAX_ATTEMPTS), SqlValue::Text(skip), SqlValue::Int(RETRIES_PER_REQUEST)]);
     let rows = match found { Ok(r) => r, Err(_) => return };
     for row in rows {
-        let id = text_of(row[0]);
-        let outcome = deliver(db, slack, id, text_of(row[2]), int_of(row[3]));
+        let id = row[0].as_str().unwrap_or("");
+        let outcome = deliver(db, slack, id, row[2].as_str().unwrap_or(""), row[3].as_int().unwrap_or(0));
         if outcome == "notified" {
-            let _written = log.write(id + " " + text_of(row[1]) + " retried");
+            let _written = log.write(id + " " + row[1].as_str().unwrap_or("") + " retried");
         } else if outcome == "failed" {
-            let _written = log.write(id + " " + text_of(row[1]) + " failed");
+            let _written = log.write(id + " " + row[1].as_str().unwrap_or("") + " failed");
         }
     }
 }
 
-fn text_of(v: SqlValue) -> Str {
-    match v { SqlValue::Text(s) => s, _ => "" }
-}
-
-fn int_of(v: SqlValue) -> Int {
-    match v { SqlValue::Int(n) => n, _ => 0 }
-}
-
 // The event's id and type, and for the types that notify the chat, the message to send.
 fn parse_event(j: Json) -> Result<Ev, Str> {
-    let id = match api::str_field(j, "id") { Some(s) => s, None => return Err("missing string field \"id\"") };
-    let kind = match api::str_field(j, "type") { Some(s) => s, None => return Err("missing string field \"type\"") };
+    let id = match j.get_str("id") { Some(s) => s, None => return Err("missing string field \"id\"") };
+    let kind = match j.get_str("type") { Some(s) => s, None => return Err("missing string field \"type\"") };
     let text = message(kind, j)?;
     Ok(Ev { id: id, kind: kind, text: text })
 }
@@ -159,16 +147,16 @@ fn message(kind: Str, j: Json) -> Result<Str, Str> {
         Some(o) => o,
         None => return Err("missing object \"data.object\""),
     };
-    let cents = match api::int_field(o, "amount") {
+    let cents = match o.get_int("amount") {
         Some(c) => c,
         None => return Err("missing integer field \"amount\" in data.object"),
     };
     if cents < 0 { return Err("amount must not be negative"); }
-    let currency = match api::str_field(o, "currency") {
+    let currency = match o.get_str("currency") {
         Some(c) => c.to_uppercase(),
         None => return Err("missing string field \"currency\" in data.object"),
     };
-    let customer = match api::str_field(o, "customer") {
+    let customer = match o.get_str("customer") {
         Some(c) => c,
         None => return Err("missing string field \"customer\" in data.object"),
     };

@@ -23,18 +23,14 @@ api::count        : none
 api::error        : none
 api::first        : none
 api::flatten      : none
-api::int_field    : none
 api::int_param    : none
 api::json         : none
 api::page         : none
-api::str_field    : none
 api::str_fields   : none
 flow::accepted    : none
 flow::ingest      : key verify, db exec
-flow::int_of      : none
 flow::rows        : db query
 flow::store       : db exec
-flow::text_of     : none
 main              : req body header_names header_values method target, res send, key verify, now now_ms, db exec
 tests::body_of    : none
 tests::gen_body   : none
@@ -124,11 +120,11 @@ Every place kio made this harder than it should be, and what I did.
 4. **`:verify` and tests need two grants files.** A test cannot sign with the production grant, which is the point, but there is no way to say "this grant, but signing, for tests" in `app.grants`. Workaround: `test.grants` with the same key variable minus `:verify`, kept in sync by hand. The key also has to be in the environment for `kio test`.
 5. **"Answered after commit" cannot be tested in kio.** A test sees one connection and no clock between `exec` and the reply, so it can show the row exists when `ingest` returns, not that the 202 was sent after it. Workaround: `test.sh` reads the file with another process the moment the 202 arrives; the ordering itself is by construction (`main` sends after `ingest` returns, and `INSERT` is one autocommitted statement per the docs).
 6. **No `\u{..}` escape in `Str` literals** ("unknown escape `\u`", hint lists `\n \r \t \0 \" \\`). Workaround: literal UTF-8 characters in the source.
-7. **No JSON object literal or builder.** Building `{"id":..,"note":..}` is `Map::new()`, an `insert` per field, `Json::Obj(..).to_json()`: five lines for two fields (`accepted`, `gen_body`).
+7. **No JSON object literal or builder.** Building `{"id":..,"note":..}` is `Map::new()`, an `insert` per field, `Json::Obj(..).to_json()`: five lines for two fields (`accepted`, `gen_body`). **Resolved** by kio L31 (v0.1.8): `Json::obj().with("id", ..).with("note", ..)`.
 8. **`--listen` and `--db` in the grants file cannot be overridden on the command line** ("given in app.grants:6 and on the command line"). `test.sh` has to `grep -v` those lines out into a copy, as payhook's does, to pick a free port and a temp database.
 9. **Mutating one character of a `Str` means `slice` three ways** (`s.slice(0, i) + c + s.slice(i + 1, n)`), used to tamper a signature in the property. No `replace_at`.
 10. **A route with one fixed action is awkward in `web::dispatch`**: `enum Act { Ingest }` and `Some(_) =>` exist only to satisfy the generic router.
-11. **Formatting rows for comparison is `+` chains** (`text_of(r[0]) + "|" + ..`), since there is no `format!` and no way to compare `List<List<SqlValue>>` rows readably in `assert_eq` output except by joining them.
+11. **Formatting rows for comparison is `+` chains** (`r[0].as_str().unwrap_or("") + "|" + ..`), since there is no `format!` and no way to compare `List<List<SqlValue>>` rows readably in `assert_eq` output except by joining them.
 
 `kio check` errors hit: 1 (the `\u` escape, item 6; its hint was clear). Other stops were not check errors: `kio test` and `kio run` failing on a missing `web.kio` (item 2, my own `cd`/copy mistakes, the message said exactly what was missing) and the `--listen` given twice (item 8, clear hint). Nothing confused me; the first `kio check` of the whole program passed with no errors, and the first `kio test` run passed 8 of 8, so I verified the tests by mutation instead of trusting them.
 
@@ -162,11 +158,9 @@ flow::finish      : db exec
 flow::headers     : none
 flow::ingest      : key verify, db exec
 flow::init        : db exec
-flow::int_of      : none
 flow::jobs        : db query
 flow::rows        : db query
 flow::store       : db exec
-flow::text_of     : none
 flow::try_claim   : db exec query
 main              : db exec query, now now_ms, dest send POST
 tests::add        : db exec

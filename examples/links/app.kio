@@ -34,11 +34,8 @@ fn answer(res: web::Response) -> Answer { Answer { res: res, hit: None, made: No
 // POST {"event":"created","slug":..,"url":..} to `hook`. A failed post is logged and not retried:
 // the link exists either way.
 fn notify(hook: Http, log: Log, l: Link) {
-    let mut o: Map<Str, Json> = Map::new();
-    o.insert("event", Json::Str("created"));
-    o.insert("slug", Json::Str(l.slug));
-    o.insert("url", Json::Str(l.url));
-    if let Err(e) = http::json_request(hook, "POST", "/", Json::Obj(o)) {
+    let o = Json::obj().with("event", Json::Str("created")).with("slug", Json::Str(l.slug)).with("url", Json::Str(l.url));
+    if let Err(e) = http::json_request(hook, "POST", "/", o) {
         let _written = log.write("hook failed for " + l.slug + ": " + e);
     }
 }
@@ -119,18 +116,16 @@ fn hits_key(slug: Str) -> Str { "hits/" + slug }
 fn storage_error(_e: KvErr) -> web::Response { api::error(500, "storage error") }
 
 fn encode(l: Link) -> Bytes {
-    let mut o: Map<Str, Json> = Map::new();
-    o.insert("url", Json::Str(l.url));
-    o.insert("created_ms", Json::Num(l.created_ms));
-    if let Some(t) = l.ttl_s { o.insert("ttl_s", Json::Num(t)); }
-    Json::Obj(o).to_json().to_bytes()
+    let mut o = Json::obj().with("url", Json::Str(l.url)).with("created_ms", Json::Num(l.created_ms));
+    if let Some(t) = l.ttl_s { o = o.with("ttl_s", Json::Num(t)); }
+    o.to_json().to_bytes()
 }
 
 fn decode(b: Bytes) -> Option<Record> {
     let j = b.to_str().parse_json().ok()?;
-    let url = api::str_field(j, "url")?;
-    let created = match j.get("created_ms") { Some(Json::Num(n)) => n, _ => 0 };
-    let ttl: Option<Int> = match j.get("ttl_s") { Some(Json::Num(n)) => Some(n), _ => None };
+    let url = j.get_str("url")?;
+    let created = j.get_int("created_ms").unwrap_or(0);
+    let ttl = j.get_int("ttl_s");
     Some(Record { url: url, created_ms: created, ttl_s: ttl })
 }
 
@@ -204,7 +199,7 @@ fn follow(links: Kv, slug: Str, clock: Clock) -> Result<web::Response, web::Resp
 // POST /api/links
 fn create(r: web::Request, links: Kv, rng: Rng, clock: Clock, log: Log) -> Result<Link, web::Response> {
     let j = api::body(r)?;
-    let url = match api::str_field(j, "url") {
+    let url = match j.get_str("url") {
         Some(u) => u,
         None => return Err(api::error(400, "missing string field \"url\"")),
     };
@@ -272,12 +267,8 @@ fn list(r: web::Request, links: Kv) -> Result<web::Response, web::Response> {
     let p = api::page(by_hits(all_links(links)?), r)?;
     let mut items: List<Json> = [];
     for l in p.items { items.push(view(l)); }
-    let mut o: Map<Str, Json> = Map::new();
-    o.insert("items", Json::Arr(items));
-    o.insert("total", Json::Num(p.total));
-    o.insert("offset", Json::Num(p.offset));
-    o.insert("limit", Json::Num(p.limit));
-    Ok(api::json(200, Json::Obj(o)))
+    Ok(api::json(200, Json::obj().with("items", Json::Arr(items)).with("total", Json::Num(p.total))
+        .with("offset", Json::Num(p.offset)).with("limit", Json::Num(p.limit))))
 }
 
 // DELETE /api/links/<slug>: the record and its count.
@@ -311,14 +302,9 @@ fn home(links: Kv) -> Result<web::Response, web::Response> {
 
 // The JSON a client sees for a link.
 fn view(l: Link) -> Json {
-    let mut o: Map<Str, Json> = Map::new();
-    o.insert("slug", Json::Str(l.slug));
-    o.insert("url", Json::Str(l.url));
-    o.insert("hits", Json::Num(l.hits));
-    o.insert("short", Json::Str("/" + l.slug));
-    o.insert("created_ms", Json::Num(l.created_ms));
-    if let Some(t) = l.ttl_s { o.insert("ttl_s", Json::Num(t)); }
-    Json::Obj(o)
+    let o = Json::obj().with("slug", Json::Str(l.slug)).with("url", Json::Str(l.url)).with("hits", Json::Num(l.hits))
+        .with("short", Json::Str("/" + l.slug)).with("created_ms", Json::Num(l.created_ms));
+    match l.ttl_s { Some(t) => o.with("ttl_s", Json::Num(t)), None => o }
 }
 
 // ---- rules

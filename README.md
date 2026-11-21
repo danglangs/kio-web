@@ -26,7 +26,7 @@ main              : req body header_names header_values method target, res send,
 
 ## Use
 
-Write `mod web;` and list [web.kio](web.kio) in a `kio.deps` beside your app: a line `web  path/to/web.kio`, then `kio deps pin app.kio` adds its sha256, and kio refuses a web.kio that no longer matches (kio guide, Dependencies). Each example here ships one. Needs kio 0.1.2 or later (or kio built from main); with 0.1.1, copy the module beside your app instead.
+Write `mod web;` and list [web.kio](web.kio) in a `kio.deps` beside your app: a line `web  path/to/web.kio`, then `kio deps pin app.kio` adds its sha256, and kio refuses a web.kio that no longer matches (kio guide, Dependencies). Each example here ships one. Needs kio 0.1.8 or later (or kio built from main): api.kio and the examples use its `Json` and `SqlValue` built-ins.
 
 | Function | Does |
 |---|---|
@@ -85,13 +85,13 @@ let m = match web::dispatch_as(routes(), r, authorized(r, auth)) {
 // The "name" field of a JSON body, or "anonymous".
 fn name(body: Str) -> Str {
     match body.parse_json() {
-        Ok(j) => j.get("name").and_then(|n| n.as_str()).unwrap_or("anonymous"),
+        Ok(j) => j.get_str("name").unwrap_or("anonymous"),
         Err(_) => "anonymous",
     }
 }
 ```
 
-`s.parse_json()` gives `Result<Json, Str>`; `j.to_json()` gives compact text; `get`, `at`, `as_str`, `as_int`, `as_float`, `as_bool`, `as_list`, `as_map` return `Option`.
+`s.parse_json()` gives `Result<Json, Str>`; `j.to_json()` gives compact text; `get`, `at`, `as_str`, `as_int`, `as_float`, `as_bool`, `as_list`, `as_map` return `Option`, and `j.get_str(k)` (likewise `get_int`, `get_float`, `get_bool`, `get_list`) is `j.get(k).and_then(|x| x.as_str())`. `Json::obj().with("id", Json::Num(7))` builds an object.
 
 Migrating from json.kio (removed): delete `mod json;` and the copy of json.kio, then `json::parse(s)` is `s.parse_json()`, `json::encode(j)` is `j.to_json()`, `json::Json::X` is `Json::X`, `json::get(j, k)` is `j.get(k)`, and `json::as_str(x)` is `x.as_str()` (likewise the other accessors). Nesting limit is now 128 (was 64).
 
@@ -104,7 +104,6 @@ List [api.kio](api.kio) too and declare `mod web; mod api;`. It builds on web.ki
 | `json(status, j)` | respond with `Json` `j` encoded as `application/json` |
 | `error(status, msg)` | respond with `{"error": msg}` |
 | `body(r)` | the request body as `Ok(Json)`, or `Err(response)`, a 400 carrying the parse message |
-| `str_field(j, key)`, `int_field(j, key)` | an object field, if present with that type |
 | `int_param(s, what)` | `s` as `Ok(Int)`, or a 400 saying `what` must be an integer |
 | `first(xs)`, `flatten(opts)` | the first element; the present values of a `List<Option<T>>` |
 | `page(xs, r)` | `Ok(Page<T> { items, total, offset, limit })` from the query's `offset` (default 0) and `limit` (default 50, at most 500), or a 400 for a negative or non-integer value, a limit over 500, or a query that is not UTF-8 |
@@ -113,7 +112,7 @@ List [api.kio](api.kio) too and declare `mod web; mod api;`. It builds on web.ki
 ```rust
 fn create(r: web::Request) -> web::Response {
     let j = match api::body(r) { Ok(j) => j, Err(e) => return e };
-    match api::str_field(j, "title") {
+    match j.get_str("title") {
         Some(t) => api::json(201, Json::Str(t)),
         None => api::error(400, "missing string field \"title\""),
     }
@@ -156,14 +155,12 @@ List [http.kio](http.kio) in `kio.deps` and declare `mod http;` to call an API f
 mod http;
 
 fn main(api: Http) -> Result<Str, Str> {
-    let mut note: Map<Str, Json> = Map::new();
-    note.insert("title", Json::Str("from kio"));
-    let made = http::json_request(api, "POST", "/notes", Json::Obj(note))?;
-    let id = made.get("id").and_then(|j| j.as_int()).ok_or("no id in the response")?;
+    let made = http::json_request(api, "POST", "/notes", Json::obj().with("title", Json::Str("from kio")))?;
+    let id = made.get_int("id").ok_or("no id in the response")?;
     // Two reads at once; the results come back in list order.
     let both = api.send_all([http::json_req("GET", "/notes/" + id.to_str(), Json::Null, 2000), http::json_req("GET", "/notes", Json::Null, 2000)]);
     let one = http::json_response(both[0])?;
-    Ok(one.get("title").and_then(|j| j.as_str()).unwrap_or(""))
+    Ok(one.get_str("title").unwrap_or(""))
 }
 ```
 

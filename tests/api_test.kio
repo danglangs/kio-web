@@ -22,11 +22,11 @@ fn main() -> Int {
     if r.body.to_str() != "[1,null]" { return 5; }
     match api::body(req("{\"a\":\"x\",\"n\":7}")) {
         Ok(j) => {
-            if api::str_field(j, "a").unwrap_or("") != "x" { return 6; }
-            if api::int_field(j, "n").unwrap_or(0) != 7 { return 7; }
-            match api::str_field(j, "n") { Some(_) => { return 8; } None => {} }
-            match api::int_field(j, "a") { Some(_) => { return 9; } None => {} }
-            match api::str_field(j, "zz") { Some(_) => { return 10; } None => {} }
+            if j.get_str("a").unwrap_or("") != "x" { return 6; }
+            if j.get_int("n").unwrap_or(0) != 7 { return 7; }
+            match j.get_str("n") { Some(_) => { return 8; } None => {} }
+            match j.get_int("a") { Some(_) => { return 9; } None => {} }
+            match j.get_str("zz") { Some(_) => { return 10; } None => {} }
         }
         Err(_) => { return 11; }
     }
@@ -106,6 +106,19 @@ fn main() -> Int {
         Ok(p) => { if p.items.len() != 50 || p.total != 120 { return 46; } }
         Err(_) => { return 47; }
     }
+    // Json::obj().with(..) gives the same bytes as the Map + insert it replaced, keys in any order.
+    let mut m: Map<Str, Json> = Map::new();
+    m.insert("error", Json::Str("no \"x\"\n"));
+    if api::error(400, "no \"x\"\n").body.to_str() != Json::Obj(m).to_json() { return 48; }
+    let mut o: Map<Str, Json> = Map::new();
+    o.insert("url", Json::Str("u"));
+    o.insert("created_ms", Json::Num(5));
+    o.insert("ttl_s", Json::Num(9));
+    o.insert("a", Json::Null);
+    o.insert("url", Json::Str("v"));
+    let w = Json::obj().with("url", Json::Str("u")).with("created_ms", Json::Num(5)).with("ttl_s", Json::Num(9))
+        .with("a", Json::Null).with("url", Json::Str("v"));
+    if w.to_json() != Json::Obj(o).to_json() { return 49; }
     0
 }
 

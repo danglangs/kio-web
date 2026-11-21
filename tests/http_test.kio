@@ -9,9 +9,7 @@ fn main(api: Http) -> Int {
         Err(_) => { return 2; }
     }
     // A POST sends the JSON body with its content type; the server echoes both.
-    let mut o: Map<Str, Json> = Map::new();
-    o.insert("name", Json::Str("kio"));
-    match http::json_request(api, "POST", "/echo", Json::Obj(o)) {
+    match http::json_request(api, "POST", "/echo", Json::obj().with("name", Json::Str("kio"))) {
         Ok(j) => {
             if j.get("method").and_then(|m| m.as_str()).unwrap_or("") != "POST" { return 3; }
             if j.get("content_type").and_then(|m| m.as_str()).unwrap_or("") != "application/json" { return 4; }

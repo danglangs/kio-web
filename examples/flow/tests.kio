@@ -65,10 +65,7 @@ fn bad_signature_beats_bad_json(key: Hmac, db: Db) {
 struct Gen { slot: Int, note: Str }
 
 fn gen_body(g: Gen) -> Str {
-    let mut o: Map<Str, Json> = Map::new();
-    o.insert("id", Json::Str("evt_" + (((g.slot % 4) + 4) % 4).to_str()));
-    o.insert("note", Json::Str(g.note));
-    Json::Obj(o).to_json()
+    Json::obj().with("id", Json::Str("evt_" + (((g.slot % 4) + 4) % 4).to_str())).with("note", Json::Str(g.note)).to_json()
 }
 
 // (a) Replaying any sequence, repeats included, leaves the rows of applying each distinct id once.

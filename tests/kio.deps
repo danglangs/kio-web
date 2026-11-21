@@ -1,4 +1,4 @@
 # kio-web's library files this directory's programs load (kio.deps: kio guide, Dependencies)
 web  ../web.kio  sha256:a3e9ee9a82f8fd1da56a2ffbc62496316f64e42d090650bb51eff810c42a8c67
-api  ../api.kio  sha256:5f6ca38f4c7761739b2ef24b50ad56cfca6ca41ae539eb04a9ee6cb11081356b
+api  ../api.kio  sha256:a1cfa9ae53c285e2a20e12d8e1e1c65939b41ddd512fd8d8d7cb59bb30d80a5d
 http  ../http.kio  sha256:3d2808716e659ee0bd450d65078b28dacb2a82222faac0a5bc7262724aeb1123

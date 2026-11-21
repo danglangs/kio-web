@@ -7,9 +7,7 @@ pub fn json(status: Int, j: Json) -> web::Response {
 
 // Respond with `{"error": msg}`.
 pub fn error(status: Int, msg: Str) -> web::Response {
-    let mut o: Map<Str, Json> = Map::new();
-    o.insert("error", Json::Str(msg));
-    json(status, Json::Obj(o))
+    json(status, Json::obj().with("error", Json::Str(msg)))
 }
 
 // The request body as JSON, or a 400 response carrying the parse message.
@@ -20,21 +18,13 @@ pub fn body(r: web::Request) -> Result<Json, web::Response> {
     }
 }
 
-pub fn str_field(j: Json, key: Str) -> Option<Str> {
-    j.get(key)?.as_str()
-}
-
-pub fn int_field(j: Json, key: Str) -> Option<Int> {
-    j.get(key)?.as_int()
-}
-
 // The string fields `keys` of the request body, in that order, or a 400 response naming the
 // first problem: bad JSON, or a field that is missing or not a string.
 pub fn str_fields(r: web::Request, keys: List<Str>) -> Result<List<Str>, web::Response> {
     let j = body(r)?;
     let mut out: List<Str> = [];
     for k in keys {
-        match str_field(j, k) {
+        match j.get_str(k) {
             Some(s) => out.push(s),
             None => return Err(error(400, "missing string field \"" + k + "\"")),
         }
