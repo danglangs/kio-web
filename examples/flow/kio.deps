@@ -1,3 +1,2 @@
-# libs/router from a sibling kiolang checkout (kio guide, Dependencies). A relative path to
-# ../../../kiolang until router is published somewhere kio-web can pin without one.
-router  ../../../kiolang/libs/router/router.kio  sha256:451676e35b7527380da442e80c18cf8560f1873894d7e26c66d48001f3cd24d6
+# libs/router, vendored from kiolang (../../vendor/README.md).
+router  ../../vendor/router.kio  sha256:451676e35b7527380da442e80c18cf8560f1873894d7e26c66d48001f3cd24d6

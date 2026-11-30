@@ -274,7 +274,7 @@ A read-only store must exist before the server starts (`--kv tokens=tokens.kv:ro
 
 Files: [app.kio](app.kio) (`routes`, `handle`: each `/jobs` branch calls `admin::authorize` first, on one line), [admin.kio](admin.kio) (`authorize`, `list`, `show`, `requeue`), [flow.kio](flow.kio) (`requeue`; the lease change), [token.kio](token.kio), [api.mutants](api.mutants), [FRICTION-F1.3.md](FRICTION-F1.3.md).
 
-**Dependencies.** `kio.deps` lists only `router`, at `../../../kiolang/libs/router/router.kio`: a relative path to a kiolang checkout beside kio-web (`~/code/github/kiolang` next to `~/code/github/kio-web`), pinned by sha256. Chosen until router has a home kio-web can pin without a sibling checkout; with kio-web alone, every `flow` command stops at `cannot read ../../../kiolang/libs/router/router.kio`. `flow.kio`'s responses are `router::Response` now, so `web` and `api` are no longer loaded.
+**Dependencies.** `kio.deps` lists only `router`, vendored at `../../vendor/router.kio` (a copy of kiolang's `libs/router/router.kio`, pinned by sha256; vendor/README.md says how to update it).
 
 ## Authority
 
