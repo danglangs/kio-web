@@ -1,0 +1,18 @@
+// One pass of alert delivery: every due alert POSTed to the webhook with a signed token, then
+// marked done, or retried with backoff. Run it after each checker pass.
+//   MONITOR_KEY=... kio run notifier.kio --grants notifier.grants
+mod config;
+mod cron;
+mod sqlmigrate;
+mod jobqueue;
+mod httpjson;
+mod jwt;
+mod monitor;
+mod alert;
+
+fn main(conf: Dir, db: Db, hook: Http, key: Hmac, clock: Clock) -> Result<Str, Str> {
+  let s = monitor::load(conf)?;
+  monitor::ready(db)?;
+  let d = alert::deliver(db, hook, key, clock, s)?;
+  Ok("sent " + d.sent.to_str() + ", failed " + d.failed.to_str())
+}

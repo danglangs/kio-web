@@ -1,0 +1,47 @@
+// Alert delivery: each queued alert is POSTed to the webhook as JSON with a short-lived HS256
+// token in `x-monitor-token` (libs/jwt, signed by the host's key through an `Hmac`), whose
+// `body_sha256` claim binds the token to the exact bytes sent, and the job id as `idempotency-key`.
+// Roots that declare `mod alert;` also declare monitor's modules and `mod httpjson; mod jwt;`.
+
+pub const POST_TIMEOUT_MS: Int = 2000;
+
+pub fn claims(s: monitor::Settings, id: Str, target: Str, sent: Str) -> Json {
+  Json::obj().with("iss", Json::Str("kio-monitor")).with("aud", Json::Str(s.audience))
+    .with("sub", Json::Str(target)).with("jti", Json::Str(id))
+    .with("body_sha256", Json::Str(sent.sha256().to_hex()))
+}
+
+// None when the webhook took it (2xx), else why not.
+pub fn send(hook: Http, key: Hmac, clock: Clock, s: monitor::Settings, job: jobqueue::Job) -> Option<Str> {
+  let Ok(body) = job.body.parse_json() else { return Some("stored body is not JSON"); };
+  let sent = body.to_json();   // the bytes httpjson::post sends
+  let token = match jwt::issue(key, clock, claims(s, job.id, body.get_str("target").unwrap_or(""), sent), s.ttl_s) {
+    Ok(t) => t,
+    Err(e) => return Some("signing: " + jwt::err_text(e)),
+  };
+  let c = httpjson::with_timeout(httpjson::with_header(httpjson::with_header(httpjson::client(),
+            "x-monitor-token: " + token), "idempotency-key: " + job.id), POST_TIMEOUT_MS);
+  match httpjson::post(hook, c, s.alert_path, body) {
+    Ok(_) => None,
+    Err(e) => Some(httpjson::err_to_str(e)),
+  }
+}
+
+pub struct Delivered { sent: Int, failed: Int }
+
+// One pass: every due alert claimed, sent, and marked done or failed (retried with jobqueue's
+// backoff, dead after its attempts). At most 200 a pass.
+pub fn deliver(db: Db, hook: Http, key: Hmac, clock: Clock, s: monitor::Settings) -> Result<Delivered, Str> {
+  let q = monitor::queue();
+  let mut sent = 0;
+  let mut failed = 0;
+  while sent + failed < 200 {
+    let Some(job) = jobqueue::claim(db, q, clock.now_ms()).map_err(jobqueue::err_str)? else { break; };
+    let recorded = match send(hook, key, clock, s, job) {
+      None => { sent += 1; jobqueue::done(db, q, job) }
+      Some(why) => { failed += 1; jobqueue::fail(db, q, job, why, clock.now_ms()) }
+    };
+    recorded.map_err(jobqueue::err_str)?;
+  }
+  Ok(Delivered { sent: sent, failed: failed })
+}

@@ -1,0 +1,159 @@
+// The status page and JSON API (server.kio under --listen): libs/router routes, libs/ratelimit
+// limits per API key, the page is conf/status.html through libs/template with monitor.toml's
+// intro through libs/markdown. Reads only: every Db call here is `query`, so the server's grant
+// is `:ro`. Roots that declare `mod site;` also declare monitor's modules and
+// `mod router; mod ratelimit; mod template; mod markdown; mod log;`.
+
+pub enum Act { Page, Targets, Target, Alerts }
+
+pub fn routes() -> List<router::Route<Act>> {
+  [router::get("/", Act::Page), router::get("/api/targets", Act::Targets),
+   router::get("/api/targets/:name", Act::Target), router::get("/api/alerts", Act::Alerts)]
+}
+
+pub const CSP: Str = "default-src 'none'; style-src 'unsafe-inline'";
+
+// A listed key (by its sha256) gets its own bucket; everyone else shares one.
+pub fn limit_for(s: monitor::Settings, key: Option<Str>) -> ratelimit::Limit {
+  match key {
+    Some(k) => if s.api_keys.contains(k.sha256().to_hex()) { ratelimit::with_prefix(ratelimit::token_bucket(60, 10, 1000), "key:") }
+               else { anon() },
+    None => anon(),
+  }
+}
+
+fn anon() -> ratelimit::Limit { ratelimit::with_prefix(ratelimit::token_bucket(20, 2, 1000), "anon:") }
+
+fn bucket(s: monitor::Settings, key: Option<Str>) -> Str {
+  match key {
+    Some(k) => if s.api_keys.contains(k.sha256().to_hex()) { k.sha256().to_hex() } else { "-" },
+    None => "-",
+  }
+}
+
+fn limited(hits: Kv, clock: Clock, s: monitor::Settings, r: router::Request) -> Result<Int, router::Response> {
+  let key = router::header(r, "x-api-key");
+  match ratelimit::allow(hits, clock, limit_for(s, key), bucket(s, key)) {
+    Ok(d) => if d.ok { Ok(d.remaining) } else {
+      let secs = ratelimit::retry_after_secs(d).to_str();
+      Err(router::with_header(router::error(429, "too many requests; retry in " + secs + " s"), "retry-after", secs))
+    },
+    Err(e) => Err(router::error(503, "rate limit store: " + ratelimit::err_to_str(e))),
+  }
+}
+
+pub fn handle(db: Db, conf: Dir, hits: Kv, clock: Clock, r: router::Request) -> router::Response {
+  let out = match serve(db, conf, hits, clock, r) { Ok(x) => x, Err(x) => x };
+  router::run_after(router::after(router::stack(), router::nosniff), r, out)
+}
+
+fn serve(db: Db, conf: Dir, hits: Kv, clock: Clock, r: router::Request) -> Result<router::Response, router::Response> {
+  let s = monitor::load(conf).map_err(|e| router::error(500, e))?;
+  let remaining = limited(hits, clock, s, r)?;
+  let m = router::route(routes(), r)?;
+  monitor::ready(db).map_err(|e| router::error(503, e))?;
+  let res = match m.action {
+    Act::Page => page(db, conf, clock, s)?,
+    Act::Targets => router::json(200, Json::obj().with("title", Json::Str(s.title)).with("targets", Json::Arr(targets(db, s)?))),
+    Act::Target => {
+      let Some(t) = monitor::find(s, router::param(m, "name")) else { return Err(router::error(404, "no target `" + router::param(m, "name") + "`")); };
+      let q = router::query(r)?;
+      let n = router::query_int(q, "limit", s.history, 1, 100)?;
+      let checks = monitor::recent(db, t.name, n).map_err(dberr)?;
+      router::json(200, summary(db, s, t)?.with("checks", Json::Arr(checks.map(monitor::check_json))))
+    }
+    Act::Alerts => alerts(db, r)?,
+  };
+  Ok(router::with_header(res, "x-ratelimit-remaining", remaining.to_str()))
+}
+
+fn dberr(e: DbErr) -> router::Response { router::error(500, "database: " + e.to_str()) }
+
+fn opt_time(ms: Int) -> Json { if ms == 0 { Json::Null } else { Json::Str(ms.iso_utc()) } }
+
+fn summary(db: Db, s: monitor::Settings, t: monitor::Target) -> Result<Json, router::Response> {
+  let st = monitor::status(db, t.name).map_err(dberr)?;
+  let recent = monitor::recent(db, t.name, s.history).map_err(dberr)?;
+  let j = Json::obj().with("name", Json::Str(t.name)).with("path", Json::Str(t.path)).with("schedule", Json::Str(t.schedule));
+  let j = match st {
+    None => j.with("state", Json::Str("unknown")).with("since", Json::Null).with("fails", Json::Num(0)),
+    Some(x) => j.with("state", Json::Str(x.state)).with("since", opt_time(x.since_ms)).with("fails", Json::Num(x.fails)),
+  };
+  let up = match monitor::uptime(recent) { Some(p) => Json::Num(p), None => Json::Null };
+  let last = if recent.len() == 0 { Json::Null } else { monitor::check_json(recent[0]) };
+  Ok(j.with("uptime_pct", up).with("last", last))
+}
+
+fn targets(db: Db, s: monitor::Settings) -> Result<List<Json>, router::Response> {
+  let mut out: List<Json> = [];
+  for t in s.targets { out.push(summary(db, s, t)?); }
+  Ok(out)
+}
+
+fn alerts(db: Db, r: router::Request) -> Result<router::Response, router::Response> {
+  let q = router::query(r)?;
+  let after = router::query_int_within(q, "after", 0, Some(0), None)?;
+  let limit = router::query_int(q, "limit", 50, 1, 200)?;
+  let state = match router::first(q, "state") {
+    None => None,
+    Some(x) => match jobqueue::parse_state(x) {
+      Some(st) => Some(st),
+      None => return Err(router::error(400, "query parameter `state` must be one of: pending, claimed, retry, done, dead")),
+    },
+  };
+  let qu = monitor::queue();
+  let rows = jobqueue::list(db, qu, state, after, limit).map_err(|e| router::error(500, jobqueue::err_str(e)))?;
+  let c = jobqueue::counts(db, qu).map_err(|e| router::error(500, jobqueue::err_str(e)))?;
+  let items = rows.map(|row| Json::obj().with("seq", Json::Num(row.seq)).with("id", Json::Str(row.id))
+    .with("state", Json::Str(jobqueue::state_str(row.state))).with("attempts", Json::Num(row.attempts))
+    .with("last_error", Json::Str(row.last_error)).with("body", row.body.parse_json().unwrap_or(Json::Str(row.body))));
+  let next = if rows.len() == limit { Json::Num(rows[rows.len() - 1].seq) } else { Json::Null };
+  let counts = Json::obj().with("pending", Json::Num(c.pending)).with("claimed", Json::Num(c.claimed))
+    .with("retry", Json::Num(c.retry)).with("done", Json::Num(c.done)).with("dead", Json::Num(c.dead));
+  Ok(router::json(200, Json::obj().with("alerts", Json::Arr(items)).with("counts", counts).with("next", next)))
+}
+
+// The page's data: what conf/status.html names.
+pub fn page_data(s: monitor::Settings, rows: List<Json>, now_ms: Int) -> Json {
+  let mut ts: List<Json> = [];
+  let mut any_down = false;
+  for j in rows {
+    let state = j.get_str("state").unwrap_or("unknown");
+    if state == "down" { any_down = true; }
+    let up = match j.get_int("uptime_pct") { Some(p) => p.to_str() + "%", None => "n/a" };
+    let last = j.get("last").unwrap_or(Json::Null);
+    let err = last.get_str("error").unwrap_or("");
+    ts.push(Json::obj().with("name", Json::Str(j.get_str("name").unwrap_or(""))).with("path", Json::Str(j.get_str("path").unwrap_or("")))
+      .with("state", Json::Str(state)).with("since", Json::Str(j.get_str("since").unwrap_or("")))
+      .with("uptime", Json::Str(up)).with("last_error", Json::Str(err)));
+  }
+  Json::obj().with("title", Json::Str(s.title)).with("intro_html", Json::Str(markdown::to_html(s.intro)))
+    .with("any_down", Json::Bool(any_down)).with("targets", Json::Arr(ts)).with("generated", Json::Str(now_ms.iso_utc()))
+}
+
+// Checks oldest first, as `ok`/`fail` cells for the page's strip.
+fn strip(db: Db, s: monitor::Settings, name: Str) -> Result<List<Json>, router::Response> {
+  let mut cs = monitor::recent(db, name, s.history).map_err(dberr)?;
+  cs.reverse();
+  Ok(cs.map(|c| Json::obj().with("cls", Json::Str(if c.ok { "ok" } else { "fail" }))
+    .with("title", Json::Str(c.at_ms.iso_utc() + " " + (if c.ok { "ok" } else { c.error })))))
+}
+
+fn page(db: Db, conf: Dir, clock: Clock, s: monitor::Settings) -> Result<router::Response, router::Response> {
+  let bytes = conf.read("status.html").map_err(|e| router::error(500, "conf/status.html: " + e.to_str()))?;
+  let src = bytes.try_to_str().ok_or(router::error(500, "conf/status.html is not UTF-8"))?;
+  let t = template::parse(src).map_err(|e| router::error(500, "status.html:" + template::err_to_str(e)))?;
+  let data = page_data(s, targets(db, s)?, clock.now_ms());
+  let mut withstrips: List<Json> = [];
+  for j in data.get_list("targets").unwrap_or([]) {
+    withstrips.push(j.with("checks", Json::Arr(strip(db, s, j.get_str("name").unwrap_or(""))?)));
+  }
+  let html = template::render(t, data.with("targets", Json::Arr(withstrips))).map_err(|e| router::error(500, "status.html:" + template::err_to_str(e)))?;
+  Ok(router::with_header(router::respond(200, "text/html; charset=utf-8", html.to_bytes()), "content-security-policy", CSP))
+}
+
+// The request's log line: warn for a 4xx, error for a 5xx.
+pub fn access(l: log::Logger, r: router::Request, res: router::Response) -> Option<Str> {
+  let level = if res.status >= 500 { log::Level::Error } else if res.status >= 400 { log::Level::Warn } else { log::Level::Info };
+  log::line(l, level, "request", [log::str("method", r.method), log::str("path", r.path), log::int("status", res.status)])
+}

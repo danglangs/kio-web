@@ -1,0 +1,8 @@
+# kio test suite.kio --grants tests.grants
+--dir conf=conf:ro
+--http target=fake:target.http
+--http hook=fake:hook.http
+--http-methods hook=POST
+--http-record hook=sent
+# A signing key (not :verify), so tests can both issue and verify tokens.
+--hmac key=file:test.key

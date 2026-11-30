@@ -1,0 +1,20 @@
+// The test root: kio test suite.kio --grants tests.grants
+// Every module, then the tests in tests.kio. They live in `mod tests` because `unwrap` is allowed
+// there and in #[test] functions only, not in a test root's helpers (FRICTION.md).
+mod config;
+mod cron;
+mod sqlmigrate;
+mod jobqueue;
+mod httpjson;
+mod retry;
+mod jwt;
+mod router;
+mod ratelimit;
+mod template;
+mod markdown;
+mod log;
+mod monitor;
+mod check;
+mod alert;
+mod site;
+mod tests;

@@ -176,6 +176,8 @@ KIO=../kiolang/target/release/kio ./test.sh
 
 [examples/flow](examples/flow) routes with kiolang's `libs/router`, keeps its jobs in `libs/jobqueue` and migrates its schema with `libs/sqlmigrate`, all vendored in [vendor/](vendor) and pinned in its `kio.deps`; it needs kio 0.1.13 or later.
 
+[examples/monitor](examples/monitor) is an uptime monitor built from twelve kiolang libraries (config, cron, httpjson, retry, sqlmigrate, jobqueue, jwt, template, markdown, router, ratelimit, log), all vendored: a checker on cron schedules, signed webhook alerts through a queue, and a read-only status page and JSON API, each a program with its own authority report; it needs kio 0.1.14 or later.
+
 ## License
 
 MIT or Apache-2.0, as kiolang.

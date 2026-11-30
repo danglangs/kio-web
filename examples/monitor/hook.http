@@ -1,0 +1,15 @@
+# Fake webhook receiver for tests.kio.
+POST /hooks/monitor
+200
+
+{"ok":true}
+---
+POST /hooks/flaky
+500
+
+{"error":"down for maintenance"}
+---
+POST /hooks/flaky
+200
+
+{"ok":true}

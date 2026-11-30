@@ -1,0 +1,358 @@
+// The monitor's tests (root: suite.kio): kio test suite.kio --grants tests.grants
+// Settings, schedules and state changes as plain values; a checker pass against a fake target;
+// alert delivery against a fake webhook with each request recorded; the API and page over a
+// database the tests fill.
+
+const T0: Int = 1767225600000;   // 2026-01-01T00:00:00Z, kio test's fixed clock
+
+fn toml(targets: Str) -> Str {
+  "[monitor]\ntitle = \"T\"\nalert_after = 2\n[alerts]\npath = \"/hooks/monitor\"\naudience = \"ops-webhook\"\n" + targets
+}
+
+fn tgt(name: Str, path: Str, schedule: Str) -> Str {
+  "[[targets]]\nname = \"" + name + "\"\npath = \"" + path + "\"\nschedule = \"" + schedule + "\"\n"
+}
+
+fn settings(targets: Str) -> monitor::Settings { monitor::settings(toml(targets)).unwrap() }
+
+fn migrated(db: Db) { assert_eq(sqlmigrate::migrate(db, monitor::migrations()).unwrap(), [1, 2, 3, 4]); }
+
+fn req(method: Str, target: Str) -> router::Request { router::parse(method, target, [], [], "".to_bytes()) }
+
+fn keyed(target: Str, key: Str) -> router::Request { router::parse("GET", target, ["x-api-key"], [key], "".to_bytes()) }
+
+fn body(r: router::Response) -> Str { r.body.to_str() }
+
+fn st(db: Db, name: Str) -> Str {
+  match monitor::status(db, name).unwrap() {
+    Some(s) => s.state + " " + s.fails.to_str() + " " + s.transitions.to_str(),
+    None => "none",
+  }
+}
+
+// ---- settings
+
+#[test]
+fn the_shipped_settings_load(conf: Dir) {
+  let s = monitor::load(conf).unwrap();
+  assert_eq(s.title, "Example services");
+  assert_eq(s.targets.map(|t| t.name + " " + t.path + " " + t.schedule), ["api /health * * * * *", "search /search/health */5 * * * *"]);
+  assert_eq(s.targets.map(|t| t.expect), [Some("ok"), None]);
+  assert_eq(s.alert_after, 2);
+  assert_eq(s.alert_path, "/hooks/monitor");
+  assert_eq(s.api_keys, ["demo-key".sha256().to_hex()]);
+  assert(s.intro.contains("**one host**"), "intro");
+}
+
+#[test]
+fn bad_settings_name_the_key() {
+  let ok = tgt("a", "/a", "* * * * *");
+  let cases = [
+    ["[monitor]\ntitle = = 1", "monitor.toml: line 2, column 9: "],
+    ["title = 1", "missing key `monitor`"],
+    [toml(tgt("a", "/a", "* * *")), "targets[0]: `schedule`: "],
+    [toml(tgt("a", "/a", "* * * * *") + "timeout_ms = \"2s\"\n"), "targets[0]: `timeout_ms` must be an integer, found a string"],
+    [toml(ok + tgt("a", "/b", "@daily")), "targets[1]: `name` `a` is used twice"],
+    [toml(tgt("A b", "/a", "@daily")), "targets[0]: `name` must be 1-32 of a-z 0-9 - _, found `A b`"],
+    [toml(tgt("a", "a", "@daily")), "targets[0]: `path` must start with /"],
+    [toml(tgt("a", "/x/../admin", "@daily")), "targets[0]: `path` must start with /"],
+    [toml(""), "missing key `targets`"],
+    ["targets = []\n" + toml(""), "`targets` is empty"],
+    [toml(ok).replace("alert_after = 2", "alert_after = 0"), "monitor.`alert_after` must be 1 to 100"],
+    [toml(ok).replace("audience = \"ops-webhook\"\n", ""), "alerts.missing key `audience`"],
+    [toml(ok) + "[api]\nkeys_sha256 = [\"abc\"]\n", "api.`keys_sha256`: `abc` is not 64 lowercase hex digits"],
+  ];
+  for c in cases {
+    let Err(e) = monitor::settings(c[0]) else { return assert(false, "accepted: " + c[0]); };
+    assert(e.starts_with(c[1]), "`" + e + "` should start with `" + c[1] + "`");
+  }
+}
+
+#[test]
+fn schedules_decide_what_is_due() {
+  let s = settings(tgt("a", "/a", "*/5 * * * *"));
+  let t = s.targets[0];
+  let at = |ms: Int| monitor::Status { target: "a", state: "up", since_ms: 0, fails: 0, transitions: 0, last_ms: ms };
+  assert(check::due(t, None, T0), "never checked");
+  assert(!check::due(t, Some(at(T0)), T0), "checked this minute");
+  assert(!check::due(t, Some(at(T0)), T0 + 4 * 60000 + 59000), "before the next fire");
+  assert(check::due(t, Some(at(T0)), T0 + 5 * 60000), "at the next fire");
+  assert(check::due(t, Some(at(T0 + 1000)), T0 + 7 * 60000), "a missed fire still counts once");
+}
+
+// ---- state changes
+
+#[test]
+fn down_after_two_failures_then_up() {
+  let mut s: Option<monitor::Status> = None;
+  let mut seen: List<Str> = [];
+  for ok in [true, false, true, false, false, false, true, true] {
+    let o = check::next(s, "a", ok, T0, 2);
+    seen.push(o.status.state + o.event.map(|e| "!" + e).unwrap_or(""));
+    s = Some(o.status);
+  }
+  assert_eq(seen, ["up", "up", "up", "up", "down!down", "down", "up!up", "up"]);
+  assert_eq(s.unwrap().transitions, 2);
+  // Never seen up: failing from the start still alerts once.
+  let o1 = check::next(None, "b", false, T0, 1);
+  assert_eq(o1.event, Some("down"));
+  assert_eq(check::next(Some(o1.status), "b", false, T0, 1).event, None);
+}
+
+// Whatever the results, alerts alternate down/up starting with down, each is a transition,
+// a down fires only after `after` failures in a row and an up only on a success.
+#[test]
+fn alerts_follow_state_changes(results: List<Bool>, n: Int) {
+  let after = 1 + (n % 4).abs();
+  let mut s: Option<monitor::Status> = None;
+  let mut events: List<Str> = [];
+  let mut run = 0;
+  for ok in results {
+    let o = check::next(s, "t", ok, T0, after);
+    run = if ok { 0 } else { run + 1 };
+    if let Some(e) = o.event {
+      if e == "down" { assert(!ok && run >= after, "down too early"); } else { assert(ok, "up on a failure"); }
+      events.push(e);
+    }
+    assert_eq(o.status.transitions, events.len());
+    assert_eq(o.status.state == "down", events.len() > 0 && events[events.len() - 1] == "down");
+    s = Some(o.status);
+  }
+  for i in 0..events.len() { assert_eq(events[i], if i % 2 == 0 { "down" } else { "up" }); }
+}
+
+// ---- the checker against a fake target
+
+#[test]
+fn a_pass_checks_records_and_queues(db: Db, target: Http, clock: Clock, rng: Rng, out: Log) {
+  migrated(db);
+  let s = settings(tgt("ok", "/ok", "* * * * *") + "expect = \"ok\"\n" + tgt("flaky", "/flaky", "* * * * *")
+    + tgt("down", "/down", "* * * * *") + tgt("degraded", "/degraded", "* * * * *") + "expect = \"ok\"\n"
+    + tgt("teapot", "/teapot", "*/5 * * * *") + tgt("text", "/text", "*/5 * * * *") + tgt("text-json", "/text", "*/5 * * * *") + "expect = \"ok\"\n");
+  let p = check::pass(db, target, clock, rng, out, s).unwrap();
+  assert_eq(p.checked, ["ok up", "flaky up", "down unknown", "degraded unknown", "teapot unknown", "text up", "text-json unknown"]);
+  assert_eq(p.alerts.len(), 0);
+  let flaky = monitor::recent(db, "flaky", 1).unwrap()[0];
+  assert_eq([flaky.status, flaky.tries], [200, 2]);
+  let down = monitor::recent(db, "down", 1).unwrap()[0];
+  assert_eq(down.error, "unreachable (3 tries, out of tries)");
+  assert_eq(monitor::recent(db, "degraded", 1).unwrap()[0].error, "`status` is `degraded`, expected `ok`");
+  let tea = monitor::recent(db, "teapot", 1).unwrap()[0];
+  assert_eq([tea.status, tea.tries], [418, 1]);        // not retryable
+  assert_eq(tea.error, "status 418: {\"error\":\"short and stout\"} (1 tries, not retryable)");
+  assert_eq(monitor::recent(db, "text-json", 1).unwrap()[0].error, "body is not JSON: expected a value at byte 0");
+  // Same minute: nothing is due.
+  assert_eq(check::pass(db, target, clock, rng, out, s).unwrap().checked.len(), 0);
+  // A minute on: the every-minute targets again; `down` and `degraded` fail twice and alert.
+  clock.sleep_ms(60000);
+  let p2 = check::pass(db, target, clock, rng, out, s).unwrap();
+  assert_eq(p2.checked, ["ok up", "flaky up", "down down", "degraded down"]);
+  assert_eq(p2.alerts, ["down:1 down", "degraded:1 down"]);
+  let job = jobqueue::get(db, monitor::queue(), "down:1").unwrap().unwrap();
+  let b = job.body.parse_json().unwrap();
+  assert_eq(b.get_str("event"), Some("down"));
+  assert_eq(b.get_str("target"), Some("down"));
+  assert_eq(b.get_int("fails"), Some(2));
+  assert_eq(jobqueue::counts(db, monitor::queue()).unwrap().pending, 2);
+}
+
+#[test]
+fn recovery_alerts_once(db: Db, target: Http, clock: Clock, rng: Rng, out: Log) {
+  migrated(db);
+  let s = settings(tgt("r", "/recover", "* * * * *"));
+  let mut alerts: List<Str> = [];
+  for i in 0..4 {
+    let p = check::pass(db, target, clock, rng, out, s).unwrap();
+    for a in p.alerts { alerts.push(a); }
+    clock.sleep_ms(60000);
+  }
+  // 3 tries fail, 3 more fail (down), then 200 (up), then 200 again.
+  assert_eq(alerts, ["r:1 down", "r:2 up"]);
+  assert_eq(st(db, "r"), "up 0 2");
+  assert_eq(monitor::uptime(monitor::recent(db, "r", 10).unwrap()), Some(50));
+}
+
+// A crash after the enqueue and before the state is written: the next pass finds the same change,
+// and the queue already holds its id.
+#[test]
+fn a_redetected_change_is_queued_once(db: Db, target: Http, clock: Clock, rng: Rng, out: Log) {
+  migrated(db);
+  let s = settings(tgt("down", "/down", "* * * * *"));
+  let _ = check::pass(db, target, clock, rng, out, s).unwrap();
+  clock.sleep_ms(60000);
+  assert_eq(check::pass(db, target, clock, rng, out, s).unwrap().alerts, ["down:1 down"]);
+  // Roll the state and check back as if the transaction never ran.
+  db.exec("UPDATE target_state SET state = 'unknown', fails = 1, transitions = 0, last_ms = ?", [SqlValue::Int(T0)]).unwrap();
+  db.exec("DELETE FROM checks WHERE at_ms > ?", [SqlValue::Int(T0)]).unwrap();
+  let p = check::pass(db, target, clock, rng, out, s).unwrap();
+  assert_eq(p.checked, ["down down"]);
+  assert_eq(p.alerts.len(), 0);
+  let c = jobqueue::counts(db, monitor::queue()).unwrap();
+  assert_eq(c.pending, 1);
+}
+
+// ---- alert delivery against a fake webhook
+
+fn record_of(sent: Dir, name: Str) -> Str { sent.read(name).unwrap().to_str() }
+
+fn header_of(rec: Str, name: Str) -> Str {
+  for l in rec.lines() { if let Some(v) = l.strip_prefix(name + ": ") { return v; } }
+  ""
+}
+
+fn body_of(rec: Str) -> Str { let i = rec.find("\n\n").unwrap(); rec.slice(i + 2, rec.len()) }
+
+#[test]
+fn alerts_go_out_signed(db: Db, hook: Http, key: Hmac, clock: Clock, sent: Dir) {
+  migrated(db);
+  let s = settings(tgt("a", "/a", "* * * * *"));
+  let ev = Json::obj().with("target", Json::Str("a")).with("event", Json::Str("down")).with("error", Json::Str("<b>x</b> \"q\""));
+  assert(jobqueue::enqueue(db, monitor::queue(), "a:1", ev.to_json(), T0).unwrap(), "queued");
+  let d = alert::deliver(db, hook, key, clock, s).unwrap();
+  assert_eq([d.sent, d.failed], [1, 0]);
+  let rec = record_of(sent, "hook-1");
+  assert(rec.starts_with("POST /hooks/monitor\n"), rec);
+  assert_eq(header_of(rec, "idempotency-key"), "a:1");
+  assert_eq(header_of(rec, "content-type"), "application/json");
+  assert_eq(body_of(rec), ev.to_json());
+  let rules = jwt::Rules { require_exp: true, issuer: Some("kio-monitor"), audience: Some("ops-webhook"), ..jwt::rules() };
+  let claims = jwt::verify_at(key, T0, header_of(rec, "x-monitor-token"), rules).unwrap();
+  assert_eq(claims.get_str("body_sha256"), Some(body_of(rec).sha256().to_hex()));
+  assert_eq(claims.get_str("jti"), Some("a:1"));
+  assert_eq(claims.get_str("sub"), Some("a"));
+  assert_eq(claims.get_int("exp"), Some(T0 / 1000 + 300));
+  // Expired after its ttl and the leeway.
+  assert_eq(jwt::verify_at(key, T0 + 361000, header_of(rec, "x-monitor-token"), rules), Err(jwt::JwtErr::Expired));
+  assert_eq(jobqueue::get(db, monitor::queue(), "a:1").unwrap().unwrap().state, jobqueue::State::Done);
+  // Nothing left to send.
+  let d2 = alert::deliver(db, hook, key, clock, s).unwrap();
+  assert_eq([d2.sent, d2.failed], [0, 0]);
+}
+
+#[test]
+fn a_failed_delivery_is_retried_after_backoff(db: Db, hook: Http, key: Hmac, clock: Clock, sent: Dir) {
+  migrated(db);
+  let s = monitor::Settings { alert_path: "/hooks/flaky", ..settings(tgt("a", "/a", "* * * * *")) };
+  assert(jobqueue::enqueue(db, monitor::queue(), "a:1", "{\"target\":\"a\"}", T0).unwrap(), "queued");
+  let d = alert::deliver(db, hook, key, clock, s).unwrap();
+  assert_eq([d.sent, d.failed], [0, 1]);
+  let row = jobqueue::get(db, monitor::queue(), "a:1").unwrap().unwrap();
+  assert_eq(row.state, jobqueue::State::Retry);
+  assert_eq(row.last_error, "status 500: {\"error\":\"down for maintenance\"}");
+  assert_eq([alert::deliver(db, hook, key, clock, s).unwrap().sent], [0]);   // not due yet
+  clock.sleep_ms(5000);
+  assert_eq([alert::deliver(db, hook, key, clock, s).unwrap().sent], [1]);
+  // Both attempts carried the same idempotency key.
+  assert_eq(header_of(record_of(sent, "hook-1"), "idempotency-key"), header_of(record_of(sent, "hook-2"), "idempotency-key"));
+}
+
+// ---- the API and the page
+
+fn seed(db: Db) {
+  migrated(db);
+  let up = check::next(None, "api", true, T0, 2);
+  check::record(db, "api", monitor::Check { at_ms: T0, ok: true, status: 200, ms: 12, tries: 1, error: "" }, up.status).unwrap();
+  let mut s: Option<monitor::Status> = None;
+  for i in 0..2 {
+    let at = T0 + i * 300000;
+    let o = check::next(s, "search", false, at, 2);
+    check::record(db, "search", monitor::Check { at_ms: at, ok: false, status: 503, ms: 30, tries: 3, error: "<script>alert(1)</script>" }, o.status).unwrap();
+    s = Some(o.status);
+  }
+  let _ = jobqueue::enqueue(db, monitor::queue(), "search:1", "{\"event\":\"down\",\"target\":\"search\"}", T0).unwrap();
+}
+
+#[test]
+fn the_api_reports_state_and_checks(db: Db, conf: Dir, hits: Kv, clock: Clock) {
+  seed(db);
+  let r = site::handle(db, conf, hits, clock, req("GET", "/api/targets"));
+  assert_eq(r.status, 200);
+  assert_eq(router::res_header(r, "x-content-type-options"), Some("nosniff"));
+  let j = body(r).parse_json().unwrap();
+  let ts = j.get_list("targets").unwrap();
+  assert_eq(ts.map(|t| t.get_str("name").unwrap_or("") + " " + t.get_str("state").unwrap_or("")), ["api up", "search down"]);
+  assert_eq(ts[0].get_int("uptime_pct"), Some(100));
+  assert_eq(ts[1].get_int("fails"), Some(2));
+  assert_eq(ts[1].get_str("since"), Some("2026-01-01T00:05:00.000Z"));
+  let one = body(site::handle(db, conf, hits, clock, req("GET", "/api/targets/search?limit=1"))).parse_json().unwrap();
+  assert_eq(one.get_list("checks").unwrap().len(), 1);
+  assert_eq(one.get_list("checks").unwrap()[0].get_str("at"), Some("2026-01-01T00:05:00.000Z"));
+  let a = body(site::handle(db, conf, hits, clock, req("GET", "/api/alerts"))).parse_json().unwrap();
+  assert_eq(a.get("counts").unwrap().get_int("pending"), Some(1));
+  assert_eq(a.get_list("alerts").unwrap()[0].get("body").unwrap().get_str("target"), Some("search"));
+}
+
+#[test]
+fn the_api_refuses_what_it_does_not_serve(db: Db, conf: Dir, hits: Kv, clock: Clock) {
+  // Before migrate.kio has run: 503 naming it.
+  let pre = site::handle(db, conf, hits, clock, req("GET", "/api/targets"));
+  assert_eq([pre.status], [503]);
+  assert(body(pre).contains("run migrate.kio first"), body(pre));
+  seed(db);
+  let cases = [
+    ["GET", "/api/targets/nope", "404", "{\"error\":\"no target `nope`\"}"],
+    ["GET", "/nope", "404", "{\"error\":\"not found\"}"],
+    ["POST", "/api/targets", "405", "{\"error\":\"method not allowed\"}"],
+    ["GET", "/api/targets/api?limit=0", "400", "{\"error\":\"query parameter `limit` must be an integer from 1 to 100\"}"],
+    ["GET", "/api/alerts?state=lost", "400", "{\"error\":\"query parameter `state` must be one of: pending, claimed, retry, done, dead\"}"],
+  ];
+  for c in cases {
+    let r = site::handle(db, conf, hits, clock, req(c[0], c[1]));
+    assert_eq([c[0], c[1], r.status.to_str(), body(r)], c);
+  }
+  assert_eq(router::res_header(site::handle(db, conf, hits, clock, req("POST", "/api/targets")), "allow"), Some("GET, HEAD"));
+}
+
+#[test]
+fn the_page_renders_escaped(db: Db, conf: Dir, hits: Kv, clock: Clock) {
+  seed(db);
+  let r = site::handle(db, conf, hits, clock, req("GET", "/"));
+  assert_eq(r.status, 200);
+  assert_eq(router::res_header(r, "content-type"), Some("text/html; charset=utf-8"));
+  assert_eq(router::res_header(r, "content-security-policy"), Some(site::CSP));
+  let html = body(r);
+  assert(html.contains("<title>Example services</title>"), "title");
+  assert(html.contains("Some targets are down."), "banner");
+  assert(html.contains("<strong>one host</strong>"), "markdown intro");
+  assert(html.contains("<a href=\"https://wiki.example/runbook\">ops wiki</a>"), "link");
+  assert(html.contains("<a href=\"mailto:ops@example.com\">ops@example.com</a>"), "autolink");
+  assert(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "error escaped");
+  assert(!html.contains("<script>"), "no script");
+  assert(html.contains("<td class=\"down\">down</td>"), "state cell");
+  assert(html.contains("<span class=\"fail\" title=\"2026-01-01T00:00:00.000Z &lt;script&gt;"), "strip");
+}
+
+#[test]
+fn callers_are_rate_limited(db: Db, conf: Dir, hits: Kv, clock: Clock) {
+  seed(db);
+  let mut codes: List<Int> = [];
+  for _ in 0..21 { codes.push(site::handle(db, conf, hits, clock, req("GET", "/api/targets")).status); }
+  assert_eq(codes.filter(|c| c == 200).len(), 20);
+  let r = site::handle(db, conf, hits, clock, req("GET", "/api/targets"));
+  assert_eq([r.status], [429]);
+  assert_eq(router::res_header(r, "retry-after"), Some("1"));
+  // An unlisted key shares the anonymous bucket; a listed one has its own.
+  assert_eq(site::handle(db, conf, hits, clock, keyed("/api/targets", "made-up")).status, 429);
+  let k = site::handle(db, conf, hits, clock, keyed("/api/targets", "demo-key"));
+  assert_eq([k.status], [200]);
+  assert_eq(router::res_header(k, "x-ratelimit-remaining"), Some("59"));
+  clock.sleep_ms(1000);
+  assert_eq(site::handle(db, conf, hits, clock, req("GET", "/api/targets")).status, 200);
+}
+
+#[test]
+fn access_lines() {
+  let l = log::for_request(log::logger(log::Format::Logfmt, log::Level::Info), "r1");
+  assert_eq(site::access(l, req("GET", "/api/targets?x=1"), router::error(404, "x")),
+            Some("level=warn msg=request request_id=r1 method=GET path=/api/targets status=404"));
+  assert_eq(site::access(l, req("GET", "/"), router::text(200, "")),
+            Some("level=info msg=request request_id=r1 method=GET path=/ status=200"));
+}
+
+#[test]
+fn the_schema_is_a_valid_migration_list(db: Db) {
+  assert(sqlmigrate::check(monitor::migrations()).is_none(), "check");
+  migrated(db);
+  assert_eq(sqlmigrate::migrate(db, monitor::migrations()).unwrap().len(), 0);
+  assert(sqlmigrate::is_current(db, monitor::migrations()).unwrap(), "current");
+}

@@ -1,0 +1,59 @@
+# Fake target for tests.kio (kio test --grants tests.grants). The n-th entry for a path answers
+# the n-th request to it; the last repeats.
+GET /ok
+200
+content-type: application/json
+
+{"status":"ok"}
+---
+GET /flaky
+503
+
+busy
+---
+GET /flaky
+200
+
+{"status":"ok"}
+---
+GET /down
+unreachable
+---
+GET /degraded
+200
+
+{"status":"degraded"}
+---
+GET /text
+200
+content-type: text/plain
+
+OK
+---
+GET /teapot
+418
+
+{"error":"short and stout"}
+---
+GET /recover
+500
+---
+GET /recover
+500
+---
+GET /recover
+500
+---
+GET /recover
+500
+---
+GET /recover
+500
+---
+GET /recover
+500
+---
+GET /recover
+200
+
+{"status":"ok"}

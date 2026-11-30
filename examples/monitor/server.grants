@@ -1,0 +1,9 @@
+# server.kio: kio run server.kio --grants server.grants
+# The database is read-only here: the server can show checks and alerts, never change them.
+--dir conf=conf:ro
+--db db=monitor.db:ro
+--kv hits=:memory:
+--clock clock
+--log out=server.log
+--rng rng
+--listen 127.0.0.1:8080

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<style>
+body { font: 15px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #1d2330; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid #e3e6ec; vertical-align: top; }
+.banner { padding: .6rem .8rem; border-radius: 6px; }
+.banner.up { background: #e7f6ec; } .banner.down { background: #fdecec; }
+td.up { color: #17803d; } td.down { color: #b42318; font-weight: 600; } td.unknown { color: #6b7280; }
+.strip span { display: inline-block; width: 6px; height: 16px; margin-right: 1px; border-radius: 1px; }
+.strip .ok { background: #22a35a; } .strip .fail { background: #d92d20; }
+small { color: #6b7280; }
+</style>
+</head>
+<body>
+<h1>{{title}}</h1>
+{{#any_down}}<p class="banner down">Some targets are down.</p>{{/any_down}}{{^any_down}}<p class="banner up">All targets are up.</p>{{/any_down}}
+<div class="intro">{{{intro_html}}}</div>
+<table>
+<tr><th>Target</th><th>State</th><th>Since</th><th>Uptime</th><th>Recent checks</th></tr>
+{{#targets}}<tr><td><a href="/api/targets/{{name}}">{{name}}</a><br><small>{{path}}</small></td><td class="{{state}}">{{state}}</td><td>{{since}}</td><td>{{uptime}}</td><td class="strip">{{#checks}}<span class="{{cls}}" title="{{title}}"></span>{{/checks}}{{#last_error}}<br><small>{{last_error}}</small>{{/last_error}}</td></tr>
+{{/targets}}
+</table>
+<p><small>Generated {{generated}}. JSON: <a href="/api/targets">/api/targets</a>, <a href="/api/alerts">/api/alerts</a>.</small></p>
+</body>
+</html>

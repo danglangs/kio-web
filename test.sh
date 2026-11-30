@@ -28,4 +28,5 @@ KIO="$KIO" examples/ws/test.sh
 KIO="$KIO" examples/links/test.sh
 KIO="$KIO" examples/payhook/test.sh
 KIO="$KIO" examples/flow/test.sh
+KIO="$KIO" examples/monitor/test.sh
 echo ok

@@ -1,0 +1,9 @@
+# notifier.kio, after each checker pass: MONITOR_KEY=... kio run notifier.kio --grants notifier.grants
+# Signs with the host's key (the program never holds it) and POSTs to one webhook host.
+--dir conf=conf:ro
+--db db=monitor.db
+--http hook=hooks.example
+--http-methods hook=POST
+--hmac key=env:MONITOR_KEY
+--clock clock
+--timeout 30

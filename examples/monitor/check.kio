@@ -1,0 +1,129 @@
+// One pass of the checker: each target whose schedule fired since its last check is probed
+// (httpjson GET, retried with libs/retry), the check and the target's new state are written in
+// one transaction, and a change of state (down, or up again) is queued as an alert first.
+// Roots that declare `mod check;` also declare monitor's modules and `mod httpjson; mod retry; mod log;`.
+
+pub struct Outcome { status: monitor::Status, event: Option<Str> }
+
+// Due when the schedule fired after the last check, or the target was never checked.
+pub fn due(t: monitor::Target, last: Option<monitor::Status>, now_ms: Int) -> Bool {
+  match last {
+    None => true,
+    Some(s) => cron::prev(t.cron, now_ms + 1).unwrap_or(0) > s.last_ms,
+  }
+}
+
+// The state after one check. A target goes down after `alert_after` failures in a row and up
+// again on the first success; each change counts in `transitions` and is an event.
+pub fn next(prev: Option<monitor::Status>, name: Str, ok: Bool, at_ms: Int, alert_after: Int) -> Outcome {
+  let s = prev.unwrap_or(monitor::Status { target: name, state: "unknown", since_ms: at_ms, fails: 0, transitions: 0, last_ms: 0 });
+  if ok {
+    if s.state == "down" {
+      return Outcome { status: monitor::Status { state: "up", since_ms: at_ms, fails: 0, transitions: s.transitions + 1, last_ms: at_ms, ..s }, event: Some("up") };
+    }
+    let since = if s.state == "up" { s.since_ms } else { at_ms };
+    return Outcome { status: monitor::Status { state: "up", since_ms: since, fails: 0, last_ms: at_ms, ..s }, event: None };
+  }
+  let fails = s.fails + 1;
+  if s.state != "down" && fails >= alert_after {
+    return Outcome { status: monitor::Status { state: "down", since_ms: at_ms, fails: fails, transitions: s.transitions + 1, last_ms: at_ms, ..s }, event: Some("down") };
+  }
+  Outcome { status: monitor::Status { fails: fails, last_ms: at_ms, ..s }, event: None }
+}
+
+fn policy() -> retry::Policy {
+  retry::Policy { attempts: 3, base_ms: 250, factor: 2, max_ms: 1000, jitter: retry::Jitter::Full, deadline_ms: 8000 }
+}
+
+fn status_of(e: httpjson::Error) -> Int {
+  match e {
+    httpjson::Error::Status(f) => f.status,
+    _ => 0,
+  }
+}
+
+// A 2xx JSON reply is up unless the target names an `expect` its `status` field does not hold.
+fn judge(t: monitor::Target, r: httpjson::Reply) -> Option<Str> {
+  let Some(want) = t.expect else { return None; };
+  let got = r.json.get_str("status").unwrap_or("");
+  if got == want { None } else { Some("`status` is `" + got + "`, expected `" + want + "`") }
+}
+
+// GET the target's path, retrying what httpjson calls retryable (no answer, 408, 429, 5xx).
+pub fn probe(target: Http, t: monitor::Target, clock: Clock, rng: Rng) -> monitor::Check {
+  let p = policy();
+  let started = clock.now_ms();
+  let mut st = retry::start(clock);
+  loop {
+    let c = httpjson::with_timeout(httpjson::client(), retry::timeout_ms(p, st, t.timeout_ms, clock));
+    let err = match httpjson::get(target, c, t.path) {
+      Ok(r) => {
+        let ms = clock.now_ms() - started;
+        return match judge(t, r) {
+          None => monitor::Check { at_ms: started, ok: true, status: r.status, ms: ms, tries: st.tries, error: "" },
+          Some(why) => monitor::Check { at_ms: started, ok: false, status: r.status, ms: ms, tries: st.tries, error: why },
+        };
+      }
+      // A 2xx that is not JSON (`OK` as text) is up when nothing is expected of its body.
+      Err(httpjson::Error::Decode(code, why)) => {
+        let ok = t.expect.is_none();
+        return monitor::Check { at_ms: started, ok: ok, status: code, ms: clock.now_ms() - started, tries: st.tries, error: if ok { "" } else { why } };
+      }
+      Err(e) => e,
+    };
+    match retry::failed(p, st, err, httpjson::retryable, clock, rng) {
+      retry::Next::Retry(n) => st = n,
+      retry::Next::Stop(why, last) => {
+        let msg = httpjson::err_to_str(err) + " (" + last.tries.to_str() + " tries, " + retry::reason_str(why) + ")";
+        return monitor::Check { at_ms: started, ok: false, status: status_of(err), ms: clock.now_ms() - started, tries: last.tries, error: msg };
+      }
+    }
+  }
+}
+
+pub fn alert_body(t: monitor::Target, o: Outcome, c: monitor::Check) -> Json {
+  Json::obj().with("target", Json::Str(t.name)).with("path", Json::Str(t.path))
+    .with("event", Json::Str(o.event.unwrap_or(""))).with("at", Json::Str(c.at_ms.iso_utc()))
+    .with("status", Json::Num(c.status)).with("error", Json::Str(c.error))
+    .with("fails", Json::Num(o.status.fails)).with("seq", Json::Num(o.status.transitions))
+}
+
+// The check row and the state, all or nothing.
+pub fn record(db: Db, name: Str, c: monitor::Check, s: monitor::Status) -> Result<Int, DbErr> {
+  db.transaction(
+    ["INSERT INTO checks (target, at_ms, ok, status, ms, tries, error) VALUES (?, ?, ?, ?, ?, ?, ?)",
+     "INSERT INTO target_state (target, state, since_ms, fails, transitions, last_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(target) DO UPDATE SET state = excluded.state, since_ms = excluded.since_ms, fails = excluded.fails, transitions = excluded.transitions, last_ms = excluded.last_ms"],
+    [[SqlValue::Text(name), SqlValue::Int(c.at_ms), SqlValue::Int(if c.ok { 1 } else { 0 }), SqlValue::Int(c.status),
+      SqlValue::Int(c.ms), SqlValue::Int(c.tries), SqlValue::Text(c.error)],
+     [SqlValue::Text(name), SqlValue::Text(s.state), SqlValue::Int(s.since_ms), SqlValue::Int(s.fails),
+      SqlValue::Int(s.transitions), SqlValue::Int(s.last_ms)]])
+}
+
+pub struct Pass { checked: List<Str>, alerts: List<Str> }
+
+// Probe every due target. The alert is enqueued before the state is recorded, under the id
+// `<target>:<transitions>`: a crash between the two re-detects the same change next pass and
+// the enqueue finds the id (jobqueue's idempotency key), so an alert is neither lost nor doubled.
+pub fn pass(db: Db, target: Http, clock: Clock, rng: Rng, out: Log, s: monitor::Settings) -> Result<Pass, Str> {
+  let lg = log::logger(log::Format::Logfmt, log::Level::Info);
+  let mut checked: List<Str> = [];
+  let mut alerts: List<Str> = [];
+  for t in s.targets {
+    let last = monitor::status(db, t.name).map_err(|e| "reading " + t.name + ": " + e.to_str())?;
+    if !due(t, last, clock.now_ms()) { continue; }
+    let c = probe(target, t, clock, rng);
+    let o = next(last, t.name, c.ok, c.at_ms, s.alert_after);
+    if let Some(ev) = o.event {
+      let id = t.name + ":" + o.status.transitions.to_str();
+      if jobqueue::enqueue(db, monitor::queue(), id, alert_body(t, o, c).to_json(), c.at_ms).map_err(jobqueue::err_str)? {
+        alerts.push(id + " " + ev);
+      }
+    }
+    record(db, t.name, c, o.status).map_err(|e| "recording " + t.name + ": " + e.to_str())?;
+    let level = if c.ok { log::Level::Info } else { log::Level::Warn };
+    let _ = log::write(out, lg, level, "check", [log::str("target", t.name), log::bool("ok", c.ok), log::int("status", c.status),
+      log::int("tries", c.tries), log::str("state", o.status.state), log::str("error", c.error)]);
+    checked.push(t.name + " " + o.status.state);
+  }
+  Ok(Pass { checked: checked, alerts: alerts })
+}

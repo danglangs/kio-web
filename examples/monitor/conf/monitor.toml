@@ -1,0 +1,33 @@
+# What the monitor checks and where it sends alerts. Read by checker.kio, notifier.kio and
+# server.kio from `--dir conf=conf:ro`. Every target is a path on the one host granted as `target`.
+
+[monitor]
+title = "Example services"
+alert_after = 2          # consecutive failed checks before a target is down
+history = 20             # checks per target on the status page and in its uptime
+intro = """
+Checks run from **one host**; a target is *down* after two failed checks in a row.
+Runbook: [ops wiki](https://wiki.example/runbook). Questions: <ops@example.com>.
+"""
+
+[alerts]
+path = "/hooks/monitor"  # on the host granted as `hook`
+audience = "ops-webhook" # the token's `aud`; the receiver checks it
+ttl_s = 300
+
+[api]
+# sha256 hex of each API key that gets its own rate-limit bucket (x-api-key); others share one.
+keys_sha256 = ["c48a01f49fd0f2cc404bc3cbbc80e91457a3d41bb429a695243de4c61794155c"]
+
+[[targets]]
+name = "api"
+path = "/health"
+schedule = "* * * * *"
+timeout_ms = 2000
+expect = "ok"            # the JSON reply's `status` field must be this
+
+[[targets]]
+name = "search"
+path = "/search/health"
+schedule = "*/5 * * * *"
+timeout_ms = 2000

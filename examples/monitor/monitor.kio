@@ -1,0 +1,174 @@
+// The monitor's shared parts: settings from monitor.toml, the schema, the alert queue and the
+// reads the status page and API make. Every program that declares `mod monitor;` also declares
+// `mod config; mod cron; mod sqlmigrate; mod jobqueue;` (modules are flat).
+
+pub struct Target { name: Str, path: Str, schedule: Str, cron: cron::Cron, timeout_ms: Int, expect: Option<Str> }
+
+pub struct Settings {
+  title: Str, intro: Str, alert_after: Int, history: Int,
+  alert_path: Str, audience: Str, ttl_s: Int, api_keys: List<Str>,
+  targets: List<Target>,
+}
+
+// The stored state of one target: `unknown` until its first check, then `up` or `down`.
+pub struct Status { target: Str, state: Str, since_ms: Int, fails: Int, transitions: Int, last_ms: Int }
+
+pub struct Check { at_ms: Int, ok: Bool, status: Int, ms: Int, tries: Int, error: Str }
+
+// ---- settings ----
+
+fn opt_int(t: Json, key: Str, default: Int) -> Result<Int, Str> {
+  match t.get(key) { None => Ok(default), Some(_) => config::get_int(t, key) }
+}
+
+fn opt_str(t: Json, key: Str) -> Result<Option<Str>, Str> {
+  match t.get(key) { None => Ok(None), Some(_) => Ok(Some(config::get_str(t, key)?)) }
+}
+
+// A name is used in URLs and job ids: 1-32 of `a-z 0-9 - _`.
+fn valid_name(s: Str) -> Bool {
+  let b = s.to_bytes();
+  if b.len() == 0 || b.len() > 32 { return false; }
+  for i in 0..b.len() {
+    let c = b[i];
+    if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95) { return false; }
+  }
+  true
+}
+
+fn valid_path(p: Str) -> Bool {
+  p.starts_with("/") && !p.contains(" ") && !p.contains("..") && !p.contains("#")
+}
+
+fn target(t: Json, i: Int) -> Result<Target, Str> {
+  let at = "targets[" + i.to_str() + "]: ";
+  let name = config::get_str(t, "name").map_err(|e| at + e)?;
+  let path = config::get_str(t, "path").map_err(|e| at + e)?;
+  let schedule = config::get_str(t, "schedule").map_err(|e| at + e)?;
+  let timeout_ms = opt_int(t, "timeout_ms", 2000).map_err(|e| at + e)?;
+  let expect = opt_str(t, "expect").map_err(|e| at + e)?;
+  if !valid_name(name) { return Err(at + "`name` must be 1-32 of a-z 0-9 - _, found `" + name + "`"); }
+  if !valid_path(path) { return Err(at + "`path` must start with / and hold no space, `..` or `#`, found `" + path + "`"); }
+  if timeout_ms < 1 || timeout_ms > 10000 { return Err(at + "`timeout_ms` must be 1 to 10000"); }
+  let c = cron::parse(schedule).map_err(|e| at + "`schedule`: " + cron::err_text(e))?;
+  Ok(Target { name: name, path: path, schedule: schedule, cron: c, timeout_ms: timeout_ms, expect: expect })
+}
+
+// `api.keys_sha256`: optional, each 64 lowercase hex digits.
+fn keys(doc: Json) -> Result<List<Str>, Str> {
+  let Some(v) = config::get(doc, "api.keys_sha256") else { return Ok([]); };
+  let Some(xs) = v.as_list() else { return Err("api.`keys_sha256` must be an array of strings"); };
+  let mut out: List<Str> = [];
+  for x in xs {
+    let Some(k) = x.as_str() else { return Err("api.`keys_sha256` must be an array of strings"); };
+    if k.len() != 64 || k.from_hex().is_none() || k.to_lowercase() != k { return Err("api.`keys_sha256`: `" + k + "` is not 64 lowercase hex digits"); }
+    out.push(k);
+  }
+  Ok(out)
+}
+
+// monitor.toml's text to settings, or the first problem, naming the key.
+pub fn settings(text: Str) -> Result<Settings, Str> {
+  let doc = config::parse(text).map_err(|e| "monitor.toml: " + config::err_text(e))?;
+  let m = config::required(doc, "monitor")?;
+  let a = config::required(doc, "alerts")?;
+  let Some(list) = config::required(doc, "targets")?.as_list() else { return Err("`targets` must be an array of tables"); };
+  let mut targets: List<Target> = [];
+  let mut names: List<Str> = [];
+  for i in 0..list.len() {
+    let t = target(list[i], i)?;
+    if names.contains(t.name) { return Err("targets[" + i.to_str() + "]: `name` `" + t.name + "` is used twice"); }
+    names.push(t.name);
+    targets.push(t);
+  }
+  if targets.len() == 0 { return Err("`targets` is empty: add a [[targets]] table"); }
+  let s = Settings {
+    title: config::get_str(m, "title").map_err(|e| "monitor." + e)?,
+    intro: opt_str(m, "intro").map_err(|e| "monitor." + e)?.unwrap_or(""),
+    alert_after: opt_int(m, "alert_after", 2).map_err(|e| "monitor." + e)?,
+    history: opt_int(m, "history", 20).map_err(|e| "monitor." + e)?,
+    alert_path: config::get_str(a, "path").map_err(|e| "alerts." + e)?,
+    audience: config::get_str(a, "audience").map_err(|e| "alerts." + e)?,
+    ttl_s: opt_int(a, "ttl_s", 300).map_err(|e| "alerts." + e)?,
+    api_keys: keys(doc)?,
+    targets: targets,
+  };
+  if s.alert_after < 1 || s.alert_after > 100 { return Err("monitor.`alert_after` must be 1 to 100"); }
+  if s.history < 1 || s.history > 100 { return Err("monitor.`history` must be 1 to 100"); }
+  if !valid_path(s.alert_path) { return Err("alerts.`path` must start with / and hold no space, `..` or `#`"); }
+  if s.ttl_s < 1 || s.ttl_s > 86400 { return Err("alerts.`ttl_s` must be 1 to 86400"); }
+  Ok(s)
+}
+
+pub fn load(conf: Dir) -> Result<Settings, Str> {
+  let bytes = conf.read("monitor.toml").map_err(|e| "conf/monitor.toml: " + e.to_str())?;
+  let Some(text) = bytes.try_to_str() else { return Err("conf/monitor.toml is not UTF-8"); };
+  settings(text)
+}
+
+pub fn find(s: Settings, name: Str) -> Option<Target> {
+  for t in s.targets { if t.name == name { return Some(t); } }
+  None
+}
+
+// ---- schema ----
+
+pub fn queue() -> jobqueue::Queue {
+  jobqueue::Queue { lease_ms: 30000, max_attempts: 8, backoff_ms: 5000, max_backoff_ms: 600000, ..jobqueue::queue("alerts") }
+}
+
+// Append only: sqlmigrate refuses an edited or removed step.
+pub fn migrations() -> List<sqlmigrate::Migration> {
+  let q = jobqueue::migrations(queue());
+  [
+    sqlmigrate::Migration { version: 1, name: "checks", sql: [
+      "CREATE TABLE checks (id INTEGER PRIMARY KEY, target TEXT NOT NULL, at_ms INTEGER NOT NULL, ok INTEGER NOT NULL, status INTEGER NOT NULL, ms INTEGER NOT NULL, tries INTEGER NOT NULL, error TEXT NOT NULL)",
+      "CREATE INDEX checks_target_at ON checks (target, at_ms)",
+    ] },
+    sqlmigrate::Migration { version: 2, name: "target_state", sql: [
+      "CREATE TABLE target_state (target TEXT PRIMARY KEY, state TEXT NOT NULL, since_ms INTEGER NOT NULL, fails INTEGER NOT NULL, transitions INTEGER NOT NULL, last_ms INTEGER NOT NULL)",
+    ] },
+    sqlmigrate::Migration { version: 3, name: "alerts", sql: q[0] },
+    sqlmigrate::Migration { version: 4, name: "alerts_last_error", sql: q[1] },
+  ]
+}
+
+// Every program but migrate.kio refuses a database whose schema is not this program's.
+pub fn ready(db: Db) -> Result<(), Str> {
+  match sqlmigrate::is_current(db, migrations()) {
+    Ok(true) => Ok(()),
+    Ok(false) => Err("the database schema is not this program's; run migrate.kio first"),
+    Err(e) => Err("reading the schema: " + e.to_str()),
+  }
+}
+
+// ---- reads ----
+
+fn int(v: SqlValue) -> Int { v.as_int().unwrap_or(0) }
+fn text(v: SqlValue) -> Str { v.as_str().unwrap_or("") }
+
+pub fn status(db: Db, name: Str) -> Result<Option<Status>, DbErr> {
+  let rows = db.query("SELECT state, since_ms, fails, transitions, last_ms FROM target_state WHERE target = ?", [SqlValue::Text(name)])?;
+  if rows.len() == 0 { return Ok(None); }
+  let r = rows[0];
+  Ok(Some(Status { target: name, state: text(r[0]), since_ms: int(r[1]), fails: int(r[2]), transitions: int(r[3]), last_ms: int(r[4]) }))
+}
+
+// The target's last `n` checks, newest first.
+pub fn recent(db: Db, name: Str, n: Int) -> Result<List<Check>, DbErr> {
+  let rows = db.query("SELECT at_ms, ok, status, ms, tries, error FROM checks WHERE target = ? ORDER BY at_ms DESC, id DESC LIMIT ?",
+                      [SqlValue::Text(name), SqlValue::Int(n)])?;
+  Ok(rows.map(|r| Check { at_ms: int(r[0]), ok: int(r[1]) == 1, status: int(r[2]), ms: int(r[3]), tries: int(r[4]), error: text(r[5]) }))
+}
+
+// Whole percent of `checks` that passed, rounded down; None for no checks.
+pub fn uptime(checks: List<Check>) -> Option<Int> {
+  if checks.len() == 0 { return None; }
+  let ok = checks.filter(|c| c.ok).len();
+  Some(ok * 100 / checks.len())
+}
+
+pub fn check_json(c: Check) -> Json {
+  Json::obj().with("at", Json::Str(c.at_ms.iso_utc())).with("ok", Json::Bool(c.ok)).with("status", Json::Num(c.status))
+    .with("ms", Json::Num(c.ms)).with("tries", Json::Num(c.tries)).with("error", Json::Str(c.error))
+}
