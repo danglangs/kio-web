@@ -342,7 +342,7 @@ cw "untouched" "$(python3 db.py "$up" "$old")" "$before"
 python3 -c 'import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1], isolation_level=None); c.execute("BEGIN IMMEDIATE"); open(sys.argv[2],"w").close(); time.sleep(4); c.execute("ROLLBACK")' "$up" "$store/locked" &
 lock=$!
 for i in $(seq 50); do [ -f "$store/locked" ] && break; sleep 0.1; done
-cw "busy" "$(migrate "$up")" 'ERR migration 1 rolled back: busy'
+cw "busy" "$(migrate "$up")" 'ERR migration 1 not applied: another writer holds the database: run again'
 wait $lock || true
 cw "nothing applied" "$(python3 db.py "$up" "SELECT count(*) FROM sqlite_master WHERE name='schema_migrations'") $(python3 db.py "$up" "SELECT count(*) FROM pragma_table_info('jobs') WHERE name='last_error'")" "0 0"
 cw "rerun applies" "$(migrate "$up")" 'applied 1, 2'
