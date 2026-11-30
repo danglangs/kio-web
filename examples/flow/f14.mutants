@@ -8,6 +8,6 @@ schema::ready: a database a newer version migrated passes
 - if unknown.len() > 0 {
 + if unknown.len() > 1 {
 ---
-schema::migrations: the backfill skips retry jobs, which failed before schema 2 too
-- WHERE state IN ('retry', 'dead')
-+ WHERE state IN ('dead')
+schema::migrations: migration 2 loses its backfill (the statements are libs/jobqueue's since LIB25)
+- sql: s[1] }
++ sql: [s[1][0], s[1][2]] }

@@ -6,6 +6,7 @@
 // Grants: `--db db=flow.db --clock now --http dest=.. --http-methods dest=POST --http-header dest=..`.
 mod router;
 mod sqlmigrate;
+mod jobqueue;
 mod schema;
 mod flow;
 mod admin;

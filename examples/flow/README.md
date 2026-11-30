@@ -1,6 +1,6 @@
 # flow
 
-One section per step (F1.1 Ingest, F1.2 Worker, F1.3 API, F1.4 CLI and upgrade); each shows the code and reports as they were at that step. Since F1.4 the database is created by `migrate.kio`, not by the server's first request (F1.4, below).
+One section per step (F1.1 Ingest, F1.2 Worker, F1.3 API, F1.4 CLI and upgrade); each shows the code and reports as they were at that step. Since F1.4 the database is created by `migrate.kio`, not by the server's first request (F1.4, below). Since LIB25 the queue (states, leases, backoff, requeue, its schema) is kiolang's libs/jobqueue, vendored; flow.kio keeps its functions' signatures over it (LIB25, at the end).
 
 A durable workflow service in kio-web, built in steps. **F1.1, Ingest** is the front door: `POST /events` takes a signed JSON event and stores it as a job for the worker step to pick up later.
 
@@ -441,3 +441,20 @@ kio check cli.kio:      main : db exec query, now now_ms, cmd get
 `kio review app.kio --base <F1.3>/app.kio --test-grants test.grants --entry worker.kio --mutants 0`: exit 3, `grants unchanged; new functions reach: admin::ready, flow::ingest, flow::requeue, schema::ready, sqlmigrate::applied` (worker: `schema::ready, sqlmigrate::applied`); 26 -> 29 tests; Resources: total fuel +47%, most example tests +100-430%, almost all of it the ~136,000-fuel migration each test now runs to set up (`bad_signature_beats_bad_json`, which never reaches the database, 31,642 -> 168,136; FRICTION-F1.4.md 12). The unchanged-code test `routes_have_no_problems` is +16% from declaring `mod sqlmigrate; mod schema;` alone (F1.3 friction 51).
 
 Not shown by kio: that `last_error` holds no secret (it is a status or an `HttpErr`'s text, never a response body), and that migration 2's SQL is the change described above (the report says `transaction`, not the statements).
+
+# LIB25, the queue as a library
+
+F1.2-F1.4's queue moved to kiolang's [libs/jobqueue](https://github.com/danglangs/kiolang/tree/main/libs/jobqueue), vendored as [vendor/jobqueue.kio](../../vendor/jobqueue.kio) and pinned in [kio.deps](kio.deps). Its SQL, states, lease fencing, backoff and the F1.2 model property are the library's, tested there. flow.kio keeps `store`, `claim`, `try_claim`, `finish`, `requeue`, `requeue_dead`, `counts`, `jobs`, `rows`, `backoff_ms` and `Job` as thin wrappers with the same signatures, so tests.kio, cli.kio's tests and test.sh are unchanged; admin.kio reads through `jobqueue::list`/`get`, cli.kio's `dead` and `requeue` too. schema.kio's migrations are `jobqueue::migrations` for table `jobs`, byte for byte F1.4's (a new test, `the_migrations_are_f14s`, holds the two hashes), so a database migrated before reads as current.
+
+`kio check <prog>.kio --base <F1.4>/<prog>.kio`: every `main` line unchanged; the diff is only the library functions now reached (exit 3 for new lines, FRICTION-F1.4.md 10 again):
+
+```
+app.kio:     + jobqueue::enqueue: db exec  + jobqueue::get: db query  + jobqueue::list: db query  + jobqueue::requeue: db exec
+worker.kio:  - flow::try_claim: db exec_rows  + jobqueue::claim: db exec exec_rows query  + jobqueue::done: db exec
+             + jobqueue::fail: db exec  + jobqueue::try_claim: db exec_rows
+cli.kio:     + jobqueue::counts: db query  + jobqueue::get: db query  + jobqueue::list: db query
+             + jobqueue::requeue: db exec  + jobqueue::requeue_dead: db exec
+migrate.kio, token.kio: no change in authority
+```
+
+Tests: app 29, worker 27, cli 3, token 1 as before; migrate 6 (one new). test.sh: 31 + 36 + 38 + 28 checks, as before. Mutants: `kio review` refuses a mutant inside a pinned dependency ("a dependency is tested where it is written"), so the ones that edited the queue's SQL are now hand mutants of libs/jobqueue, each failing its tests; the mutants files keep flow's own (headers, how `finish` and `q` use the library, routing, auth, paging, counts, `dead`, the schema gate, migration 2's statements): flow 4/4, api 6/6, cli 2/2, f14 3/3.

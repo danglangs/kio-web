@@ -2,20 +2,22 @@
 // kiolang's libs/sqlmigrate (vendored). Append only: sqlmigrate refuses a database whose applied
 // migrations were edited, so a change is always a new migration at the end.
 
-// F1.1-F1.3's table, as their `flow::init` created it on every request. A database from those steps
-// has it already, so migration 1 changes nothing there and is only recorded.
-const JOBS: Str = "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, body TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, received_ms INTEGER NOT NULL, lease INTEGER NOT NULL DEFAULT 0, lease_until INTEGER NOT NULL DEFAULT 0, next_ms INTEGER NOT NULL DEFAULT 0)";
+// The job queue (libs/jobqueue, vendored since LIB25) in table `jobs`, with its defaults; the worker,
+// API and CLI set their lease and attempt limit on it.
+pub fn queue() -> jobqueue::Queue { jobqueue::queue("jobs") }
 
+// jobqueue's steps for table `jobs` are F1.3's table and F1.4's change byte for byte, so the hashes
+// databases recorded before LIB25 still match (migrate.kio's `the_migrations_are_f14s`).
 pub fn migrations() -> List<sqlmigrate::Migration> {
+    let s = jobqueue::migrations(queue());
     [
-        sqlmigrate::Migration { version: 1, name: "jobs", sql: [JOBS] },
-        // Why the last attempt failed, for `cli.kio dead` and `GET /jobs/:id`. A job that failed
-        // before this migration has no reason recorded, and says so.
-        sqlmigrate::Migration { version: 2, name: "last_error", sql: [
-            "ALTER TABLE jobs ADD COLUMN last_error TEXT NOT NULL DEFAULT ''",
-            "UPDATE jobs SET last_error = 'not recorded (before schema 2)' WHERE state IN ('retry', 'dead')",
-            "CREATE INDEX jobs_state ON jobs (state, next_ms)",
-        ] },
+        // F1.1-F1.3's table, as their `flow::init` created it on every request (`CREATE TABLE IF NOT
+        // EXISTS`). A database from those steps has it already, so migration 1 changes nothing there
+        // and is only recorded.
+        sqlmigrate::Migration { version: 1, name: "jobs", sql: s[0] },
+        // Why the last attempt failed, for `cli.kio dead` and `GET /jobs/:id`: a column, its backfill
+        // (a job that failed before this migration has no reason recorded, and says so), an index.
+        sqlmigrate::Migration { version: 2, name: "last_error", sql: s[1] },
     ]
 }
 

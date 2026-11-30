@@ -5,6 +5,7 @@
 // and run again. Dry run (read-only): `kio run cli.kio --value cmd=schema`.
 //   kio run migrate.kio --db db=flow.db
 mod sqlmigrate;
+mod jobqueue;
 mod schema;
 
 fn main(db: Db) -> Result<Str, Str> {
@@ -98,6 +99,14 @@ fn migrating_twice_equals_once(db: Db, once: Db, rs: List<R>) {
     assert(schema::migrate(once).is_ok(), "only run");
     assert_eq(dump(db), dump(once));
     assert_eq(schema::ready(db), Ok(()));
+}
+
+// The migrations' hashes as F1.4 recorded them, before their statements came from libs/jobqueue
+// (LIB25): a database migrated by either reads as current to the other.
+#[test]
+fn the_migrations_are_f14s() {
+    assert_eq(schema::migrations().map(|m| sqlmigrate::hash(m)),
+        ["bb540001cb5406730fc660f01232f71dfb9f40e6ef60ed2613f3e6fe05916aa9", "95aa0b19531c2b3035af19152c0abf78d631be60f8a491afeac8756fd66ecabc"]);
 }
 
 #[test]

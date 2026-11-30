@@ -21,88 +21,77 @@ fn accepted(what: Str) -> router::Response {
     router::json(if what == "accepted" { 202 } else { 200 }, Json::obj().with(what, Json::Bool(true)))
 }
 
+// The queue itself is libs/jobqueue's (vendored, LIB25) in schema.kio's table: states, leases,
+// fencing and backoff are its rules (vendor/jobqueue.kio and its README). These functions keep
+// flow's F1.1-F1.4 signatures over it, so the tests and mutants read as before.
+
 // Add the job: Ok(true) when new, Ok(false) when the id exists.
 // The insert is one autocommitted statement, so it is durable before this returns.
 pub fn store(db: Db, id: Str, body: Str, now_ms: Int) -> Result<Bool, Str> {
-    let added = db.exec("INSERT OR IGNORE INTO jobs (id, body, state, attempts, received_ms, next_ms) VALUES (?, ?, 'pending', 0, ?, ?)",
-        [SqlValue::Text(id), SqlValue::Text(body), SqlValue::Int(now_ms), SqlValue::Int(now_ms)]);
-    match added {
-        Ok(n) => Ok(n == 1),
-        Err(_) => Err("database error"),
-    }
+    jobqueue::enqueue(db, schema::queue(), id, body, now_ms).map_err(|_e| "database error")
+}
+
+fn all(db: Db) -> List<jobqueue::Row> {
+    jobqueue::list(db, schema::queue(), None, 0, 10000).unwrap_or([])
 }
 
 // The job rows as text lines, in arrival order. Empty before the table exists.
 pub fn rows(db: Db) -> List<Str> {
-    let found = db.query("SELECT id, body, state, attempts, received_ms FROM jobs ORDER BY rowid", []);
-    let Ok(rs) = found else { return []; };
-    rs.map(|r| r[0].as_str().unwrap_or("") + "|" + r[1].as_str().unwrap_or("") + "|" + r[2].as_str().unwrap_or("") + "|" + r[3].as_int().unwrap_or(0).to_str() + "|" + r[4].as_int().unwrap_or(0).to_str())
+    all(db).map(|r| r.id + "|" + r.body + "|" + jobqueue::state_str(r.state) + "|" + r.attempts.to_str() + "|" + r.received_ms.to_str())
 }
 
 // ---- F1.2, the worker. Job states: pending | claimed | retry | done | dead.
 // lease = the claim that holds the job (1, 2, ..; only grows); lease_until = when that claim expires;
 // next_ms = when a pending or retry job is due. Every change after a claim names the lease.
-// last_error (F1.4, schema 2) = why the latest attempt failed. The schema is schema.kio's.
+// last_error (F1.4, schema 2) = why the latest attempt failed.
 
 pub struct Job { id: Str, body: Str, attempts: Int, lease: Int }
 
-pub fn backoff_ms(attempts: Int) -> Int {
-    let mut d = 1000;
-    for _i in 1..attempts { d = d * 2; }
-    d
+fn q(lease_ms: Int, limit: Int) -> jobqueue::Queue {
+    jobqueue::Queue { lease_ms: lease_ms, max_attempts: limit, ..schema::queue() }
 }
+
+fn job(j: jobqueue::Job) -> Job { Job { id: j.id, body: j.body, attempts: j.attempts, lease: j.lease } }
+
+pub fn backoff_ms(attempts: Int) -> Int { jobqueue::backoff(schema::queue(), attempts) }
 
 // The request for one attempt: the key is the event id on every attempt.
 pub fn headers(job: Job) -> List<Str> {
     ["Content-Type: application/json", "Idempotency-Key: " + job.id]
 }
 
-// A claim is one conditional UPDATE: it takes the job only if it is still due and still at the
-// attempt count the caller saw, so of two workers one gets a row back and the other none. The lease
-// only grows (a requeue resets attempts, never the lease), so an old claim never matches a new one.
+// Takes the job only if it is still due and still at `seen` attempts (one conditional UPDATE).
 pub fn try_claim(db: Db, id: Str, seen: Int, now: Int, lease_ms: Int, limit: Int) -> Option<Job> {
-    let took = db.exec_rows("UPDATE jobs SET last_error = CASE WHEN state = 'claimed' THEN 'lease expired' ELSE last_error END, state = 'claimed', attempts = attempts + 1, lease = lease + 1, lease_until = ? WHERE id = ? AND attempts = ? AND attempts < ? AND ((state IN ('pending', 'retry') AND next_ms <= ?) OR (state = 'claimed' AND lease_until <= ?)) RETURNING body, lease",
-        [SqlValue::Int(now + lease_ms), SqlValue::Text(id), SqlValue::Int(seen), SqlValue::Int(limit), SqlValue::Int(now), SqlValue::Int(now)]);
-    let Ok(rs) = took else { return None; };
-    if rs.len() != 1 { return None; }
-    Some(Job { id: id, body: rs[0][0].as_str().unwrap_or(""), attempts: seen + 1, lease: rs[0][1].as_int().unwrap_or(0) })
+    match jobqueue::try_claim(db, q(lease_ms, limit), id, seen, now) {
+        Ok(Some(j)) => Some(job(j)),
+        _ => None,
+    }
 }
 
 // The next due job, claimed. A claimed job whose lease expired at the limit is dead first.
 pub fn claim(db: Db, now: Int, lease_ms: Int, limit: Int) -> Option<Job> {
-    let _reaped = db.exec("UPDATE jobs SET state = 'dead', last_error = 'lease expired' WHERE state = 'claimed' AND lease_until <= ? AND attempts >= ?",
-        [SqlValue::Int(now), SqlValue::Int(limit)]);
-    let found = db.query("SELECT id, attempts FROM jobs WHERE attempts < ? AND ((state IN ('pending', 'retry') AND next_ms <= ?) OR (state = 'claimed' AND lease_until <= ?)) ORDER BY next_ms, rowid LIMIT 5",
-        [SqlValue::Int(limit), SqlValue::Int(now), SqlValue::Int(now)]);
-    let Ok(rs) = found else { return None; };
-    for r in rs {
-        let got = try_claim(db, r[0].as_str().unwrap_or(""), r[1].as_int().unwrap_or(0), now, lease_ms, limit);
-        if got.is_some() { return got; }
+    match jobqueue::claim(db, q(lease_ms, limit), now) {
+        Ok(Some(j)) => Some(job(j)),
+        _ => None,
     }
-    None
 }
 
 // Record an attempt's result under the job's lease: done (`failure` None), or retry after a backoff,
 // or dead at the limit, with the failure as last_error. False (and nothing changed) when the lease is
 // no longer the job's.
 pub fn finish(db: Db, job: Job, failure: Option<Str>, now: Int, limit: Int) -> Bool {
+    let qq = jobqueue::Queue { max_attempts: limit, ..schema::queue() };
+    let j = jobqueue::Job { id: job.id, body: job.body, attempts: job.attempts, lease: job.lease };
     let r = match failure {
-        None => db.exec("UPDATE jobs SET state = 'done' WHERE id = ? AND lease = ? AND state = 'claimed'",
-            [SqlValue::Text(job.id), SqlValue::Int(job.lease)]),
-        Some(why) => {
-            let state = if job.attempts >= limit { "dead" } else { "retry" };
-            db.exec("UPDATE jobs SET state = ?, next_ms = ?, last_error = ? WHERE id = ? AND lease = ? AND state = 'claimed'",
-                [SqlValue::Text(state), SqlValue::Int(now + backoff_ms(job.attempts)), SqlValue::Text(why), SqlValue::Text(job.id), SqlValue::Int(job.lease)])
-        }
+        None => jobqueue::done(db, qq, j),
+        Some(why) => jobqueue::fail(db, qq, j, why, now),
     };
-    match r { Ok(1) => true, _ => false }
+    match r { Ok(true) => true, _ => false }
 }
 
 // Every job as `id|state|attempts|lease|lease_until|next_ms`, in arrival order.
 pub fn jobs(db: Db) -> List<Str> {
-    let found = db.query("SELECT id, state, attempts, lease, lease_until, next_ms FROM jobs ORDER BY rowid", []);
-    let Ok(rs) = found else { return []; };
-    rs.map(|r| r[0].as_str().unwrap_or("") + "|" + r[1].as_str().unwrap_or("") + "|" + r[2].as_int().unwrap_or(0).to_str() + "|" + r[3].as_int().unwrap_or(0).to_str() + "|" + r[4].as_int().unwrap_or(0).to_str() + "|" + r[5].as_int().unwrap_or(0).to_str())
+    all(db).map(|r| r.id + "|" + jobqueue::state_str(r.state) + "|" + r.attempts.to_str() + "|" + r.lease.to_str() + "|" + r.lease_until.to_str() + "|" + r.next_ms.to_str())
 }
 
 // ---- F1.3, the API.
@@ -112,11 +101,7 @@ pub fn jobs(db: Db) -> List<Str> {
 // Ok(false) when it is missing or in another state (nothing changes).
 pub fn requeue(db: Db, id: Str, now: Int) -> Result<Bool, Str> {
     schema::ready(db)?;
-    match db.exec("UPDATE jobs SET state = 'pending', attempts = 0, next_ms = ? WHERE id = ? AND state = 'dead'",
-        [SqlValue::Int(now), SqlValue::Text(id)]) {
-        Ok(n) => Ok(n == 1),
-        Err(_) => Err("database error"),
-    }
+    jobqueue::requeue(db, schema::queue(), id, now).map_err(|_e| "database error")
 }
 
 // ---- F1.4, the CLI.
@@ -124,19 +109,14 @@ pub fn requeue(db: Db, id: Str, now: Int) -> Result<Bool, Str> {
 // Every dead job back to pending, as `requeue` does one, in one statement: how many.
 pub fn requeue_dead(db: Db, now: Int) -> Result<Int, Str> {
     schema::ready(db)?;
-    db.exec("UPDATE jobs SET state = 'pending', attempts = 0, next_ms = ? WHERE state = 'dead'", [SqlValue::Int(now)])
-        .map_err(|e| "database error: " + e.to_str())
+    jobqueue::requeue_dead(db, schema::queue(), now).map_err(|e| "database error: " + jobqueue::err_str(e))
 }
 
 // The number of jobs in each state, in `states()` order, all five even when zero.
 pub fn counts(db: Db) -> Result<List<Int>, Str> {
     schema::ready(db)?;
-    let rs = db.query("SELECT state, count(*) FROM jobs GROUP BY state", []).map_err(|e| "database error: " + e.to_str())?;
-    Ok(states().map(|s| {
-        let mut n = 0;
-        for r in rs { if r[0].as_str() == Some(s) { n = r[1].as_int().unwrap_or(0); } }
-        n
-    }))
+    let c = jobqueue::counts(db, schema::queue()).map_err(|e| "database error: " + jobqueue::err_str(e))?;
+    Ok([c.pending, c.claimed, c.retry, c.done, c.dead])
 }
 
-pub fn states() -> List<Str> { ["pending", "claimed", "retry", "done", "dead"] }
+pub fn states() -> List<Str> { jobqueue::states().map(|s| jobqueue::state_str(s)) }

@@ -7,6 +7,7 @@
 // Never migrates (migrate.kio does) and never delivers (the worker does).
 mod router;
 mod sqlmigrate;
+mod jobqueue;
 mod schema;
 mod flow;
 
@@ -47,19 +48,24 @@ fn counts(db: Db) -> Result<Str, Str> {
 // last error.
 fn dead(db: Db) -> Result<Str, Str> {
     schema::ready(db)?;
-    let rs = db.query("SELECT id, attempts, last_error FROM jobs WHERE state = 'dead' ORDER BY rowid", [])
-        .map_err(|e| "database error: " + e.to_str())?;
-    if rs.len() == 0 { return Ok("no dead jobs"); }
-    Ok(rs.map(|r| Json::Str(r[0].as_str().unwrap_or("")).to_json() + " " + r[1].as_int().unwrap_or(0).to_str() + " attempts: "
-        + r[2].as_str().unwrap_or("")).join("\n"))
+    let mut lines: List<Str> = [];
+    let mut after = 0;
+    loop {
+        let page = jobqueue::list(db, schema::queue(), Some(jobqueue::State::Dead), after, 1000).map_err(|e| "database error: " + jobqueue::err_str(e))?;
+        for r in page { lines.push(Json::Str(r.id).to_json() + " " + r.attempts.to_str() + " attempts: " + r.last_error); }
+        if page.len() < 1000 { break; }
+        after = page[page.len() - 1].seq;
+    }
+    if lines.len() == 0 { return Ok("no dead jobs"); }
+    Ok(lines.join("\n"))
 }
 
 fn requeue(db: Db, id: Str, now: Int) -> Result<Str, Str> {
     if id == "" { return Err("requeue needs a job id: `--value \"cmd=requeue ID\"`"); }
     if flow::requeue(db, id, now)? { return Ok("requeued " + id); }
-    let rs = db.query("SELECT state FROM jobs WHERE id = ?", [SqlValue::Text(id)]).map_err(|e| "database error: " + e.to_str())?;
-    if rs.len() == 0 { return Err("no job `" + id + "`"); }
-    Err("job `" + id + "` is " + rs[0][0].as_str().unwrap_or("") + "; only a dead job is requeued")
+    let found = jobqueue::get(db, schema::queue(), id).map_err(|e| "database error: " + jobqueue::err_str(e))?;
+    let Some(r) = found else { return Err("no job `" + id + "`"); };
+    Err("job `" + id + "` is " + jobqueue::state_str(r.state) + "; only a dead job is requeued")
 }
 
 // Read-only, so it works on any database, migrated or not.

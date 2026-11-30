@@ -174,7 +174,7 @@ $ kio run fetch.kio --http api=http://127.0.0.1:8080 --http-methods api=POST
 KIO=../kiolang/target/release/kio ./test.sh
 ```
 
-[examples/flow](examples/flow) routes with kiolang's `libs/router` and migrates its schema with `libs/sqlmigrate`, both vendored in [vendor/](vendor) and pinned in its `kio.deps`; it needs kio 0.1.13 or later.
+[examples/flow](examples/flow) routes with kiolang's `libs/router`, keeps its jobs in `libs/jobqueue` and migrates its schema with `libs/sqlmigrate`, all vendored in [vendor/](vendor) and pinned in its `kio.deps`; it needs kio 0.1.13 or later.
 
 ## License
 

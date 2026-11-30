@@ -1,31 +1,24 @@
-# F1.2's four mutation checks (README, "Mutation checks"), each a wrong behaviour a test must catch.
+# F1.2's mutation checks (README, "Mutation checks"), each a wrong behaviour a test must catch.
 # FLOW_KEY=test-key kio review worker.kio --base worker.kio --test-grants test.grants --mutations flow.mutants --mutants 0
 # An entry: `function: what it breaks`, then `-` text that occurs once in that function, `+` its
 # replacement. A `?` stays bound (`OR 1` drops a condition), so the mutant fails on behaviour, not SQL.
-flow::finish: a done update ignores the lease, so a stale worker completes a job it lost
-- SET state = 'done' WHERE id = ? AND lease = ?
-+ SET state = 'done' WHERE id = ? AND (lease = ? OR 1)
----
+# Since LIB25 the queue's SQL is libs/jobqueue's, a pinned dependency `kio review` does not mutate
+# ("a dependency is tested where it is written"): the lease fence on done, the claim's conditions, the
+# limit off by one, the lease following attempts, an unrecorded failure and an unrecorded lost lease
+# are hand mutants of the library, each failing its tests (kiolang libs/jobqueue/README.md, Tests).
+# The entries here check flow's use of it.
 flow::headers: no Idempotency-Key header, so the destination cannot dedup a retried POST
 - ["Content-Type: application/json", "Idempotency-Key: " + job.id]
 + ["Content-Type: application/json"]
 ---
-flow::try_claim: the claim UPDATE drops its conditions, so two workers can take one job
-- WHERE id = ? AND attempts = ? AND attempts < ? AND ((state IN ('pending', 'retry') AND next_ms <= ?) OR (state = 'claimed' AND lease_until <= ?))
-+ WHERE id = ? AND (1 OR (attempts = ? AND attempts < ? AND ((state IN ('pending', 'retry') AND next_ms <= ?) OR (state = 'claimed' AND lease_until <= ?))))
+flow::finish: a success is recorded as a failure, so delivered jobs are retried
+- None => jobqueue::done(db, qq, j),
++ None => jobqueue::fail(db, qq, j, "", now),
 ---
-flow::finish: off by one on the limit, so a job gets one attempt too many
-- job.attempts >= limit
-+ job.attempts > limit
+flow::finish: the caller's attempt limit is replaced by another, so a job gets too many attempts
+- jobqueue::Queue { max_attempts: limit, ..schema::queue() }
++ jobqueue::Queue { max_attempts: limit + 1, ..schema::queue() }
 ---
-flow::try_claim: the lease follows attempts again (F1.2's scheme), so a requeue brings an old lease back
-- lease = lease + 1
-+ lease = attempts + 1
----
-flow::finish: a failure is not recorded
-- last_error = ? WHERE
-+ last_error = '' || substr(?, 1, 0) WHERE
----
-flow::try_claim: a claim over an expired lease does not record the lost attempt
-- CASE WHEN state = 'claimed' THEN 'lease expired' ELSE last_error END
-+ last_error
+flow::q: the caller's lease is replaced by the library's 30 s default, so a crashed worker's job waits ten times longer
+- jobqueue::Queue { lease_ms: lease_ms, max_attempts: limit, ..schema::queue() }
++ jobqueue::Queue { max_attempts: limit, ..schema::queue() }

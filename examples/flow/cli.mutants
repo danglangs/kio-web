@@ -1,8 +1,10 @@
 # F1.4's CLI mutation checks. kio review cli.kio --base cli.kio --mutations cli.mutants --mutants 0
-flow::requeue_dead: every job is requeued, not only dead ones
-- WHERE state = 'dead'", [SqlValue::Int(now)])
-+ WHERE state = 'dead' OR 1", [SqlValue::Int(now)])
----
+# Since LIB25 requeue_dead's SQL is libs/jobqueue's (a dependency `kio review` does not mutate):
+# requeueing every job, not only dead ones, is a hand mutant of the library, failing its tests.
 flow::counts: a state's count is left at zero
-- n = r[1].as_int().unwrap_or(0);
-+ n = 0;
+- Ok([c.pending, c.claimed, c.retry, c.done, c.dead])
++ Ok([c.pending, c.claimed, c.retry, c.done, 0])
+---
+dead: the last error is not shown
+- " attempts: " + r.last_error
++ " attempts: "

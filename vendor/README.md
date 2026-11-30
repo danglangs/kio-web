@@ -8,3 +8,4 @@ then `kio deps pin` in each dependent example.
 |---|---|
 | router.kio | kiolang `libs/router/router.kio` (LIB2) |
 | sqlmigrate.kio | kiolang `libs/sqlmigrate/sqlmigrate.kio` (LIB8), used by examples/flow since F1.4 |
+| jobqueue.kio | kiolang `libs/jobqueue/jobqueue.kio` (LIB25), the queue under examples/flow |
