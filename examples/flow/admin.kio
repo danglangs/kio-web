@@ -1,0 +1,75 @@
+// F1.3, the API: list, show and requeue jobs, behind a bearer token whose sha256 hex is a key
+// in `tokens` (`token:<hex>`, value: the token's name). The token itself is never stored.
+
+const STATES: Str = "pending claimed retry done dead";
+const COLUMNS: Str = "rowid, id, state, attempts, received_ms, next_ms, lease_until, body";
+
+// Ok when `Authorization: Bearer <t>` names a stored token; a 401 otherwise, a 503 when the store
+// fails. The lookup is by the token's hash, so its timing tells nothing about a stored token.
+pub fn authorize(tokens: Kv, r: router::Request) -> Result<(), router::Response> {
+    let denied = router::with_header(router::error(401, "a bearer token is required"), "www-authenticate", "Bearer");
+    let Some(h) = router::header(r, "authorization") else { return Err(denied); };
+    let Some(t) = h.strip_prefix("Bearer ") else { return Err(denied); };
+    if t.trim() == "" { return Err(denied); }
+    match tokens.get("token:" + t.trim().sha256().to_hex()) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(router::with_header(router::error(401, "unknown token"), "www-authenticate", "Bearer")),
+        Err(_) => Err(router::error(503, "token store unavailable")),
+    }
+}
+
+fn db_err() -> router::Response { router::error(500, "database error") }
+
+// One row of COLUMNS as JSON; `full` adds the body (as JSON: ingest stored only valid JSON) and
+// lease_until.
+fn job(r: List<SqlValue>, full: Bool) -> Json {
+    let mut j = Json::obj().with("id", Json::Str(r[1].as_str().unwrap_or(""))).with("state", Json::Str(r[2].as_str().unwrap_or("")))
+        .with("attempts", Json::Num(r[3].as_int().unwrap_or(0))).with("received_ms", Json::Num(r[4].as_int().unwrap_or(0)))
+        .with("next_ms", Json::Num(r[5].as_int().unwrap_or(0)));
+    if full {
+        let text = r[7].as_str().unwrap_or("");
+        j = j.with("lease_until", Json::Num(r[6].as_int().unwrap_or(0))).with("body", text.parse_json().unwrap_or(Json::Str(text)));
+    }
+    j
+}
+
+// GET /jobs?state=S&limit=N&after=C: jobs in arrival order, `limit` (1-500, default 100) at a time,
+// `state` one of STATES or absent for all. `next` is the `after` for the following page, null at
+// the end.
+pub fn list(db: Db, q: Map<Str, List<Str>>) -> Result<router::Response, router::Response> {
+    let limit = router::query_int(q, "limit", 100, 1, 500)?;
+    let after = router::query_int(q, "after", 0, 0, 9007199254740991)?;
+    let state = router::first(q, "state").unwrap_or("");
+    if state != "" && !STATES.split(" ").contains(state) {
+        return Err(router::error(400, "query parameter `state` must be one of: " + STATES.split(" ").join(", ")));
+    }
+    if !flow::init(db) { return Err(db_err()); }
+    let rows = db.query("SELECT " + COLUMNS + " FROM jobs WHERE rowid > ? AND (? = '' OR state = ?) ORDER BY rowid LIMIT ?",
+        [SqlValue::Int(after), SqlValue::Text(state), SqlValue::Text(state), SqlValue::Int(limit + 1)]).map_err(|e| db_err())?;
+    let page = rows.slice(0, rows.len().min(limit));
+    let next = if rows.len() > limit { Json::Num(page[limit - 1][0].as_int().unwrap_or(0)) } else { Json::Null };
+    Ok(router::json(200, Json::obj().with("jobs", Json::Arr(page.map(|r| job(r, false)))).with("next", next)))
+}
+
+fn find(db: Db, id: Str) -> Result<Json, router::Response> {
+    if !flow::init(db) { return Err(db_err()); }
+    let rows = db.query("SELECT " + COLUMNS + " FROM jobs WHERE id = ?", [SqlValue::Text(id)]).map_err(|e| db_err())?;
+    if rows.len() == 0 { return Err(router::error(404, "no job `" + id + "`")); }
+    Ok(job(rows[0], true))
+}
+
+// GET /jobs/:id
+pub fn show(db: Db, id: Str) -> Result<router::Response, router::Response> {
+    Ok(router::json(200, find(db, id)?))
+}
+
+// POST /jobs/:id/requeue: a dead job becomes pending, due now, attempts 0; the worker delivers it
+// again with the same Idempotency-Key. Any other state is a 409 and changes nothing.
+pub fn requeue(db: Db, id: Str, now: Int) -> Result<router::Response, router::Response> {
+    let done = flow::requeue(db, id, now).map_err(|e| db_err())?;
+    let j = find(db, id)?;
+    if !done {
+        return Err(router::error(409, "job `" + id + "` is " + j.get_str("state").unwrap_or("") + "; only a dead job is requeued"));
+    }
+    Ok(router::json(200, j))
+}

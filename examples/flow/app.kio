@@ -1,23 +1,66 @@
-// flow F1.1, Ingest: POST /events takes a signed JSON event and stores it as a job.
-//   POST /events  header X-Signature: hex HMAC-SHA256 of the raw body; body {"id": Str, ..}
-//     202 {"accepted":true}   the job row is committed (state pending, attempts 0) before this is sent
-//     200 {"duplicate":true}  the id is already stored; nothing changes (the first body stays)
-//     401 {"error":..}        signature missing, not hex or wrong; nothing is parsed or stored
-//     400 {"error":..}        signed, but the body is not JSON or has no string "id"
-//     500 {"error":..}        database failure; the sender may retry
-// Grants: `--hmac key=env:FLOW_KEY:verify --clock now --db db=flow.db`.
-mod web;
-mod api;
+// flow: the service under `--listen`.
+//   F1.1  POST /events               a signed event becomes a job (202 new, 200 replay, 401, 400, 500)
+//   F1.3  GET  /jobs?state=&limit=&after=   jobs in arrival order, a page at a time
+//         GET  /jobs/:id             one job, its body included
+//         POST /jobs/:id/requeue     a dead job back to pending with its attempts reset
+//   /jobs routes need `Authorization: Bearer <token>`; `tokens` holds each token's sha256 hex, never
+//   the token. Routing (404, 405 with `allow`, 400 for bad encoding) is libs/router's.
+// Grants: `--hmac key=env:FLOW_KEY:verify --clock now --db db=flow.db --kv tokens=tokens.kv:ro`.
+mod router;
 mod flow;
+mod admin;
 mod tests;
 
-enum Act { Ingest }
+enum Act { Ingest, List, Show, Requeue }
 
-fn main(req: Incoming, res: Outgoing, key: Hmac, now: Clock, db: Db) -> Result<(), WebErr> {
-    let r = web::request(req);
-    let out = match web::dispatch([web::post("/events", Act::Ingest)], r) {
-        Some(_) => flow::ingest(key, db, now.now_ms(), web::header(r, "x-signature"), r.body),
-        None => web::not_found(),
-    };
-    web::send(res, out)
+fn routes() -> List<router::Route<Act>> {
+    [router::post("/events", Act::Ingest), router::get("/jobs", Act::List), router::get("/jobs/:id", Act::Show),
+     router::post("/jobs/:id/requeue", Act::Requeue)]
+}
+
+fn main(req: Incoming, res: Outgoing, key: Hmac, now: Clock, db: Db, tokens: Kv) -> Result<(), WebErr> {
+    let r = router::request(req);
+    router::send(res, handle(r, key, now, db, tokens).unwrap_or_else(|e| e))
+}
+
+fn handle(r: router::Request, key: Hmac, now: Clock, db: Db, tokens: Kv) -> Result<router::Response, router::Response> {
+    let m = router::route(routes(), r)?;
+    match m.action {
+        Act::Ingest => Ok(flow::ingest(key, db, now.now_ms(), router::header(r, "x-signature"), r.body)),
+        Act::List => { admin::authorize(tokens, r)?; admin::list(db, router::query(r)?) }
+        Act::Show => { admin::authorize(tokens, r)?; admin::show(db, router::param(m, "id")) }
+        Act::Requeue => { admin::authorize(tokens, r)?; admin::requeue(db, router::param(m, "id"), now.now_ms()) }
+    }
+}
+
+#[test]
+fn routes_have_no_problems() {
+    assert_eq(router::problems(routes()), []);
+}
+
+fn call(method: Str, target: Str, auth: Str, key: Hmac, now: Clock, db: Db, tokens: Kv) -> Int {
+    let names: List<Str> = if auth == "" { [] } else { ["authorization"] };
+    let values: List<Str> = if auth == "" { [] } else { [auth] };
+    let r = router::parse(method, target, names, values, "".to_bytes());
+    match handle(r, key, now, db, tokens) { Ok(x) => x.status, Err(x) => x.status }
+}
+
+// Every /jobs route needs the token; each reaches its handler with it; POST /events reads its
+// signature header and needs no token.
+#[test]
+fn every_route_reaches_its_handler(key: Hmac, now: Clock, db: Db, tokens: Kv) {
+    let body = "{\"id\":\"a\"}".to_bytes();
+    let sig = match key.sign(body) { Ok(m) => m.to_hex(), Err(_) => "" };
+    let ev = router::parse("POST", "/events", ["X-Signature"], [sig], body);
+    assert_eq(handle(ev, key, now, db, tokens).map(|x| x.status), Ok(202));
+    assert_eq(tokens.set("token:" + "t".sha256().to_hex(), "test".to_bytes()), Ok(()));
+    for a in ["", "Bearer u"] {
+        assert_eq([call("GET", "/jobs", a, key, now, db, tokens), call("GET", "/jobs/a", a, key, now, db, tokens),
+            call("POST", "/jobs/a/requeue", a, key, now, db, tokens)], [401, 401, 401]);
+    }
+    assert_eq([call("GET", "/jobs?state=pending", "Bearer t", key, now, db, tokens), call("GET", "/jobs/a", "Bearer t", key, now, db, tokens),
+        call("POST", "/jobs/a/requeue", "Bearer t", key, now, db, tokens), call("GET", "/jobs/b", "Bearer t", key, now, db, tokens)],
+        [200, 200, 409, 404]);
+    assert_eq([call("POST", "/events", "", key, now, db, tokens), call("GET", "/events", "", key, now, db, tokens),
+        call("DELETE", "/jobs/a", "Bearer t", key, now, db, tokens), call("GET", "/nope", "", key, now, db, tokens)], [401, 405, 405, 404]);
 }

@@ -1,0 +1,32 @@
+// flow F1.3: store an API token's sha256 hex in the token store, under a name. The token never
+// reaches this program: the operator hashes it.
+//   kio run token.kio --kv tokens=tokens.kv --value hash=$(printf %s "$T" | shasum -a 256 | cut -c1-64) --value name=ops
+// Prints the key it set. An empty name (`--value name=`) removes that token instead.
+
+// The store key for a token hash: 64 lowercase hex digits, else None.
+fn token_key(hash: Str) -> Option<Str> {
+    if hash.len() != 64 { return None; }
+    for b in hash.to_bytes() {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return None; }
+    }
+    Some("token:" + hash)
+}
+
+fn main(tokens: Kv, hash: Value, name: Value) -> Result<Str, Str> {
+    let Some(k) = token_key(hash.get()) else { return Err("hash must be 64 lowercase hex digits (sha256 of the token)"); };
+    let n = name.get();
+    let done = if n == "" { tokens.delete(k) } else { tokens.set(k, n.to_bytes()) };
+    match done {
+        Ok(_) => Ok(k),
+        Err(e) => Err("token store: " + e.to_str()),
+    }
+}
+
+#[test]
+fn a_token_key_is_its_hash() {
+    let h = "test-token".sha256().to_hex();
+    assert_eq(token_key(h), Some("token:" + h));
+    assert_eq(token_key(h.to_uppercase()), None);
+    assert_eq(token_key(h.slice(0, 63)), None);
+    assert_eq(token_key("test-token"), None);
+}

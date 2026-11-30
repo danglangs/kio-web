@@ -1,3 +1,3 @@
-# kio-web's library files this directory's programs load (kio.deps: kio guide, Dependencies)
-web  ../../web.kio  sha256:a3e9ee9a82f8fd1da56a2ffbc62496316f64e42d090650bb51eff810c42a8c67
-api  ../../api.kio  sha256:a1cfa9ae53c285e2a20e12d8e1e1c65939b41ddd512fd8d8d7cb59bb30d80a5d
+# libs/router from a sibling kiolang checkout (kio guide, Dependencies). A relative path to
+# ../../../kiolang until router is published somewhere kio-web can pin without one.
+router  ../../../kiolang/libs/router/router.kio  sha256:451676e35b7527380da442e80c18cf8560f1873894d7e26c66d48001f3cd24d6

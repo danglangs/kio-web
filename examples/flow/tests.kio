@@ -4,11 +4,11 @@ fn sig_of(key: Hmac, body: Bytes) -> Option<Str> {
     match key.sign(body) { Ok(m) => Some(m.to_hex()), Err(_) => None }
 }
 
-fn signed(key: Hmac, db: Db, body: Str) -> web::Response {
+fn signed(key: Hmac, db: Db, body: Str) -> router::Response {
     flow::ingest(key, db, 1000, sig_of(key, body.to_bytes()), body.to_bytes())
 }
 
-fn body_of(r: web::Response) -> Str { r.body.to_str() }
+fn body_of(r: router::Response) -> Str { r.body.to_str() }
 
 #[test]
 fn new_event_is_202_and_a_pending_row(key: Hmac, db: Db) {
@@ -134,7 +134,7 @@ fn add(db: Db, id: Str, now: Int) {
 }
 
 fn claimed(db: Db, now: Int, limit: Int) -> flow::Job {
-    let Some(j) = flow::claim(db, now, LEASE, limit) else { assert(false, "nothing to claim"); return flow::Job { id: "", body: "", attempts: 0 }; };
+    let Some(j) = flow::claim(db, now, LEASE, limit) else { assert(false, "nothing to claim"); return flow::Job { id: "", body: "", attempts: 0, lease: 0 }; };
     j
 }
 
@@ -213,7 +213,7 @@ fn every_attempt_carries_the_event_id_as_the_key(db: Db) {
 }
 
 enum Crash { Never, BeforePost, AfterPost }
-enum Op { Ingest(Int), Claim, Poach(Int, Int), Work(Int, Bool, Crash), Advance(Int) }
+enum Op { Ingest(Int), Claim, Poach(Int, Int), Work(Int, Bool, Crash), Advance(Int), Requeue(Int) }
 
 // The reference: one record per job, in arrival order.
 struct M { id: Str, state: Str, attempts: Int, lease: Int, until: Int, next: Int }
@@ -233,7 +233,7 @@ fn due(m: M, now: Int, limit: Int) -> Bool {
 }
 
 fn take(m: M, now: Int) -> M {
-    M { state: "claimed", attempts: m.attempts + 1, lease: m.attempts + 1, until: now + LEASE, ..m }
+    M { state: "claimed", attempts: m.attempts + 1, lease: m.lease + 1, until: now + LEASE, ..m }
 }
 
 // The key a worker would send for this job, read from the real request headers.
@@ -258,6 +258,13 @@ fn step(db: Db, w: World, op: Op, limit: Int) -> World {
             if find(ms, id) < 0 { ms.push(M { id: id, state: "pending", attempts: 0, lease: 0, until: 0, next: now }); }
         }
         Op::Advance(n) => { now = now + clamp(n, 3000); }
+        Op::Requeue(n) => {
+            let id = "j" + clamp(n, 3).to_str();
+            let i = find(ms, id);
+            let dead = i >= 0 && ms[i].state == "dead";
+            assert_eq(flow::requeue(db, id, now), Ok(dead));
+            if dead { ms[i] = M { state: "pending", attempts: 0, next: now, ..ms[i] }; }
+        }
         Op::Claim => {
             let got = flow::claim(db, now, LEASE, limit);
             ms = ms.map(|m| if m.state == "claimed" && m.until <= now && m.attempts >= limit { M { state: "dead", ..m } } else { m });
@@ -267,6 +274,7 @@ fn step(db: Db, w: World, op: Op, limit: Int) -> World {
                     assert(i >= 0 && due(ms[i], now, limit), "claimed a job that is not due");
                     ms[i] = take(ms[i], now);
                     assert_eq(job.attempts, ms[i].attempts);
+                    assert_eq(job.lease, ms[i].lease);
                     held.push(job);
                 }
                 None => { for m in ms { assert(!due(m, now, limit), "a due job was not claimed"); } }
@@ -278,7 +286,7 @@ fn step(db: Db, w: World, op: Op, limit: Int) -> World {
             let got = flow::try_claim(db, id, clamp(seen, 6), now, LEASE, limit);
             let ok = i >= 0 && ms[i].attempts == clamp(seen, 6) && due(ms[i], now, limit);
             assert_eq(got.is_some(), ok);
-            if ok { ms[i] = take(ms[i], now); held.push(got.unwrap_or(flow::Job { id: "", body: "", attempts: 0 })); }
+            if ok { ms[i] = take(ms[i], now); held.push(got.unwrap_or(flow::Job { id: "", body: "", attempts: 0, lease: 0 })); }
         }
         Op::Work(n, ok, crash) => {
             if held.len() > 0 {
@@ -286,7 +294,7 @@ fn step(db: Db, w: World, op: Op, limit: Int) -> World {
                 if crash != Crash::BeforePost { posted.push(key_of(job)); }
                 if crash == Crash::Never {
                     let i = find(ms, job.id);
-                    let mine = ms[i].state == "claimed" && ms[i].lease == job.attempts;
+                    let mine = ms[i].state == "claimed" && ms[i].lease == job.lease;
                     assert_eq(flow::finish(db, job, ok, now, limit), mine);
                     if mine {
                         let to = if job.attempts >= limit { "dead" } else { "retry" };
@@ -333,4 +341,120 @@ fn stale_completion_changes_nothing(db: Db, ok: Bool, gap: Int, late: Int) {
     assert(!flow::finish(db, old, ok, LEASE + clamp(gap, 5000) + clamp(late, 5000), 5), "stale finish applied");
     assert_eq(flow::jobs(db), before);
     assert(flow::finish(db, fresh, true, 0, 5), "current finish");
+}
+
+// ---- F1.3: the API. Run: kio test app.kio --grants test.grants
+
+// A worker whose lease expired at the limit (the job reaped dead), then requeued and claimed
+// again: the old worker's lease must never match the new claim's, however many attempts follow.
+#[test]
+fn a_worker_that_lost_a_requeued_job_changes_nothing(db: Db) {
+    add(db, "a", 0);
+    let old = claimed(db, 0, 1);
+    assert_eq(flow::claim(db, LEASE, LEASE, 1), None);
+    assert_eq(job_line(db, "a").split("|")[1], "dead");
+    assert_eq(flow::requeue(db, "a", 2000), Ok(true));
+    let fresh = claimed(db, 2000, 1);
+    let before = flow::jobs(db);
+    assert(!flow::finish(db, old, true, 2001, 1), "the old worker completed the requeued job");
+    assert_eq(flow::jobs(db), before);
+    assert(flow::finish(db, fresh, true, 2002, 1), "current done");
+}
+
+fn req(target: Str, auth: Str) -> router::Request {
+    let names: List<Str> = if auth == "" { [] } else { ["Authorization"] };
+    let values: List<Str> = if auth == "" { [] } else { [auth] };
+    router::parse("GET", target, names, values, "".to_bytes())
+}
+
+fn grant(tokens: Kv, token: Str) {
+    assert_eq(tokens.set("token:" + token.sha256().to_hex(), "test".to_bytes()), Ok(()));
+}
+
+fn status(r: Result<router::Response, router::Response>) -> Int {
+    match r { Ok(x) => x.status, Err(x) => x.status }
+}
+
+fn text(r: Result<router::Response, router::Response>) -> Str {
+    match r { Ok(x) => x.body.to_str(), Err(x) => x.body.to_str() }
+}
+
+#[test]
+fn only_a_stored_token_is_authorized(tokens: Kv) {
+    grant(tokens, "good");
+    assert(admin::authorize(tokens, req("/jobs", "Bearer good")).is_ok(), "stored token");
+    let denied = ["", "good", "Basic good", "bearer good", "Bearer ", "Bearer bad", "Bearer goodx"];
+    for a in denied {
+        let Err(e) = admin::authorize(tokens, req("/jobs", a)) else { assert(false, "authorized: " + a); continue; };
+        assert_eq(e.status, 401);
+        let why = if a.starts_with("Bearer ") && a != "Bearer " { "unknown token" } else { "a bearer token is required" };
+        assert_eq(e.body.to_str(), "{\"error\":\"" + why + "\"}");
+        assert_eq(router::header(router::Request { headers: e.headers, ..req("/", "") }, "www-authenticate"), Some("Bearer"));
+    }
+    // The store holds the hash, not the token.
+    assert_eq(tokens.get("token:good"), Ok(None));
+}
+
+// Whatever the header, it passes only when it is `Bearer ` and the stored token (trimmed).
+#[test]
+fn no_other_header_is_authorized(tokens: Kv, h: Str) {
+    grant(tokens, "good");
+    let ok = h.strip_prefix("Bearer ").map(|t| t.trim()) == Some("good");
+    assert_eq(admin::authorize(tokens, req("/jobs", h)).is_ok(), ok);
+}
+
+fn listed(db: Db, target: Str) -> Str {
+    let r = req(target, "");
+    let Ok(q) = router::query(r) else { return "bad query"; };
+    let out = admin::list(db, q);
+    if status(out) != 200 { return status(out).to_str(); }
+    let Ok(j) = text(out).parse_json() else { return "not json"; };
+    let ids = j.get_list("jobs").unwrap_or([]).map(|x| x.get_str("id").unwrap_or("?") + ":" + x.get_str("state").unwrap_or("?"));
+    ids.join(" ") + " next=" + j.get("next").unwrap_or(Json::Null).to_json()
+}
+
+#[test]
+fn lists_filter_by_state_and_page(db: Db) {
+    assert_eq(listed(db, "/jobs"), " next=null");
+    for id in ["a", "b", "c", "d"] { add(db, id, 0); }
+    let j = claimed(db, 0, 3);
+    assert(flow::finish(db, j, true, 0, 3), "a done");
+    assert_eq(listed(db, "/jobs"), "a:done b:pending c:pending d:pending next=null");
+    assert_eq(listed(db, "/jobs?state=pending"), "b:pending c:pending d:pending next=null");
+    assert_eq(listed(db, "/jobs?state=done"), "a:done next=null");
+    assert_eq(listed(db, "/jobs?state=dead"), " next=null");
+    assert_eq(listed(db, "/jobs?limit=2"), "a:done b:pending next=2");
+    assert_eq(listed(db, "/jobs?limit=2&after=2"), "c:pending d:pending next=null");
+    assert_eq(listed(db, "/jobs?state=pending&limit=1&after=2"), "c:pending next=3");
+    assert_eq(listed(db, "/jobs?state=lost"), "400");
+    assert_eq(listed(db, "/jobs?limit=501"), "400");
+    assert_eq(listed(db, "/jobs?after=-1"), "400");
+}
+
+#[test]
+fn show_has_the_body_and_404s(db: Db) {
+    assert_eq(flow::store(db, "e/1", "{\"id\":\"e/1\",\"n\":2}", 7), Ok(true));
+    let out = admin::show(db, "e/1");
+    assert_eq(status(out), 200);
+    assert_eq(text(out), "{\"attempts\":0,\"body\":{\"id\":\"e/1\",\"n\":2},\"id\":\"e/1\",\"lease_until\":0,\"next_ms\":7,\"received_ms\":7,\"state\":\"pending\"}");
+    assert_eq(status(admin::show(db, "nope")), 404);
+}
+
+#[test]
+fn only_a_dead_job_is_requeued(db: Db) {
+    add(db, "a", 0);
+    let before = flow::jobs(db);
+    let out = admin::requeue(db, "a", 50);
+    assert_eq(status(out), 409);
+    assert_eq(text(out), "{\"error\":\"job `a` is pending; only a dead job is requeued\"}");
+    assert_eq(flow::jobs(db), before);
+    assert_eq(status(admin::requeue(db, "nope", 50)), 404);
+    let j = claimed(db, 0, 1);
+    assert(flow::finish(db, j, false, 100, 1), "dead after one attempt");
+    assert_eq(job_line(db, "a"), "a|dead|1|1|1000|1100");
+    assert_eq(status(admin::requeue(db, "a", 5000)), 200);
+    assert_eq(job_line(db, "a"), "a|pending|0|1|1000|5000");
+    assert_eq(status(admin::requeue(db, "a", 5001)), 409);
+    let again = claimed(db, 5000, 1);
+    assert_eq([again.attempts, again.lease], [1, 2]);
 }

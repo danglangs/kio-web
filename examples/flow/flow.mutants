@@ -17,3 +17,7 @@ flow::try_claim: the claim UPDATE drops its conditions, so two workers can take 
 flow::finish: off by one on the limit, so a job gets one attempt too many
 - job.attempts >= limit
 + job.attempts > limit
+---
+flow::try_claim: the lease follows attempts again (F1.2's scheme), so a requeue brings an old lease back
+- lease = lease + 1
++ lease = attempts + 1

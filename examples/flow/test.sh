@@ -2,6 +2,7 @@
 # flow F1.1: POST /events end to end: signatures, 202 after commit, replays, bad bodies, and that
 # a restart keeps the rows. Signs with sign.py (Python hmac). Then F1.2: the worker against dest.py
 # (dedup by Idempotency-Key): retries with backoff, a SIGKILL between POST and done, two workers.
+# Then F1.3: the /jobs API behind a bearer token whose hash is in a read-only Kv.
 # KIO=path/to/kio.
 set -e
 status=1
@@ -17,12 +18,21 @@ key=$FLOW_KEY
 FLOW_KEY=$key "$KIO" test app.kio --grants test.grants >/dev/null || { "$KIO" test app.kio --grants test.grants; exit 1; }
 "$KIO" check worker.kio --grants worker.grants >/dev/null || { "$KIO" check worker.kio --grants worker.grants; exit 1; }
 FLOW_KEY=$key "$KIO" test worker.kio --grants test.grants >/dev/null || { FLOW_KEY=$key "$KIO" test worker.kio --grants test.grants; exit 1; }
-grep -v -e '^--db ' -e '^--listen ' app.grants >"$store/run.grants"
+"$KIO" check token.kio >/dev/null || { "$KIO" check token.kio; exit 1; }
+"$KIO" test token.kio >/dev/null || { "$KIO" test token.kio; exit 1; }
+grep -v -e '^--db ' -e '^--listen ' -e '^--kv ' app.grants >"$store/run.grants"
+# token NAME TOKEN: store TOKEN's sha256 under NAME (an empty NAME removes it).
+token() {
+    "$KIO" run token.kio --kv tokens="$store/tokens.kv" --value hash="$(printf %s "$2" | shasum -a 256 | cut -c1-64)" \
+        --value name="$1" >/dev/null 2>>"$store/stderr" || { echo "FAIL token $1"; exit 1; }
+}
+tok1=t1-$$-5e2b9c
+token ops "$tok1"
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 base=http://127.0.0.1:$port
 start() {
     "$KIO" run app.kio --grants "$store/run.grants" --db db="$store/flow.db" \
-        --listen 127.0.0.1:$port >/dev/null 2>>"$store/stderr" &
+        --kv tokens="$store/tokens.kv:ro" --listen 127.0.0.1:$port >/dev/null 2>>"$store/stderr" &
     pid=$!
     for i in $(seq 50); do
         # the first POST also creates the table; 401 shows the server is up
@@ -93,7 +103,7 @@ printf '{"id":"\377"}' >"$store/bad.bin"
 out=$(curl -s -w ' %{http_code}' -X POST --data-binary @"$store/bad.bin" -H "X-Signature: $(python3 sign.py "$key" @"$store/bad.bin")" $base/events)
 case "$out" in *"not UTF-8"*" 400") n=$((n + 1)) ;; *) echo "FAIL non-UTF-8 body: $out"; exit 1 ;; esac
 # Other routes and methods.
-[ "$(curl -s -o /dev/null -w '%{http_code}' $base/events)" = 404 ] || { echo "FAIL GET /events"; exit 1; }
+[ "$(curl -s -o /dev/null -w '%{http_code}' $base/events)" = 405 ] || { echo "FAIL GET /events"; exit 1; }
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST $base/nope)" = 404 ] || { echo "FAIL POST /nope"; exit 1; }
 want_rows 'e1|pending|0
 e2|pending|0'
@@ -189,4 +199,72 @@ for i in 0 1 2 3 4 5 6 7 8 9; do
 done
 want "all done" "$(python3 db.py "$store/flow.db" "SELECT count(*) FROM jobs WHERE state='done' AND attempts=1 AND id LIKE 'j%'")" 10
 echo "ok: $w worker checks"
+
+# ---- F1.3: the API. The server and worker share the database; tokens are read from tokens.kv.
+a=0
+# api METHOD PATH [TOKEN]: "STATUS BODY".
+api() {
+    if [ $# -ge 3 ]; then
+        curl -s -w ' %{http_code}' -X "$1" -H "Authorization: Bearer $3" "$base$2"
+    else
+        curl -s -w ' %{http_code}' -X "$1" "$base$2"
+    fi | sed 's/\(.*\) \([0-9]*\)$/\2 \1/'
+}
+aw() { [ "$2" = "$3" ] || { echo "FAIL $1: want '$3', got '$2'"; exit 1; }; a=$((a + 1)); }
+has() { case "$2" in *"$3"*) a=$((a + 1)) ;; *) echo "FAIL $1: want '$3' in '$2'"; exit 1 ;; esac; }
+ids() { sed 's/^[0-9]* //' | python3 -c 'import json,sys; d=json.load(sys.stdin); print(" ".join(j["id"] for j in d["jobs"]), d["next"])'; }
+sql() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2]); c.commit()' "$store/flow.db" "$1"; }
+
+# Authorization: every /jobs route needs a stored token; POST /events does not.
+aw "no token" "$(api GET /jobs)" '401 {"error":"a bearer token is required"}'
+has "challenge" "$(curl -s -D - -o /dev/null $base/jobs | tr -d '\r')" 'www-authenticate: Bearer'
+aw "unknown token" "$(api GET /jobs wrong)" '401 {"error":"unknown token"}'
+aw "basic auth" "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Basic $tok1" $base/jobs)" 401
+aw "no token, show" "$(api GET /jobs/e1 | cut -c1-3)" 401
+aw "no token, requeue" "$(api POST /jobs/e1/requeue | cut -c1-3)" 401
+# Lists: arrival order, filtered by state, paged by `after`.
+all='e1 e2 e4 e5 e6 j0 j1 j2 j3 j4 j5 j6 j7 j8 j9'
+aw "list" "$(api GET /jobs "$tok1" | ids)" "$all None"
+aw "list done" "$(api GET '/jobs?state=done' "$tok1" | ids)" "$all None"
+aw "list pending" "$(api GET '/jobs?state=pending' "$tok1" | ids)" " None"
+aw "page 1" "$(api GET '/jobs?limit=2' "$tok1" | ids)" "e1 e2 2"
+aw "page 2" "$(api GET '/jobs?limit=2&after=2' "$tok1" | ids)" "e4 e5 4"
+aw "last page" "$(api GET '/jobs?limit=5&after=10' "$tok1" | ids)" "j5 j6 j7 j8 j9 None"
+aw "bad state" "$(api GET '/jobs?state=lost' "$tok1")" '400 {"error":"query parameter `state` must be one of: pending, claimed, retry, done, dead"}'
+aw "bad limit" "$(api GET '/jobs?limit=0' "$tok1")" '400 {"error":"query parameter `limit` must be an integer from 1 to 500"}'
+aw "list row" "$(api GET '/jobs?limit=1' "$tok1" | sed 's/"received_ms":[0-9]*,"state"/"received_ms":R,"state"/; s/"next_ms":[0-9]*/"next_ms":N/')" \
+    '200 {"jobs":[{"attempts":1,"id":"e1","next_ms":N,"received_ms":R,"state":"done"}],"next":1}'
+# One job, its body as JSON; ids are path-decoded.
+has "show" "$(api GET /jobs/e1 "$tok1")" '"body":{"id":"e1","kind":"order.paid","n":1}'
+has "show state" "$(api GET /jobs/e1 "$tok1")" '"state":"done"'
+check '{"id":"a b/c"}' 202 accepted
+has "show decoded id" "$(api GET /jobs/a%20b%2Fc "$tok1")" '"id":"a b/c"'
+aw "list pending again" "$(api GET '/jobs?state=pending' "$tok1" | ids)" "a b/c None"
+aw "show missing" "$(api GET /jobs/nope "$tok1")" '404 {"error":"no job `nope`"}'
+aw "methods" "$(curl -s -D - -o /dev/null -X PUT -H "Authorization: Bearer $tok1" $base/jobs | tr -d '\r' | grep -i '^allow:')" 'allow: GET, HEAD'
+aw "requeue is POST" "$(curl -s -D - -o /dev/null -H "Authorization: Bearer $tok1" $base/jobs/e1/requeue | tr -d '\r' | grep -i '^allow:')" 'allow: POST'
+# Requeue: only a dead job; it goes back to pending with attempts 0, and the worker delivers it again.
+aw "requeue done" "$(api POST /jobs/e1/requeue "$tok1")" '409 {"error":"job `e1` is done; only a dead job is requeued"}'
+aw "requeue missing" "$(api POST /jobs/nope/requeue "$tok1")" '404 {"error":"no job `nope`"}'
+ingest k1
+sql "UPDATE jobs SET state='dead', attempts=5, lease=5 WHERE id='k1'"
+aw "k1 dead" "$(state k1)" "dead|5"
+aw "requeue, no token" "$(api POST /jobs/k1/requeue | cut -c1-3)" 401
+aw "still dead" "$(state k1)" "dead|5"
+has "requeue dead" "$(api POST /jobs/k1/requeue "$tok1")" '"attempts":0'
+aw "k1 pending" "$(state k1)" "pending|0"
+aw "requeue twice" "$(api POST /jobs/k1/requeue "$tok1" | cut -c1-3)" 409
+aw "worker delivers it" "$(worker)" "Ok(2)"
+aw "k1 done" "$(state k1)" "done|1"
+aw "k1 posted once" "$(recv k1) $(apply k1)" "1 1"
+# Rotation: tokens.kv is read-only to the server and read on every request, so a token added or
+# removed by token.kio counts at once.
+tok2=t2-$$-0a9d41
+aw "not yet" "$(api GET /jobs/e1 "$tok2" | cut -c1-3)" 401
+token ci "$tok2"
+aw "added" "$(api GET /jobs/e1 "$tok2" | cut -c1-3)" 200
+token "" "$tok1"
+aw "removed" "$(api GET /jobs/e1 "$tok1" | cut -c1-3)" 401
+aw "other kept" "$(api GET /jobs/e1 "$tok2" | cut -c1-3)" 200
+echo "ok: $a api checks"
 status=0

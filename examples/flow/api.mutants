@@ -1,0 +1,29 @@
+# F1.3's mutation checks, each a wrong behaviour a test must catch.
+# FLOW_KEY=test-key kio review app.kio --base app.kio --test-grants test.grants --mutations api.mutants --mutants 0
+flow::requeue: a requeue of a job in any state, so a done or claimed job is delivered again
+- WHERE id = ? AND state = 'dead'
++ WHERE id = ? AND (state = 'dead' OR 1)
+---
+flow::requeue: a requeue resets the lease too, so a worker that lost the job matches a later claim
+- SET state = 'pending', attempts = 0, next_ms = ?
++ SET state = 'pending', attempts = 0, lease = 0, next_ms = ?
+---
+admin::authorize: any token that is present passes
+- Ok(None) => Err(router::with_header(router::error(401, "unknown token"), "www-authenticate", "Bearer")),
++ Ok(None) => Ok(()),
+---
+admin::authorize: the token is looked up as given, so the store would have to hold tokens, not hashes
+- tokens.get("token:" + t.trim().sha256().to_hex())
++ tokens.get("token:" + t.trim())
+---
+admin::list: the state filter is ignored
+- (? = '' OR state = ?)
++ (? = '' OR state = ? OR 1)
+---
+admin::list: `next` points one row too far, so paging skips a job
+- page[limit - 1][0]
++ rows[limit][0]
+---
+handle: GET /jobs/:id without the token check
+- admin::authorize(tokens, r)?; admin::show
++ admin::show

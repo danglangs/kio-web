@@ -1,5 +1,7 @@
 # flow
 
+One section per step (F1.1 Ingest, F1.2 Worker, F1.3 API); each shows the code and reports as they were at that step.
+
 A durable workflow service in kio-web, built in steps. **F1.1, Ingest** is the front door: `POST /events` takes a signed JSON event and stores it as a job for the worker step to pick up later.
 
 | Request | Answer |
@@ -9,7 +11,7 @@ A durable workflow service in kio-web, built in steps. **F1.1, Ingest** is the f
 | `X-Signature` missing, not hex, or not the HMAC-SHA256 hex of the raw body | 401, nothing parsed or stored |
 | signed, but not JSON, not UTF-8, or no string `id` | 400 |
 | database failure | 500 |
-| any other route or method | 404 |
+| any other route or method | 404 (since F1.3: 405 with `allow` for a known path, JSON bodies; routing is libs/router's) |
 
 Files: [app.kio](app.kio) (`main`, 23 lines), [flow.kio](flow.kio) (`ingest`, the handler: capabilities plus plain values, so tests call it), [tests.kio](tests.kio) (kio tests and properties), [test.sh](test.sh) (end to end over HTTP), [app.grants](app.grants), [test.grants](test.grants).
 
@@ -246,3 +248,88 @@ The same program on both sides, so the page holds only the tests and the mutants
 8. **An event id with a CR/LF or non-ASCII byte** is `HttpErr::Invalid` as a header, so such a job is retried to `dead`; F1.1 accepts any string id. Not fixed: validating ids belongs in ingest (a new 400), which F1.1's contract does not have.
 
 `kio check` errors hit: 0. Failures along the way were `kio test` assertions that were my own mistakes (the model's `next_ms` for a dead job, and `add` asserting a new id in a property that repeats ids); both were clear. A mutation run once failed silently into the wrong table because of friction 5.
+
+# F1.3, API
+
+Needs kio 0.1.13 or later. Three routes on the same server (`app.kio`), routed with kiolang's [libs/router](https://github.com/danglangs/kiolang/tree/main/libs/router) (its first real user), each behind a bearer token:
+
+| Request | Answer |
+|---|---|
+| `GET /jobs?state=S&limit=N&after=C` | 200 `{"jobs":[{"attempts","id","next_ms","received_ms","state"}..],"next":C2}` in arrival order; `state` one of pending, claimed, retry, done, dead (else 400); `limit` 1-500, default 100; `next` is the `after` for the next page, `null` at the end |
+| `GET /jobs/:id` | 200, the row plus `lease_until` and `body` (the stored event, as JSON); 404 `no job `id``. `:id` is percent-decoded (`a%20b%2Fc` is `a b/c`) |
+| `POST /jobs/:id/requeue` | a `dead` job: 200, now `pending`, attempts 0, due now; the worker delivers it again with the same `Idempotency-Key`, so a destination that applied it already does not apply it twice. Any other state: 409, nothing changes. 404 for no job |
+| any `/jobs` route without `Authorization: Bearer <token>` of a stored token | 401 + `www-authenticate: Bearer`; 503 if the token store fails |
+
+**Tokens.** `tokens: Kv` holds `token:<sha256 hex of the token>` -> a name; the server never stores or sees a token at rest, and the lookup is by hash, so its timing says nothing about a stored token. The server has `--kv tokens=tokens.kv:ro` (its report line is `tokens get`; `kio run` refuses a program that could write a `:ro` store), and reads the file on every request, so tokens added or removed by [token.kio](token.kio) count at once. token.kio never sees the token either: the operator hashes it.
+
+```
+kio run token.kio --kv tokens=tokens.kv --value hash=$(printf %s "$T" | shasum -a 256 | cut -c1-64) --value name=ops   # add
+kio run token.kio --kv tokens=tokens.kv --value hash=... --value name=                                                  # remove
+curl -H "Authorization: Bearer $T" 'localhost:8080/jobs?state=dead'
+```
+
+A read-only store must exist before the server starts (`--kv tokens=tokens.kv:ro: tokens.kv does not exist`, hint: run the writer once first).
+
+**A fencing bug requeue would have caused, and the fix.** F1.2's lease was the attempt number. A requeue resets attempts to 0, so the lease numbers repeat: a worker that lost its job (lease 1, expired, the job reaped `dead`) could, after a requeue and a new claim (lease 1 again), complete a claim it does not hold. `a_worker_that_lost_a_requeued_job_changes_nothing` failed on F1.2's scheme. The fix: `lease = lease + 1` on every claim, a requeue never touches `lease`, and `Job` carries the lease it was claimed under (`flow::try_claim` is now one `UPDATE .. RETURNING body, lease` through `exec_rows`, hence the worker's `+exec_rows`). The reference model's `Requeue` op found nothing in 3,000 cases at seed 2 under the old scheme (the sequence it needs is 6 specific operations long); the example test and the `try_claim` mutant in flow.mutants are what hold it.
+
+Files: [app.kio](app.kio) (`routes`, `handle`: each `/jobs` branch calls `admin::authorize` first, on one line), [admin.kio](admin.kio) (`authorize`, `list`, `show`, `requeue`), [flow.kio](flow.kio) (`requeue`; the lease change), [token.kio](token.kio), [api.mutants](api.mutants), [FRICTION-F1.3.md](FRICTION-F1.3.md).
+
+**Dependencies.** `kio.deps` lists only `router`, at `../../../kiolang/libs/router/router.kio`: a relative path to a kiolang checkout beside kio-web (`~/code/github/kiolang` next to `~/code/github/kio-web`), pinned by sha256. Chosen until router has a home kio-web can pin without a sibling checkout; with kio-web alone, every `flow` command stops at `cannot read ../../../kiolang/libs/router/router.kio`. `flow.kio`'s responses are `router::Response` now, so `web` and `api` are no longer loaded.
+
+## Authority
+
+`kio check app.kio --grants app.grants`:
+
+```
+main             : req body header_names header_values method target, res send, key verify, now now_ms, db exec query, tokens get
+admin::authorize : tokens get
+admin::find      : db exec query
+admin::list      : db exec query
+admin::requeue   : db exec query
+admin::show      : db exec query
+flow::ingest     : key verify, db exec
+flow::init       : db exec
+flow::requeue    : db exec
+flow::store      : db exec
+handle           : key verify, now now_ms, db exec query, tokens get
+router::request  : req body header_names header_values method target
+router::send     : res send
+```
+
+`kio check app.kio --base <F1.2>/app.kio` and the same for the worker (`--detail` for the per-function lines):
+
+```
+~ db: Db (+query)
++ tokens: Kv (get)
+authority added (exit 3); --detail lists each function
+
+dep api removed
+dep router added
+dep web removed
+```
+
+```
+~ db: Db (+exec_rows)
+authority added (exit 3); --detail lists each function
+
+dep api removed
+dep router added
+dep web removed
+```
+
+The server gains `query` (reading jobs: before F1.3 it could only write them) and `tokens get`, never a write to the token store; the worker gains `exec_rows` for the claim. Router adds no authority of its own: only `router::request` and `router::send` touch the host, as kio-web's `web::request`/`web::send` did. `kio check token.kio`: `main : tokens delete set, hash get, name get`.
+
+## Tests
+
+`FLOW_KEY=test-key kio test app.kio --grants test.grants`: 26 passed (F1.2's 18, 8 new); `kio test worker.kio` 24 (the two in app.kio are the root's); `kio test token.kio` 1. New:
+
+- `every_route_reaches_its_handler` (in app.kio: tests cannot call the root's `handle` from tests.kio): a signed `POST /events` through `handle` is 202 with no token; each `/jobs` route is 401 with no token or an unknown one, and with the token 200, 200, 409, 404; a wrong method is 405.
+- `only_a_stored_token_is_authorized`, and the property `no_other_header_is_authorized` (any header: authorized exactly when it is `Bearer ` and the stored token).
+- `lists_filter_by_state_and_page`, `show_has_the_body_and_404s`, `only_a_dead_job_is_requeued`, `a_worker_that_lost_a_requeued_job_changes_nothing`.
+- `db_equals_model_and_nothing_is_stranded` gains a `Requeue` op: a requeue succeeds exactly when the model's job is dead, and the Db equals the model after it.
+
+`./test.sh` adds 37 API checks to F1.1's 27 and F1.2's 34, against the running server and worker: 401s (none, unknown, `Basic`, each route), lists by state and page, `limit`/`state` 400s, a percent-decoded id, 405 `allow` lines, requeue of a done job (409), of a job set `dead` in SQL (200, then the worker delivers it once and it is `done|1`), a second requeue (409), and token rotation while the server runs (a token added by token.kio works at once; a removed one is 401 at once).
+
+**Mutants.** [api.mutants](api.mutants), 7 entries, all killed (`kio review app.kio --base app.kio --test-grants test.grants --mutations api.mutants --mutants 0`): requeue of any state, requeue resetting the lease, an unknown token passing, the token looked up unhashed, the state filter ignored, `next` one row too far, and `GET /jobs/:id` without its token check. flow.mutants gains F1.2's lease scheme (`lease = attempts + 1`), killed by the requeue test; its four others still killed. `kio review app.kio --base <F1.2>/app.kio --test-grants test.grants --entry worker.kio --mutations api.mutants`: exit 3 (authority added); 20 of 27 killed (generated 13 of 20 at seed 1, of 156 sites). After it, a test was added for the one survivor that mattered (`handle` reading `""` for the `x-signature` header); the others are error texts no test reads (`database error`, `a bearer token is required`, since read), `db_err`'s 500, a `unwrap_or(0)` fallback, and `show`'s `Ok` to `Err` (equivalent: both sides are sent).
+
+Not shown by kio: what a list or show reveals (bodies are customer data; the report says `db query`, not which columns), and the SQL text.

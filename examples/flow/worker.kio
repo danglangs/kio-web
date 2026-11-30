@@ -3,9 +3,9 @@
 // Delivery is at least once: a crash after the POST and before `done` means the next attempt
 // POSTs again, so every attempt carries `Idempotency-Key: <event id>` and the destination dedups.
 // Grants: `--db db=flow.db --clock now --http dest=.. --http-methods dest=POST --http-header dest=..`.
-mod web;
-mod api;
+mod router;
 mod flow;
+mod admin;
 mod tests;
 
 const LEASE_MS: Int = 3000;
