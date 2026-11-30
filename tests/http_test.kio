@@ -22,8 +22,9 @@ fn main(api: Http) -> Int {
         Ok(_) => { return 7; }
         Err(e) => { if !e.starts_with("status 404: {\"error\"") { return 8; } }
     }
-    // A method the grant lacks.
-    match http::json_request(api, "PATCH", "/echo", Json::Null) {
+    // A method the grant lacks, built at run time: a literal is refused before the run starts.
+    let patch = "PAT" + "CH";
+    match http::json_request(api, patch, "/echo", Json::Null) {
         Ok(_) => { return 9; }
         Err(e) => { if !e.starts_with("denied") { return 10; } }
     }
