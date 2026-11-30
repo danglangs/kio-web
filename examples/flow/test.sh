@@ -2,7 +2,8 @@
 # flow F1.1: POST /events end to end: signatures, 202 after commit, replays, bad bodies, and that
 # a restart keeps the rows. Signs with sign.py (Python hmac). Then F1.2: the worker against dest.py
 # (dedup by Idempotency-Key): retries with backoff, a SIGKILL between POST and done, two workers.
-# Then F1.3: the /jobs API behind a bearer token whose hash is in a read-only Kv.
+# Then F1.3: the /jobs API behind a bearer token whose hash is in a read-only Kv. Then F1.4: the
+# CLI, and migrate.kio upgrading an F1.3 database (rows kept, a rerun a no-op, a failed run retried).
 # KIO=path/to/kio.
 set -e
 status=1
@@ -20,6 +21,14 @@ FLOW_KEY=$key "$KIO" test app.kio --grants test.grants >/dev/null || { "$KIO" te
 FLOW_KEY=$key "$KIO" test worker.kio --grants test.grants >/dev/null || { FLOW_KEY=$key "$KIO" test worker.kio --grants test.grants; exit 1; }
 "$KIO" check token.kio >/dev/null || { "$KIO" check token.kio; exit 1; }
 "$KIO" test token.kio >/dev/null || { "$KIO" test token.kio; exit 1; }
+for p in migrate cli; do
+    "$KIO" check $p.kio >/dev/null || { "$KIO" check $p.kio; exit 1; }
+    "$KIO" test $p.kio >/dev/null || { "$KIO" test $p.kio; exit 1; }
+done
+"$KIO" check cli.kio --grants cli.grants --value cmd=counts >/dev/null || { echo "FAIL cli.grants do not bind"; exit 1; }
+# migrate DB: run migrate.kio on DB; prints its value, or ERR and the error.
+migrate() { "$KIO" run migrate.kio --db db="$1" --json 2>>"$store/stderr" | python3 -c "$jv"; }
+jv='import json,sys; d=json.load(sys.stdin); print(d["value"] if d["ok"] else "ERR " + d["errors"][0]["message"])'
 grep -v -e '^--db ' -e '^--listen ' -e '^--kv ' app.grants >"$store/run.grants"
 # token NAME TOKEN: store TOKEN's sha256 under NAME (an empty NAME removes it).
 token() {
@@ -64,6 +73,12 @@ want_rows() { [ "$(rows)" = "$1" ] || { echo "FAIL rows: want '$1', got '$(rows)
 
 start
 e1='{"id":"e1","kind":"order.paid","n":1}'
+# F1.4: until migrate.kio has run, a signed event is 503 and names it (a forged one is still 401).
+check "$e1" 503 'run migrate.kio first'
+check "$e1" 401 'bad signature' "$(python3 sign.py wrong-key "$e1")"
+[ "$(migrate "$store/flow.db")" = "applied 1, 2" ] || { echo "FAIL migrate"; exit 1; }
+[ "$(migrate "$store/flow.db")" = "up to date" ] || { echo "FAIL migrate again"; exit 1; }
+n=$((n + 2))
 check "$e1" 202 '{"accepted":true}'
 want_rows 'e1|pending|0'
 # The row is durable when the 202 arrives: read it with another process, immediately.
@@ -167,6 +182,7 @@ sleep 1.2
 want "retry succeeds" "$(worker)" "Ok(1)"
 want "e5 done" "$(state e5)" "done|3"
 want "e5 posted 3 times, applied once" "$(recv e5) $(apply e5)" "3 1"
+want "e5 last error kept" "$(python3 db.py "$store/flow.db" "SELECT last_error FROM jobs WHERE id='e5'")" "HTTP 500"
 
 # Crash between the POST and `done`: SIGKILL the worker while the destination holds the reply.
 ingest e6
@@ -181,6 +197,7 @@ want "lease still held" "$(worker)" "Ok(0)"
 sleep 3.2
 want "lease expired, retried" "$(worker)" "Ok(1)"
 want "e6 done on attempt 2" "$(state e6)" "done|2"
+want "e6 lost lease recorded" "$(python3 db.py "$store/flow.db" "SELECT last_error FROM jobs WHERE id='e6'")" "lease expired"
 want "e6 seen twice, applied once" "$(recv e6) $(apply e6)" "2 1"
 want "same key both times" "$(grep -c '^RECV e6 ' "$dlog")" 2
 
@@ -237,6 +254,7 @@ aw "list row" "$(api GET '/jobs?limit=1' "$tok1" | sed 's/"received_ms":[0-9]*,"
 # One job, its body as JSON; ids are path-decoded.
 has "show" "$(api GET /jobs/e1 "$tok1")" '"body":{"id":"e1","kind":"order.paid","n":1}'
 has "show state" "$(api GET /jobs/e1 "$tok1")" '"state":"done"'
+has "show last_error" "$(api GET /jobs/e5 "$tok1")" '"last_error":"HTTP 500"'
 check '{"id":"a b/c"}' 202 accepted
 has "show decoded id" "$(api GET /jobs/a%20b%2Fc "$tok1")" '"id":"a b/c"'
 aw "list pending again" "$(api GET '/jobs?state=pending' "$tok1" | ids)" "a b/c None"
@@ -267,4 +285,79 @@ token "" "$tok1"
 aw "removed" "$(api GET /jobs/e1 "$tok1" | cut -c1-3)" 401
 aw "other kept" "$(api GET /jobs/e1 "$tok2" | cut -c1-3)" 200
 echo "ok: $a api checks"
+
+# ---- F1.4: the CLI on the live database, then an upgrade of an F1.3 database.
+c=0
+# cli CMD: the CLI's value, or ERR and its error.
+cli() { "$KIO" run cli.kio --db db="$store/flow.db" --clock now --value cmd="$1" --json 2>>"$store/stderr" | python3 -c "$jv"; }
+cw() { [ "$2" = "$3" ] || { echo "FAIL $1: want '$3', got '$2'"; exit 1; }; c=$((c + 1)); }
+cw "counts" "$(cli counts)" 'pending 0
+claimed 0
+retry 0
+done 17
+dead 0
+total 17'
+for i in 1 2 3; do ingest d$i; done
+sql "UPDATE jobs SET state='dead', attempts=5, lease=5, last_error='HTTP 410' WHERE id IN ('d1', 'd2')"
+cw "counts with dead" "$(cli counts | tr '\n' ' ')" 'pending 1 claimed 0 retry 0 done 17 dead 2 total 20 '
+cw "dead" "$(cli dead)" '"d1" 5 attempts: HTTP 410
+"d2" 5 attempts: HTTP 410'
+cw "requeue one" "$(cli 'requeue d1')" 'requeued d1'
+cw "requeue it again" "$(cli 'requeue d1')" 'ERR job `d1` is pending; only a dead job is requeued'
+cw "requeue missing" "$(cli 'requeue nope')" 'ERR no job `nope`'
+cw "requeue done, by API too" "$(api POST /jobs/e1/requeue "$tok2" | cut -c1-3)" 409
+cw "requeue every dead" "$(cli requeue-dead)" 'requeued 1 dead job(s)'
+cw "none left" "$(cli dead)" 'no dead jobs'
+cw "unknown" "$(cli frob)" 'ERR unknown command `frob`; commands: counts, dead, requeue ID, requeue-dead, schema'
+cw "exit 1 on error" "$("$KIO" run cli.kio --db db="$store/flow.db" --clock now --value cmd=frob >/dev/null 2>&1 && echo 0 || echo $?)" 1
+cw "worker delivers the requeued" "$(worker)" "Ok(3)"
+cw "all done" "$(cli counts | tail -1)" 'total 20'
+cw "d1 posted once" "$(recv d1) $(apply d1)" "1 1"
+cw "schema" "$(cli schema)" '1 jobs: applied
+2 last_error: applied
+nothing to apply'
+
+# An F1.3 database, written as F1.3's code left it (its CREATE TABLE, no schema_migrations).
+up=$store/f13.db
+python3 - "$up" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, body TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, received_ms INTEGER NOT NULL, lease INTEGER NOT NULL DEFAULT 0, lease_until INTEGER NOT NULL DEFAULT 0, next_ms INTEGER NOT NULL DEFAULT 0)")
+for i, (st, n) in enumerate([("pending", 0), ("claimed", 1), ("retry", 2), ("done", 1), ("dead", 5)]):
+    c.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("u%d" % i, '{"id":"u%d"}' % i, st, n, 100 + i, n, 5000 + i, 200 + i))
+c.commit()
+PY
+old="SELECT id,body,state,attempts,received_ms,lease,lease_until,next_ms FROM jobs ORDER BY rowid"
+before=$(python3 db.py "$up" "$old")
+# The new server, worker and CLI refuse it until it is migrated, and change nothing.
+cw "cli refuses" "$("$KIO" run cli.kio --db db="$up" --clock now --value cmd=counts --json 2>/dev/null | python3 -c "$jv")" \
+    'ERR the database schema is 2 migration(s) behind this program; run migrate.kio first'
+cw "worker refuses" "$("$KIO" run worker.kio --grants "$store/worker.grants" --db db="$up" --http dest=$dest_url --json 2>/dev/null | python3 -c "$jv")" \
+    'ERR the database schema is 2 migration(s) behind this program; run migrate.kio first'
+cw "dry run" "$("$KIO" run cli.kio --db db="$up" --clock now --value cmd=schema --json 2>/dev/null | python3 -c "$jv" | tail -2)" \
+    'would apply 1 jobs (1 statements)
+would apply 2 last_error (3 statements)'
+cw "untouched" "$(python3 db.py "$up" "$old")" "$before"
+# A failed run: another process holds the write lock past kio's 2 s busy wait. Nothing changes.
+python3 -c 'import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1], isolation_level=None); c.execute("BEGIN IMMEDIATE"); open(sys.argv[2],"w").close(); time.sleep(4); c.execute("ROLLBACK")' "$up" "$store/locked" &
+lock=$!
+for i in $(seq 50); do [ -f "$store/locked" ] && break; sleep 0.1; done
+cw "busy" "$(migrate "$up")" 'ERR migration 1 rolled back: busy'
+wait $lock || true
+cw "nothing applied" "$(python3 db.py "$up" "SELECT count(*) FROM sqlite_master WHERE name='schema_migrations'") $(python3 db.py "$up" "SELECT count(*) FROM pragma_table_info('jobs') WHERE name='last_error'")" "0 0"
+cw "rerun applies" "$(migrate "$up")" 'applied 1, 2'
+cw "rows kept" "$(python3 db.py "$up" "$old")" "$before"
+cw "backfill" "$(python3 db.py "$up" "SELECT id,last_error FROM jobs ORDER BY rowid")" 'u0|
+u1|
+u2|not recorded (before schema 2)
+u3|
+u4|not recorded (before schema 2)'
+snap=$(python3 db.py "$up" "SELECT * FROM sqlite_master ORDER BY name"; python3 db.py "$up" "SELECT * FROM jobs ORDER BY rowid"; python3 db.py "$up" "SELECT * FROM schema_migrations")
+cw "rerun is a no-op" "$(migrate "$up")" 'up to date'
+cw "same bytes of schema and rows" "$(python3 db.py "$up" "SELECT * FROM sqlite_master ORDER BY name"; python3 db.py "$up" "SELECT * FROM jobs ORDER BY rowid"; python3 db.py "$up" "SELECT * FROM schema_migrations")" "$snap"
+cw "upgraded counts" "$("$KIO" run cli.kio --db db="$up" --clock now --value cmd=counts --json 2>/dev/null | python3 -c "$jv" | tr '\n' ' ')" \
+    'pending 1 claimed 1 retry 1 done 1 dead 1 total 5 '
+cw "dead after upgrade" "$("$KIO" run cli.kio --db db="$up" --clock now --value cmd=dead --json 2>/dev/null | python3 -c "$jv")" \
+    '"u4" 5 attempts: not recorded (before schema 2)'
+echo "ok: $c cli and upgrade checks"
 status=0

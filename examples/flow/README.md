@@ -1,6 +1,6 @@
 # flow
 
-One section per step (F1.1 Ingest, F1.2 Worker, F1.3 API); each shows the code and reports as they were at that step.
+One section per step (F1.1 Ingest, F1.2 Worker, F1.3 API, F1.4 CLI and upgrade); each shows the code and reports as they were at that step. Since F1.4 the database is created by `migrate.kio`, not by the server's first request (F1.4, below).
 
 A durable workflow service in kio-web, built in steps. **F1.1, Ingest** is the front door: `POST /events` takes a signed JSON event and stores it as a job for the worker step to pick up later.
 
@@ -333,3 +333,111 @@ The server gains `query` (reading jobs: before F1.3 it could only write them) an
 **Mutants.** [api.mutants](api.mutants), 7 entries, all killed (`kio review app.kio --base app.kio --test-grants test.grants --mutations api.mutants --mutants 0`): requeue of any state, requeue resetting the lease, an unknown token passing, the token looked up unhashed, the state filter ignored, `next` one row too far, and `GET /jobs/:id` without its token check. flow.mutants gains F1.2's lease scheme (`lease = attempts + 1`), killed by the requeue test; its four others still killed. `kio review app.kio --base <F1.2>/app.kio --test-grants test.grants --entry worker.kio --mutations api.mutants`: exit 3 (authority added); 20 of 27 killed (generated 13 of 20 at seed 1, of 156 sites). After it, a test was added for the one survivor that mattered (`handle` reading `""` for the `x-signature` header); the others are error texts no test reads (`database error`, `a bearer token is required`, since read), `db_err`'s 500, a `unwrap_or(0)` fallback, and `show`'s `Ok` to `Err` (equivalent: both sides are sent).
 
 Not shown by kio: what a list or show reveals (bodies are customer data; the report says `db query`, not which columns), and the SQL text.
+
+# F1.4, CLI and upgrade
+
+Tested with kio 0.1.13 (8ad4067). Two new programs over the same database, and the schema moves from "every request runs `CREATE TABLE IF NOT EXISTS`" to ordered migrations ([schema.kio](schema.kio)) applied by kiolang's [libs/sqlmigrate](https://github.com/danglangs/kiolang/tree/main/libs/sqlmigrate), vendored at `../../vendor/sqlmigrate.kio` and pinned in `kio.deps`.
+
+| Migration | What |
+|---|---|
+| 1 `jobs` | F1.1-F1.3's `CREATE TABLE IF NOT EXISTS jobs ..`, byte for byte: on a database from those steps it changes nothing and is only recorded |
+| 2 `last_error` | `ALTER TABLE jobs ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`; `retry` and `dead` jobs get `not recorded (before schema 2)`; `CREATE INDEX jobs_state ON jobs (state, next_ms)` |
+
+`last_error` is why the latest attempt failed: `HTTP 503`, `timed out`, `unreachable` (the worker's `deliver` now returns it), or `lease expired` (a claim over an expired lease, or the reaper at the limit: the worker was lost mid-attempt). It survives a later success and a requeue. `GET /jobs/:id` shows it.
+
+**Rollout.** `kio run migrate.kio --db db=flow.db` before starting the new server or worker. Each migration is one transaction with its row in `schema_migrations`; a rerun is `up to date`; a failed migration changes nothing and every one before it stays applied, so the fix is "remove the cause, run again". The server and worker no longer create or change the schema: each request (and each worker pass) checks the recorded versions with two reads and, if the database is behind or ahead of the program, answers 503 (the worker: exits 1) with what to run:
+
+```
+{"error":"the database schema is 2 migration(s) behind this program; run migrate.kio first"}
+{"error":"the database has migration 3 later, which this program does not know; run the newer version"}
+```
+
+A forged event is still 401 before the check. The per-request check compares versions only; whether an applied migration was *edited* is sqlmigrate's hash check, run by `migrate.kio` and `cli.kio schema` (`sqlmigrate::plan` on every request cost about 110,000 fuel, 2.9x an ingest; the version check about 10,000: `new_event_is_202_and_a_pending_row` 61,101 fuel in F1.3, 71,347 now less its setup migration).
+
+**CLI.** [cli.kio](cli.kio), one command per run in `--value cmd=..`, grants in [cli.grants](cli.grants) (`--db`, `--clock`):
+
+| `cmd` | Output |
+|---|---|
+| `counts` | `pending N`, `claimed N`, `retry N`, `done N`, `dead N`, `total N`, one per line |
+| `dead` | each dead job, oldest first: `"id" N attempts: last_error` (the id as a JSON string: ids are any text) or `no dead jobs` |
+| `requeue ID` | `requeued ID`, as `POST /jobs/:id/requeue` (attempts 0, due now, lease kept); else exit 1: `job `ID` is done; only a dead job is requeued`, `no job `ID`` |
+| `requeue-dead` | every dead job, in one `UPDATE`: `requeued N dead job(s)` |
+| `schema` | each migration's state and what `migrate.kio` would apply; read-only, works before migrating |
+
+```
+$ kio run migrate.kio --db db=flow.db        # an F1.3 database
+main                : db query transaction
+...
+Ok("applied 1, 2")
+$ kio run migrate.kio --db db=flow.db
+Ok("up to date")
+$ kio run cli.kio --grants cli.grants --value cmd=counts
+main                : db exec query, now now_ms, cmd get
+...
+Ok("pending 1\nclaimed 0\nretry 0\ndone 2\ndead 1\ntotal 4")
+$ kio run cli.kio --grants cli.grants --value cmd=dead
+Ok("\"evt_3\" 5 attempts: not recorded (before schema 2)")
+$ kio run cli.kio --grants cli.grants --value "cmd=requeue evt_3"
+Ok("requeued evt_3")
+```
+
+kio prints a `Result<Str, _>` from `main` as a literal, so multi-line output is escaped; `--json` has the text in `value` (`kio run cli.kio .. --json | jq -r .value`, what test.sh does).
+
+Files: [schema.kio](schema.kio) (the migrations, `ready`, `migrate`), [migrate.kio](migrate.kio) (the step, and the upgrade tests), [cli.kio](cli.kio) (and its tests), [cli.grants](cli.grants), [f14.mutants](f14.mutants), [cli.mutants](cli.mutants), [FRICTION-F1.4.md](FRICTION-F1.4.md); flow.kio (`finish` takes `Option<Str>`, the failure; `requeue_dead`, `counts`, `states`), admin.kio (`ready`, `last_error`), worker.kio (`deliver` returns the failure).
+
+## Authority
+
+`kio check app.kio --base <F1.3>/app.kio` (the same lines with `--detail`):
+
+```
+- admin::find: db exec
+- admin::list: db exec
++ admin::ready: db query
+- admin::show: db exec
++ flow::ingest: db query
+- flow::init: db exec
++ flow::requeue: db query
++ schema::ready: db query
++ sqlmigrate::applied: db query
+authority added (exit 3)
+
+dep sqlmigrate added
+```
+
+`kio check worker.kio --base <F1.3>/worker.kio`:
+
+```
+- flow::init: db exec
++ schema::ready: db query
++ sqlmigrate::applied: db query
+authority added (exit 3)
+
+dep sqlmigrate added
+```
+
+`main`'s line is unchanged for both (`kio review` says `grants unchanged; new functions reach: ..`): the exit 3 is new functions that read. The read routes (`GET /jobs`, `GET /jobs/:id`) lost `db exec` (F1.3's `init` wrote on every request). Neither the server nor the worker can migrate: `transaction` is only in migrate.kio.
+
+New programs (no base):
+
+```
+kio check migrate.kio:  main : db query transaction
+kio check cli.kio:      main : db exec query, now now_ms, cmd get
+```
+
+`cli.kio`'s line is the union of its commands: `counts` cannot run on a `:ro` grant because `requeue` writes (FRICTION-F1.4.md 7).
+
+## Tests
+
+`FLOW_KEY=test-key kio test app.kio --grants test.grants`: 29 passed (F1.3's 26, 3 new); `worker.kio` 27; `kio test migrate.kio` 5; `kio test cli.kio` 3; `token.kio` 1. Every earlier test now starts from a migrated database (`fresh(db)`).
+
+- migrate.kio: `an_f13_database_upgrades_with_its_rows_kept` (five jobs in every state written with F1.3's own `CREATE TABLE`: every F1.3 column of every row identical after, the backfill only on retry/dead, both migrations recorded, the index made, a second run `Ok([])` and the whole dump unchanged); **`migrating_twice_equals_once`** (property, 100 cases: any generated F1.3 database migrated twice dumps exactly as one migrated once: schema SQL, every column of every row, `schema_migrations` with hashes); `a_fresh_database_gets_every_migration`; **`a_failed_migration_changes_nothing_and_a_rerun_finishes`** (migration 2 fails at its last statement, a hand-made table named `jobs_state`: no column, no backfill, not recorded, migration 1 kept, the program still refuses the database; the table dropped, a rerun applies 2 alone with the rows kept); `a_newer_database_is_refused`.
+- tests.kio: `each_failure_is_recorded_as_last_error`, `counts_cover_every_state_and_requeue_dead_takes_only_dead`, `an_unmigrated_database_is_refused_with_what_to_run` (503 with the text; 401 still first; API, requeue and counts refused; at schema 1 still refused, at 2 accepted).
+- cli.kio: `counts_and_dead_jobs`, `requeue_one_or_every_dead_job`, `schema_shows_the_plan_and_the_rest_waits_for_it`.
+
+`./test.sh` adds 28 checks and changes F1.1's start: a signed event before `migrate.kio` is 503, a forged one 401, then `applied 1, 2` and `up to date`; the worker records `HTTP 500` and `lease expired`; `GET /jobs/:id` shows `last_error`. Then the CLI on the live database (counts, dead, requeue one, twice, missing, `requeue-dead`, an unknown command, exit 1 on an error, the worker delivering the requeued jobs once each, `schema`). Then **an F1.3 database** written by Python with F1.3's `CREATE TABLE`: the new CLI and worker refuse it and change nothing, `schema` shows the plan; **a failed run**: another process holds the write lock past kio's 2 s busy wait, `migrate.kio` exits 1 with `migration 1 rolled back: busy`, and nothing is applied (no `schema_migrations`, no column); the rerun applies 1 and 2, every F1.3 column of every row is identical, the backfill is right, a third run is `up to date` and leaves schema and rows byte-identical.
+
+**Mutants**, all killed: [f14.mutants](f14.mutants) 3 of 3 (`ready` passing one migration behind; `ready` passing a newer database; the backfill skipping retry), with `kio review app.kio --base app.kio --test-grants test.grants --entry migrate.kio --mutations f14.mutants --mutants 0`; flow.mutants gains 2 (no `last_error` on failure; no `lease expired` on a re-claim), 7 of 7 with `kio review worker.kio ..`; [cli.mutants](cli.mutants) 2 of 2 (`requeue-dead` taking every job; a count left at zero), `kio review cli.kio --base cli.kio --mutations cli.mutants --mutants 0`. A written mutant is applied only to a function the root's `main` reaches, so each set runs under its own root (FRICTION-F1.4.md 9).
+
+`kio review app.kio --base <F1.3>/app.kio --test-grants test.grants --entry worker.kio --mutants 0`: exit 3, `grants unchanged; new functions reach: admin::ready, flow::ingest, flow::requeue, schema::ready, sqlmigrate::applied` (worker: `schema::ready, sqlmigrate::applied`); 26 -> 29 tests; Resources: total fuel +47%, most example tests +100-430%, almost all of it the ~136,000-fuel migration each test now runs to set up (`bad_signature_beats_bad_json`, which never reaches the database, 31,642 -> 168,136; FRICTION-F1.4.md 12). The unchanged-code test `routes_have_no_problems` is +16% from declaring `mod sqlmigrate; mod schema;` alone (F1.3 friction 51).
+
+Not shown by kio: that `last_error` holds no secret (it is a status or an `HttpErr`'s text, never a response body), and that migration 2's SQL is the change described above (the report says `transaction`, not the statements).

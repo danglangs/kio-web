@@ -1,0 +1,8 @@
+# F1.4's CLI mutation checks. kio review cli.kio --base cli.kio --mutations cli.mutants --mutants 0
+flow::requeue_dead: every job is requeued, not only dead ones
+- WHERE state = 'dead'", [SqlValue::Int(now)])
++ WHERE state = 'dead' OR 1", [SqlValue::Int(now)])
+---
+flow::counts: a state's count is left at zero
+- n = r[1].as_int().unwrap_or(0);
++ n = 0;

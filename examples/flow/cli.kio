@@ -1,0 +1,123 @@
+// flow F1.4: the operator's CLI over the job database. One command per run, in `cmd`:
+//   kio run cli.kio --grants cli.grants --value cmd=counts          jobs per state, then the total
+//   kio run cli.kio --grants cli.grants --value cmd=dead            each dead job: id, attempts, last error
+//   kio run cli.kio --grants cli.grants --value "cmd=requeue ID"    one dead job back to pending (as the API's requeue)
+//   kio run cli.kio --grants cli.grants --value cmd=requeue-dead    every dead job back to pending, in one statement
+//   kio run cli.kio --grants cli.grants --value cmd=schema          each migration's state and what migrate.kio would apply
+// Never migrates (migrate.kio does) and never delivers (the worker does).
+mod router;
+mod sqlmigrate;
+mod schema;
+mod flow;
+
+const USAGE: Str = "commands: counts, dead, requeue ID, requeue-dead, schema";
+
+fn main(db: Db, now: Clock, cmd: Value) -> Result<Str, Str> {
+    run(db, now.now_ms(), cmd.get())
+}
+
+fn run(db: Db, now: Int, cmd: Str) -> Result<Str, Str> {
+    let c = cmd.trim();
+    if c == "counts" { return counts(db); }
+    if c == "dead" { return dead(db); }
+    if c == "requeue-dead" {
+        let n = flow::requeue_dead(db, now)?;
+        return Ok("requeued " + n.to_str() + " dead job(s)");
+    }
+    if c == "schema" { return schema_state(db); }
+    if let Some(id) = c.strip_prefix("requeue ") { return requeue(db, id.trim(), now); }
+    if c == "requeue" { return Err("requeue needs a job id: `--value \"cmd=requeue ID\"`; " + USAGE); }
+    Err("unknown command `" + c + "`; " + USAGE)
+}
+
+fn counts(db: Db) -> Result<Str, Str> {
+    let ns = flow::counts(db)?;
+    let names = flow::states();
+    let mut out: List<Str> = [];
+    let mut total = 0;
+    for i in 0..names.len() {
+        out.push(names[i] + " " + ns[i].to_str());
+        total += ns[i];
+    }
+    out.push("total " + total.to_str());
+    Ok(out.join("\n"))
+}
+
+// One line per dead job, oldest first: the id as a JSON string (ids are any text), attempts, the
+// last error.
+fn dead(db: Db) -> Result<Str, Str> {
+    schema::ready(db)?;
+    let rs = db.query("SELECT id, attempts, last_error FROM jobs WHERE state = 'dead' ORDER BY rowid", [])
+        .map_err(|e| "database error: " + e.to_str())?;
+    if rs.len() == 0 { return Ok("no dead jobs"); }
+    Ok(rs.map(|r| Json::Str(r[0].as_str().unwrap_or("")).to_json() + " " + r[1].as_int().unwrap_or(0).to_str() + " attempts: "
+        + r[2].as_str().unwrap_or("")).join("\n"))
+}
+
+fn requeue(db: Db, id: Str, now: Int) -> Result<Str, Str> {
+    if id == "" { return Err("requeue needs a job id: `--value \"cmd=requeue ID\"`"); }
+    if flow::requeue(db, id, now)? { return Ok("requeued " + id); }
+    let rs = db.query("SELECT state FROM jobs WHERE id = ?", [SqlValue::Text(id)]).map_err(|e| "database error: " + e.to_str())?;
+    if rs.len() == 0 { return Err("no job `" + id + "`"); }
+    Err("job `" + id + "` is " + rs[0][0].as_str().unwrap_or("") + "; only a dead job is requeued")
+}
+
+// Read-only, so it works on any database, migrated or not.
+fn schema_state(db: Db) -> Result<Str, Str> {
+    let ms = schema::migrations();
+    let rows = sqlmigrate::status(db, ms).map_err(sqlmigrate::err_to_str)?;
+    let todo = match sqlmigrate::plan(db, ms) {
+        Ok(p) => sqlmigrate::plan_str(p),
+        Err(e) => "migrate.kio would refuse: " + sqlmigrate::err_to_str(e),
+    };
+    Ok(sqlmigrate::status_str(rows) + "\n" + todo)
+}
+
+fn add(db: Db, id: Str) {
+    assert_eq(flow::store(db, id, "{\"id\":\"" + id + "\"}", 0), Ok(true));
+}
+
+fn kill(db: Db, id: Str, why: Str) {
+    let Some(j) = flow::try_claim(db, id, 0, 0, 1000, 1) else { assert(false, "claim " + id); return; };
+    assert(flow::finish(db, j, Some(why), 0, 1), "dead " + id);
+}
+
+#[test]
+fn counts_and_dead_jobs(db: Db) {
+    assert_eq(schema::migrate(db), Ok([1, 2]));
+    assert_eq(run(db, 0, "counts"), Ok("pending 0\nclaimed 0\nretry 0\ndone 0\ndead 0\ntotal 0"));
+    assert_eq(run(db, 0, "dead"), Ok("no dead jobs"));
+    for id in ["a", "b \"q\"", "c"] { add(db, id); }
+    kill(db, "a", "HTTP 503");
+    kill(db, "b \"q\"", "timed out");
+    assert_eq(run(db, 0, " counts "), Ok("pending 1\nclaimed 0\nretry 0\ndone 0\ndead 2\ntotal 3"));
+    assert_eq(run(db, 0, "dead"), Ok("\"a\" 1 attempts: HTTP 503\n\"b \\\"q\\\"\" 1 attempts: timed out"));
+}
+
+#[test]
+fn requeue_one_or_every_dead_job(db: Db) {
+    assert_eq(schema::migrate(db), Ok([1, 2]));
+    for id in ["a", "b", "c", "a b"] { add(db, id); }
+    kill(db, "a", "HTTP 500");
+    kill(db, "b", "HTTP 500");
+    kill(db, "a b", "HTTP 500");
+    assert_eq(run(db, 7, "requeue a"), Ok("requeued a"));
+    assert_eq(run(db, 7, "requeue a"), Err("job `a` is pending; only a dead job is requeued"));
+    assert_eq(run(db, 7, "requeue c"), Err("job `c` is pending; only a dead job is requeued"));
+    assert_eq(run(db, 7, "requeue nope"), Err("no job `nope`"));
+    assert_eq(run(db, 7, "requeue"), Err("requeue needs a job id: `--value \"cmd=requeue ID\"`; " + USAGE));
+    assert_eq(run(db, 8, "requeue-dead"), Ok("requeued 2 dead job(s)"));
+    assert_eq(run(db, 8, "requeue-dead"), Ok("requeued 0 dead job(s)"));
+    assert_eq(run(db, 8, "counts"), Ok("pending 4\nclaimed 0\nretry 0\ndone 0\ndead 0\ntotal 4"));
+    assert_eq(run(db, 8, "frob"), Err("unknown command `frob`; " + USAGE));
+}
+
+// Before migrate.kio, `schema` shows what it would do and every other command says to run it.
+#[test]
+fn schema_shows_the_plan_and_the_rest_waits_for_it(db: Db) {
+    assert_eq(run(db, 0, "schema"), Ok("1 jobs: pending\n2 last_error: pending\nwould apply 1 jobs (1 statements)\nwould apply 2 last_error (3 statements)"));
+    assert_eq(run(db, 0, "counts"), Err("the database schema is 2 migration(s) behind this program; run migrate.kio first"));
+    assert(run(db, 0, "dead").is_err() && run(db, 0, "requeue-dead").is_err() && run(db, 0, "requeue a").is_err(), "all refused");
+    assert_eq(schema::migrate(db), Ok([1, 2]));
+    assert_eq(run(db, 0, "schema"), Ok("1 jobs: applied\n2 last_error: applied\nnothing to apply"));
+}

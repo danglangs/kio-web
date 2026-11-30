@@ -1,0 +1,141 @@
+// flow F1.4: bring the database's schema up to date (schema.kio's migrations, applied by
+// libs/sqlmigrate). Run it before starting a new version of the server or worker; they refuse an
+// older schema and say so. Running it again is a no-op ("up to date"). Each migration is one
+// transaction: if one fails, it changed nothing and every one before it stays applied; fix the cause
+// and run again. Dry run (read-only): `kio run cli.kio --value cmd=schema`.
+//   kio run migrate.kio --db db=flow.db
+mod sqlmigrate;
+mod schema;
+
+fn main(db: Db) -> Result<Str, Str> {
+    let done = schema::migrate(db)?;
+    if done.len() == 0 { return Ok("up to date"); }
+    Ok("applied " + done.map(|v| v.to_str()).join(", "))
+}
+
+// F1.3's table exactly as its `flow::init` created it (kio-web df20272), kept apart from schema.kio
+// on purpose: the upgrade starts from what F1.3 left on disk, whatever schema.kio says.
+const F13_JOBS: Str = "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, body TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, received_ms INTEGER NOT NULL, lease INTEGER NOT NULL DEFAULT 0, lease_until INTEGER NOT NULL DEFAULT 0, next_ms INTEGER NOT NULL DEFAULT 0)";
+
+struct R { state: Int, attempts: Int, at: Int, note: Str }
+
+fn state_of(n: Int) -> Str { ["pending", "claimed", "retry", "done", "dead"][((n % 5) + 5) % 5] }
+
+// An F1.3 database holding one job per R (ids j0, j1, ..), as F1.3's code wrote them.
+fn f13(db: Db, rs: List<R>) {
+    assert_eq(db.exec(F13_JOBS, []), Ok(0));
+    for i in 0..rs.len() {
+        let r = R { attempts: ((rs[i].attempts % 6) + 6) % 6, at: ((rs[i].at % 1000000000) + 1000000000) % 1000000000, ..rs[i] };
+        let id = "j" + i.to_str();
+        let n = db.exec("INSERT INTO jobs (id, body, state, attempts, received_ms, lease, lease_until, next_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [SqlValue::Text(id), SqlValue::Text(Json::obj().with("id", Json::Str(id)).with("note", Json::Str(r.note)).to_json()),
+             SqlValue::Text(state_of(r.state)), SqlValue::Int(r.attempts), SqlValue::Int(r.at), SqlValue::Int(r.attempts),
+             SqlValue::Int(r.at + 3000), SqlValue::Int(r.at)]);
+        assert_eq(n, Ok(1));
+    }
+}
+
+fn cell(v: SqlValue) -> Str {
+    match v {
+        SqlValue::Null => "NULL",
+        SqlValue::Int(n) => n.to_str(),
+        SqlValue::Float(x) => x.to_str(),
+        SqlValue::Text(s) => "'" + s + "'",
+        SqlValue::Blob(b) => "x'" + b.to_hex() + "'",
+    }
+}
+
+fn lines(db: Db, sql: Str) -> List<Str> {
+    match db.query(sql, []) {
+        Ok(rs) => rs.map(|r| r.map(|v| cell(v)).join("|")),
+        Err(e) => ["error: " + e.to_str()],
+    }
+}
+
+// F1.3's columns of every job, in arrival order: what an upgrade must keep.
+fn old_rows(db: Db) -> List<Str> {
+    lines(db, "SELECT id, body, state, attempts, received_ms, lease, lease_until, next_ms FROM jobs ORDER BY rowid")
+}
+
+// Everything: the schema's SQL, every column of every job, and the migrations recorded.
+fn dump(db: Db) -> List<Str> {
+    let mut all = lines(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name");
+    for l in lines(db, "SELECT * FROM jobs ORDER BY rowid") { all.push(l); }
+    for l in lines(db, "SELECT version, name, hash FROM schema_migrations ORDER BY version") { all.push(l); }
+    all
+}
+
+fn columns(db: Db) -> List<Str> { lines(db, "SELECT name FROM pragma_table_info('jobs')") }
+
+#[test]
+fn an_f13_database_upgrades_with_its_rows_kept(db: Db) {
+    let rs = [R { state: 0, attempts: 0, at: 10, note: "new" }, R { state: 1, attempts: 2, at: 20, note: "held" },
+              R { state: 2, attempts: 1, at: 30, note: "retrying" }, R { state: 3, attempts: 1, at: 40, note: "done" },
+              R { state: 4, attempts: 5, at: 50, note: "dead" }];
+    f13(db, rs);
+    let before = old_rows(db);
+    assert(schema::ready(db).is_err(), "F1.3's schema is not ready");
+    assert_eq(schema::migrate(db), Ok([1, 2]));
+    assert_eq(old_rows(db), before);
+    assert_eq(lines(db, "SELECT id, last_error FROM jobs ORDER BY rowid"),
+        ["'j0'|''", "'j1'|''", "'j2'|'not recorded (before schema 2)'", "'j3'|''", "'j4'|'not recorded (before schema 2)'"]);
+    assert_eq(lines(db, "SELECT version, name FROM schema_migrations"), ["1|'jobs'", "2|'last_error'"]);
+    assert_eq(lines(db, "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'jobs_state'"), ["'jobs_state'"]);
+    assert_eq(schema::ready(db), Ok(()));
+    let after = dump(db);
+    assert_eq(schema::migrate(db), Ok([]));
+    assert_eq(dump(db), after);
+}
+
+// Migrating any F1.3 database (or an empty one) twice leaves exactly what migrating it once does,
+// and the second run applies nothing.
+#[test]
+fn migrating_twice_equals_once(db: Db, once: Db, rs: List<R>) {
+    f13(db, rs);
+    f13(once, rs);
+    assert(schema::migrate(db).is_ok(), "first run");
+    assert_eq(schema::migrate(db), Ok([]));
+    assert(schema::migrate(once).is_ok(), "only run");
+    assert_eq(dump(db), dump(once));
+    assert_eq(schema::ready(db), Ok(()));
+}
+
+#[test]
+fn a_fresh_database_gets_every_migration(db: Db) {
+    assert_eq(schema::migrate(db), Ok([1, 2]));
+    assert_eq(columns(db), ["'id'", "'body'", "'state'", "'attempts'", "'received_ms'", "'lease'", "'lease_until'", "'next_ms'", "'last_error'"]);
+    assert_eq(schema::migrate(db), Ok([]));
+}
+
+// Migration 2 fails at its last statement (a table someone made by hand holds the index's name):
+// the whole migration rolls back (no column, no backfill, not recorded), migration 1 stays applied,
+// the program still refuses the database; once the cause is gone, a rerun applies 2 alone.
+#[test]
+fn a_failed_migration_changes_nothing_and_a_rerun_finishes(db: Db) {
+    f13(db, [R { state: 4, attempts: 5, at: 1, note: "dead" }, R { state: 0, attempts: 0, at: 2, note: "new" }]);
+    assert_eq(db.exec("CREATE TABLE jobs_state (note TEXT)", []), Ok(0));
+    let before = old_rows(db);
+    let cols = columns(db);
+    let Err(why) = schema::migrate(db) else { assert(false, "migration 2 should fail"); return; };
+    assert(why.starts_with("migration 2 rolled back: "), why);
+    assert_eq(old_rows(db), before);
+    assert_eq(columns(db), cols);
+    assert_eq(lines(db, "SELECT version FROM schema_migrations"), ["1"]);
+    assert_eq(schema::ready(db), Err("the database schema is 1 migration(s) behind this program; run migrate.kio first"));
+    assert_eq(db.exec("DROP TABLE jobs_state", []), Ok(0));
+    assert_eq(schema::migrate(db), Ok([2]));
+    assert_eq(old_rows(db), before);
+    assert_eq(lines(db, "SELECT last_error FROM jobs ORDER BY rowid"), ["'not recorded (before schema 2)'", "''"]);
+}
+
+// A database a newer version migrated (a version this program does not list): this program's
+// server and worker refuse it, and so does migrate.kio, rather than run old code on a new schema.
+#[test]
+fn a_newer_database_is_refused(db: Db) {
+    let mut ms = schema::migrations();
+    ms.push(sqlmigrate::Migration { version: 3, name: "later", sql: ["CREATE TABLE later (x INTEGER)"] });
+    assert_eq(sqlmigrate::migrate(db, ms), Ok([1, 2, 3]));
+    assert_eq(schema::ready(db), Err("the database has migration 3 later, which this program does not know; run the newer version"));
+    let Err(why) = schema::migrate(db) else { assert(false, "migrate.kio should refuse"); return; };
+    assert(why.starts_with("migration 3 later is applied to this database but not in the list"), why);
+}

@@ -1,0 +1,13 @@
+# F1.4's mutation checks on the schema gate and the upgrade, each a wrong behaviour a test must catch.
+# FLOW_KEY=test-key kio review app.kio --base app.kio --test-grants test.grants --entry migrate.kio --mutations f14.mutants --mutants 0
+schema::ready: a database one migration behind passes, so the worker writes a column that is not there
+- if behind > 0 {
++ if behind > 1 {
+---
+schema::ready: a database a newer version migrated passes
+- if unknown.len() > 0 {
++ if unknown.len() > 1 {
+---
+schema::migrations: the backfill skips retry jobs, which failed before schema 2 too
+- WHERE state IN ('retry', 'dead')
++ WHERE state IN ('dead')

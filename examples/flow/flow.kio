@@ -9,6 +9,7 @@ pub fn ingest(key: Hmac, db: Db, now_ms: Int, sig: Option<Str>, body: Bytes) -> 
         Err(e) => return router::error(400, e),
     };
     let Some(id) = j.get_str("id") else { return router::error(400, "missing string field \"id\""); };
+    if let Err(why) = schema::ready(db) { return router::error(503, why); }
     match store(db, id, text, now_ms) {
         Ok(true) => accepted("accepted"),
         Ok(false) => accepted("duplicate"),
@@ -23,7 +24,6 @@ fn accepted(what: Str) -> router::Response {
 // Add the job: Ok(true) when new, Ok(false) when the id exists.
 // The insert is one autocommitted statement, so it is durable before this returns.
 pub fn store(db: Db, id: Str, body: Str, now_ms: Int) -> Result<Bool, Str> {
-    if !init(db) { return Err("database error"); }
     let added = db.exec("INSERT OR IGNORE INTO jobs (id, body, state, attempts, received_ms, next_ms) VALUES (?, ?, 'pending', 0, ?, ?)",
         [SqlValue::Text(id), SqlValue::Text(body), SqlValue::Int(now_ms), SqlValue::Int(now_ms)]);
     match added {
@@ -42,10 +42,7 @@ pub fn rows(db: Db) -> List<Str> {
 // ---- F1.2, the worker. Job states: pending | claimed | retry | done | dead.
 // lease = the claim that holds the job (1, 2, ..; only grows); lease_until = when that claim expires;
 // next_ms = when a pending or retry job is due. Every change after a claim names the lease.
-
-pub fn init(db: Db) -> Bool {
-    db.exec("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, body TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, received_ms INTEGER NOT NULL, lease INTEGER NOT NULL DEFAULT 0, lease_until INTEGER NOT NULL DEFAULT 0, next_ms INTEGER NOT NULL DEFAULT 0)", []).is_ok()
-}
+// last_error (F1.4, schema 2) = why the latest attempt failed. The schema is schema.kio's.
 
 pub struct Job { id: Str, body: Str, attempts: Int, lease: Int }
 
@@ -64,7 +61,7 @@ pub fn headers(job: Job) -> List<Str> {
 // attempt count the caller saw, so of two workers one gets a row back and the other none. The lease
 // only grows (a requeue resets attempts, never the lease), so an old claim never matches a new one.
 pub fn try_claim(db: Db, id: Str, seen: Int, now: Int, lease_ms: Int, limit: Int) -> Option<Job> {
-    let took = db.exec_rows("UPDATE jobs SET state = 'claimed', attempts = attempts + 1, lease = lease + 1, lease_until = ? WHERE id = ? AND attempts = ? AND attempts < ? AND ((state IN ('pending', 'retry') AND next_ms <= ?) OR (state = 'claimed' AND lease_until <= ?)) RETURNING body, lease",
+    let took = db.exec_rows("UPDATE jobs SET last_error = CASE WHEN state = 'claimed' THEN 'lease expired' ELSE last_error END, state = 'claimed', attempts = attempts + 1, lease = lease + 1, lease_until = ? WHERE id = ? AND attempts = ? AND attempts < ? AND ((state IN ('pending', 'retry') AND next_ms <= ?) OR (state = 'claimed' AND lease_until <= ?)) RETURNING body, lease",
         [SqlValue::Int(now + lease_ms), SqlValue::Text(id), SqlValue::Int(seen), SqlValue::Int(limit), SqlValue::Int(now), SqlValue::Int(now)]);
     let Ok(rs) = took else { return None; };
     if rs.len() != 1 { return None; }
@@ -73,7 +70,7 @@ pub fn try_claim(db: Db, id: Str, seen: Int, now: Int, lease_ms: Int, limit: Int
 
 // The next due job, claimed. A claimed job whose lease expired at the limit is dead first.
 pub fn claim(db: Db, now: Int, lease_ms: Int, limit: Int) -> Option<Job> {
-    let _reaped = db.exec("UPDATE jobs SET state = 'dead' WHERE state = 'claimed' AND lease_until <= ? AND attempts >= ?",
+    let _reaped = db.exec("UPDATE jobs SET state = 'dead', last_error = 'lease expired' WHERE state = 'claimed' AND lease_until <= ? AND attempts >= ?",
         [SqlValue::Int(now), SqlValue::Int(limit)]);
     let found = db.query("SELECT id, attempts FROM jobs WHERE attempts < ? AND ((state IN ('pending', 'retry') AND next_ms <= ?) OR (state = 'claimed' AND lease_until <= ?)) ORDER BY next_ms, rowid LIMIT 5",
         [SqlValue::Int(limit), SqlValue::Int(now), SqlValue::Int(now)]);
@@ -85,16 +82,18 @@ pub fn claim(db: Db, now: Int, lease_ms: Int, limit: Int) -> Option<Job> {
     None
 }
 
-// Record an attempt's result under the job's lease: done, or retry after a backoff, or dead at the
-// limit. False (and nothing changed) when the lease is no longer the job's.
-pub fn finish(db: Db, job: Job, ok: Bool, now: Int, limit: Int) -> Bool {
-    let r = if ok {
-        db.exec("UPDATE jobs SET state = 'done' WHERE id = ? AND lease = ? AND state = 'claimed'",
-            [SqlValue::Text(job.id), SqlValue::Int(job.lease)])
-    } else {
-        let state = if job.attempts >= limit { "dead" } else { "retry" };
-        db.exec("UPDATE jobs SET state = ?, next_ms = ? WHERE id = ? AND lease = ? AND state = 'claimed'",
-            [SqlValue::Text(state), SqlValue::Int(now + backoff_ms(job.attempts)), SqlValue::Text(job.id), SqlValue::Int(job.lease)])
+// Record an attempt's result under the job's lease: done (`failure` None), or retry after a backoff,
+// or dead at the limit, with the failure as last_error. False (and nothing changed) when the lease is
+// no longer the job's.
+pub fn finish(db: Db, job: Job, failure: Option<Str>, now: Int, limit: Int) -> Bool {
+    let r = match failure {
+        None => db.exec("UPDATE jobs SET state = 'done' WHERE id = ? AND lease = ? AND state = 'claimed'",
+            [SqlValue::Text(job.id), SqlValue::Int(job.lease)]),
+        Some(why) => {
+            let state = if job.attempts >= limit { "dead" } else { "retry" };
+            db.exec("UPDATE jobs SET state = ?, next_ms = ?, last_error = ? WHERE id = ? AND lease = ? AND state = 'claimed'",
+                [SqlValue::Text(state), SqlValue::Int(now + backoff_ms(job.attempts)), SqlValue::Text(why), SqlValue::Text(job.id), SqlValue::Int(job.lease)])
+        }
     };
     match r { Ok(1) => true, _ => false }
 }
@@ -112,10 +111,32 @@ pub fn jobs(db: Db) -> List<Str> {
 // lost the job before it died must never match a later claim): Ok(true) when it was dead,
 // Ok(false) when it is missing or in another state (nothing changes).
 pub fn requeue(db: Db, id: Str, now: Int) -> Result<Bool, Str> {
-    if !init(db) { return Err("database error"); }
+    schema::ready(db)?;
     match db.exec("UPDATE jobs SET state = 'pending', attempts = 0, next_ms = ? WHERE id = ? AND state = 'dead'",
         [SqlValue::Int(now), SqlValue::Text(id)]) {
         Ok(n) => Ok(n == 1),
         Err(_) => Err("database error"),
     }
 }
+
+// ---- F1.4, the CLI.
+
+// Every dead job back to pending, as `requeue` does one, in one statement: how many.
+pub fn requeue_dead(db: Db, now: Int) -> Result<Int, Str> {
+    schema::ready(db)?;
+    db.exec("UPDATE jobs SET state = 'pending', attempts = 0, next_ms = ? WHERE state = 'dead'", [SqlValue::Int(now)])
+        .map_err(|e| "database error: " + e.to_str())
+}
+
+// The number of jobs in each state, in `states()` order, all five even when zero.
+pub fn counts(db: Db) -> Result<List<Int>, Str> {
+    schema::ready(db)?;
+    let rs = db.query("SELECT state, count(*) FROM jobs GROUP BY state", []).map_err(|e| "database error: " + e.to_str())?;
+    Ok(states().map(|s| {
+        let mut n = 0;
+        for r in rs { if r[0].as_str() == Some(s) { n = r[1].as_int().unwrap_or(0); } }
+        n
+    }))
+}
+
+pub fn states() -> List<Str> { ["pending", "claimed", "retry", "done", "dead"] }

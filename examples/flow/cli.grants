@@ -1,0 +1,4 @@
+# flow CLI: kio run cli.kio --grants cli.grants --value cmd=counts (README, F1.4). The command is the
+# only per-run flag; the database is the server's and the worker's.
+--db db=flow.db
+--clock now

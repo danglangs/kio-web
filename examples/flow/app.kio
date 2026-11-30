@@ -5,8 +5,12 @@
 //         POST /jobs/:id/requeue     a dead job back to pending with its attempts reset
 //   /jobs routes need `Authorization: Bearer <token>`; `tokens` holds each token's sha256 hex, never
 //   the token. Routing (404, 405 with `allow`, 400 for bad encoding) is libs/router's.
+//   The database must be migrated first (migrate.kio, F1.4); until then each route that reads or
+//   writes jobs answers with what to run.
 // Grants: `--hmac key=env:FLOW_KEY:verify --clock now --db db=flow.db --kv tokens=tokens.kv:ro`.
 mod router;
+mod sqlmigrate;
+mod schema;
 mod flow;
 mod admin;
 mod tests;
@@ -49,6 +53,7 @@ fn call(method: Str, target: Str, auth: Str, key: Hmac, now: Clock, db: Db, toke
 // signature header and needs no token.
 #[test]
 fn every_route_reaches_its_handler(key: Hmac, now: Clock, db: Db, tokens: Kv) {
+    assert_eq(schema::migrate(db), Ok([1, 2]));
     let body = "{\"id\":\"a\"}".to_bytes();
     let sig = match key.sign(body) { Ok(m) => m.to_hex(), Err(_) => "" };
     let ev = router::parse("POST", "/events", ["X-Signature"], [sig], body);

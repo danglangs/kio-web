@@ -1,0 +1,44 @@
+// F1.4: the flow database's schema, one migration per change, applied by migrate.kio through
+// kiolang's libs/sqlmigrate (vendored). Append only: sqlmigrate refuses a database whose applied
+// migrations were edited, so a change is always a new migration at the end.
+
+// F1.1-F1.3's table, as their `flow::init` created it on every request. A database from those steps
+// has it already, so migration 1 changes nothing there and is only recorded.
+const JOBS: Str = "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, body TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, received_ms INTEGER NOT NULL, lease INTEGER NOT NULL DEFAULT 0, lease_until INTEGER NOT NULL DEFAULT 0, next_ms INTEGER NOT NULL DEFAULT 0)";
+
+pub fn migrations() -> List<sqlmigrate::Migration> {
+    [
+        sqlmigrate::Migration { version: 1, name: "jobs", sql: [JOBS] },
+        // Why the last attempt failed, for `cli.kio dead` and `GET /jobs/:id`. A job that failed
+        // before this migration has no reason recorded, and says so.
+        sqlmigrate::Migration { version: 2, name: "last_error", sql: [
+            "ALTER TABLE jobs ADD COLUMN last_error TEXT NOT NULL DEFAULT ''",
+            "UPDATE jobs SET last_error = 'not recorded (before schema 2)' WHERE state IN ('retry', 'dead')",
+            "CREATE INDEX jobs_state ON jobs (state, next_ms)",
+        ] },
+    ]
+}
+
+// Ok when every migration this program lists is recorded and nothing newer is; else what to run.
+// Reads only (two queries), so the server and the worker check it on every request and pass without
+// holding `transaction`. Versions only: whether an applied migration was edited (its hash) is
+// migrate.kio's check and `cli.kio schema`'s, since hashing every migration on every request costs
+// about four times the request itself (README, F1.4).
+pub fn ready(db: Db) -> Result<(), Str> {
+    let done = sqlmigrate::applied(db).map_err(|e| "database schema: " + e.to_str())?;
+    let ms = migrations();
+    let behind = ms.filter(|m| !done.any(|a| a.version == m.version)).len();
+    if behind > 0 {
+        return Err("the database schema is " + behind.to_str() + " migration(s) behind this program; run migrate.kio first");
+    }
+    let unknown = done.filter(|a| !ms.any(|m| m.version == a.version));
+    if unknown.len() > 0 {
+        return Err("the database has migration " + unknown[0].version.to_str() + " " + unknown[0].name + ", which this program does not know; run the newer version");
+    }
+    Ok(())
+}
+
+// Applies what is missing; the versions applied (none when up to date).
+pub fn migrate(db: Db) -> Result<List<Int>, Str> {
+    sqlmigrate::migrate(db, migrations()).map_err(sqlmigrate::err_to_str)
+}

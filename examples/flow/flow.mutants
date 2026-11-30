@@ -21,3 +21,11 @@ flow::finish: off by one on the limit, so a job gets one attempt too many
 flow::try_claim: the lease follows attempts again (F1.2's scheme), so a requeue brings an old lease back
 - lease = lease + 1
 + lease = attempts + 1
+---
+flow::finish: a failure is not recorded
+- last_error = ? WHERE
++ last_error = '' || substr(?, 1, 0) WHERE
+---
+flow::try_claim: a claim over an expired lease does not record the lost attempt
+- CASE WHEN state = 'claimed' THEN 'lease expired' ELSE last_error END
++ last_error
