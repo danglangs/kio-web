@@ -58,10 +58,17 @@ for line in open(os.path.join(HERE, "kio.deps")):
 
 
 def sources(root):
+    # Every module the program loads: a module may declare modules too (kio 0.1.16, L43).
     files = [{"name": root, "source": open(os.path.join(HERE, root)).read()}]
-    for m in re.findall(r"^mod (\w+);", files[0]["source"], re.M):
-        path = deps.get(m, os.path.join(HERE, m + ".kio"))
-        files.append({"name": m + ".kio", "source": open(path).read()})
+    seen, i = {root}, 0
+    while i < len(files):
+        for m in re.findall(r"^mod (\w+);", files[i]["source"], re.M):
+            if m + ".kio" in seen:
+                continue
+            seen.add(m + ".kio")
+            path = deps.get(m, os.path.join(HERE, m + ".kio"))
+            files.append({"name": m + ".kio", "source": open(path).read()})
+        i += 1
     return files
 
 
