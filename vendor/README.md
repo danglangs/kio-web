@@ -10,7 +10,7 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | router.kio | kiolang `libs/router/router.kio` (LIB2); re-copied at LIB40, where it declares `mod url;`; re-copied at LIB42 (`redirect`, `unauthorized_because`); examples/filedrop |
 | sqlmigrate.kio | kiolang `libs/sqlmigrate/sqlmigrate.kio` (LIB8), used by examples/flow since F1.4; examples/filedrop |
 | jobqueue.kio | kiolang `libs/jobqueue/jobqueue.kio` (LIB25), the queue under examples/flow |
-| config.kio | kiolang `libs/config/config.kio` (LIB29, LIB32), used by examples/monitor (LIB31) and examples/etl; examples/filedrop |
+| config.kio | kiolang `libs/config/config.kio` (LIB29, LIB32), used by examples/monitor (LIB31) and examples/etl; examples/filedrop; re-copied at LIB46 (`doc_str_list`, `doc_str_list_opt`) |
 | cron.kio | kiolang `libs/cron/cron.kio` (LIB22), used by examples/monitor; re-copied at L43, where it declares `mod datetime;` (datetime.kio, pinned in monitor's kio.deps `# datetime: declared by cron`) |
 | httpjson.kio | kiolang `libs/httpjson/httpjson.kio`, used by examples/monitor; re-copied at LIB40, where it declares `mod url;` |
 | url.kio | kiolang `libs/url/url.kio` (LIB40), declared by router and httpjson; pinned by flow, monitor and etl (`# url: declared by router`); used directly by examples/shortlinks (LIB41); re-copied at LIB42 (`normalize`, `parse_http`) |
@@ -18,14 +18,14 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | jwt.kio | kiolang `libs/jwt/jwt.kio` (LIB28), used by examples/monitor and examples/shortlinks; examples/filedrop |
 | template.kio | kiolang `libs/template/template.kio`, used by examples/monitor |
 | markdown.kio | kiolang `libs/markdown/markdown.kio`, used by examples/monitor |
-| ratelimit.kio | kiolang `libs/ratelimit/ratelimit.kio`, used by examples/monitor and examples/shortlinks; examples/filedrop |
+| ratelimit.kio | kiolang `libs/ratelimit/ratelimit.kio`, used by examples/monitor and examples/shortlinks; examples/filedrop; re-copied at H64 (`peer_key`, kiolang 6ad9930) |
 | log.kio | kiolang `libs/log/log.kio`, used by examples/monitor, examples/etl and examples/shortlinks; examples/filedrop |
 | csv.kio | kiolang `libs/csv/csv.kio`, used by examples/etl (LIB33) |
 | jsonschema.kio | kiolang `libs/jsonschema/jsonschema.kio`, used by examples/etl, examples/agent-tools and examples/shortlinks; re-copied at L45 (with LIB38: `allOf`, `anyOf`, `oneOf`, `not`, `$ref`, `$defs`, format `email` and `uri`; `enum`/`const` compare objects in any key order); re-copied at P20 (a pattern's states packed into `Int`s: a compiled `Schema` is small enough for an `init` value; examples/shortlinks measured it and keeps the JSON) |
 | datetime.kio | kiolang `libs/datetime/datetime.kio`, used by examples/etl and examples/filedrop (declared by cookie) |
 | encoding.kio | kiolang `libs/encoding/encoding.kio` (copied at LIB41, kiolang ab8234b), used by examples/shortlinks |
 | diff.kio | kiolang `libs/diff/diff.kio` (LIB30), used by examples/etl |
-| cookie.kio | kiolang `libs/cookie/cookie.kio` (LIB43, copied at LIB45, kiolang cb60a66), used by examples/filedrop; declares `mod datetime;` |
+| cookie.kio | kiolang `libs/cookie/cookie.kio` (LIB43, copied at LIB45, kiolang cb60a66), used by examples/filedrop; declares `mod datetime;`; re-copied at LIB46 (`sign_until`, `verify_at`, kiolang 6ad9930) |
 | multipart.kio | kiolang `libs/multipart/multipart.kio` (LIB44 with P21, copied at LIB45, kiolang cb60a66), used by examples/filedrop |
 
 Every file copied at kiolang 65dcd5a (LIB32-LIB34, L37-L39), every `kio.deps` re-pinned. What
