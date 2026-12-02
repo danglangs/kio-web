@@ -249,8 +249,8 @@ aw "page 2" "$(api GET '/jobs?limit=2&after=2' "$tok1" | ids)" "e4 e5 4"
 aw "last page" "$(api GET '/jobs?limit=5&after=10' "$tok1" | ids)" "j5 j6 j7 j8 j9 None"
 aw "bad state" "$(api GET '/jobs?state=lost' "$tok1")" '400 {"error":"query parameter `state` must be one of: pending, claimed, retry, done, dead"}'
 aw "bad limit" "$(api GET '/jobs?limit=0' "$tok1")" '400 {"error":"query parameter `limit` must be an integer from 1 to 500"}'
-aw "list row" "$(api GET '/jobs?limit=1' "$tok1" | sed 's/"received_ms":[0-9]*,"state"/"received_ms":R,"state"/; s/"next_ms":[0-9]*/"next_ms":N/')" \
-    '200 {"jobs":[{"attempts":1,"id":"e1","next_ms":N,"received_ms":R,"state":"done"}],"next":1}'
+aw "list row" "$(api GET '/jobs?limit=1' "$tok1" | sed 's/"received_ms":[0-9]*/"received_ms":R/; s/"next_ms":[0-9]*/"next_ms":N/')" \
+    '200 {"jobs":[{"id":"e1","state":"done","attempts":1,"received_ms":R,"next_ms":N}],"next":1}'
 # One job, its body as JSON; ids are path-decoded.
 has "show" "$(api GET /jobs/e1 "$tok1")" '"body":{"id":"e1","kind":"order.paid","n":1}'
 has "show state" "$(api GET /jobs/e1 "$tok1")" '"state":"done"'

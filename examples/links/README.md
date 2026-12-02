@@ -27,13 +27,13 @@ A URL must be `http://` or `https://` with a host, at most 2048 bytes, with no s
 
 ```
 $ curl -H "Authorization: Bearer $TOKEN" -d '{"url":"https://example.com/docs","slug":"docs"}' localhost:8080/api/links
-{"created_ms":1794225600000,"hits":0,"short":"/docs","slug":"docs","url":"https://example.com/docs"}
+{"slug":"docs","url":"https://example.com/docs","hits":0,"short":"/docs","created_ms":1794225600000}
 $ curl -H "Authorization: Bearer $TOKEN" -d '{"url":"https://example.com/today","ttl_s":86400}' localhost:8080/api/links
-{"created_ms":1794225600000,"hits":0,"short":"/k3Zq0Tb","slug":"k3Zq0Tb","ttl_s":86400,"url":"https://example.com/today"}
+{"slug":"k3Zq0Tb","url":"https://example.com/today","hits":0,"short":"/k3Zq0Tb","created_ms":1794225600000,"ttl_s":86400}
 $ curl -sI localhost:8080/docs | grep location
 location: https://example.com/docs
 $ curl 'localhost:8080/api/links?limit=1'
-{"items":[{"created_ms":1794225600000,"hits":1,"short":"/docs","slug":"docs","url":"https://example.com/docs"}],"limit":1,"offset":0,"total":2}
+{"items":[{"slug":"docs","url":"https://example.com/docs","hits":1,"short":"/docs","created_ms":1794225600000}],"total":2,"offset":0,"limit":1}
 $ cat links.log
 req 3: create docs https://example.com/docs
 req 4: create k3Zq0Tb https://example.com/today

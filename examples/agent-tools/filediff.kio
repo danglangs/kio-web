@@ -50,7 +50,7 @@ fn the_patch_applies(files: Dir) {
 #[test]
 fn same_files(files: Dir) {
   let r = file_diff(files, tool::args("{\"a\": \"v1/same.toml\", \"b\": \"v2/same.toml\"}").unwrap()).unwrap();
-  assert_eq(r.to_json(), "{\"diff\":\"\",\"same\":true}");
+  assert_eq(r.to_json(), "{\"same\":true,\"diff\":\"\"}");
 }
 
 #[test]

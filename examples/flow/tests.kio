@@ -468,7 +468,7 @@ fn show_has_the_body_and_404s(db: Db) {
     assert_eq(flow::store(db, "e/1", "{\"id\":\"e/1\",\"n\":2}", 7), Ok(true));
     let out = admin::show(db, "e/1");
     assert_eq(status(out), 200);
-    assert_eq(text(out), "{\"attempts\":0,\"body\":{\"id\":\"e/1\",\"n\":2},\"id\":\"e/1\",\"last_error\":\"\",\"lease_until\":0,\"next_ms\":7,\"received_ms\":7,\"state\":\"pending\"}");
+    assert_eq(text(out), "{\"id\":\"e/1\",\"state\":\"pending\",\"attempts\":0,\"received_ms\":7,\"next_ms\":7,\"lease_until\":0,\"body\":{\"id\":\"e/1\",\"n\":2},\"last_error\":\"\"}");
     assert_eq(status(admin::show(db, "nope")), 404);
 }
 

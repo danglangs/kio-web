@@ -22,10 +22,10 @@ The app can list, read, create, replace and remove files in `data/`. It cannot m
 
 ```
 $ curl -d '{"title":"milk","body":"2 litres"}' localhost:8080/notes
-{"body":"2 litres","id":1,"title":"milk"}
+{"id":1,"title":"milk","body":"2 litres"}
 $ curl localhost:8080/notes/1
 $ curl localhost:8080/notes
-[{"body":"2 litres","id":1,"title":"milk"}]
+[{"id":1,"title":"milk","body":"2 litres"}]
 $ curl -X PUT -d '{"title":"milk","body":"3 litres"}' localhost:8080/notes/1   # 200; 404 if no such note
 $ curl -X DELETE localhost:8080/notes/1                                          # 204; 404 if no such note
 $ curl -d '{"title":' localhost:8080/notes

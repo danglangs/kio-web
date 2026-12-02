@@ -255,7 +255,7 @@ Needs kio 0.1.13 or later. Three routes on the same server (`app.kio`), routed w
 
 | Request | Answer |
 |---|---|
-| `GET /jobs?state=S&limit=N&after=C` | 200 `{"jobs":[{"attempts","id","next_ms","received_ms","state"}..],"next":C2}` in arrival order; `state` one of pending, claimed, retry, done, dead (else 400); `limit` 1-500, default 100; `next` is the `after` for the next page, `null` at the end |
+| `GET /jobs?state=S&limit=N&after=C` | 200 `{"jobs":[{"id","state","attempts","received_ms","next_ms"}..],"next":C2}` in arrival order; `state` one of pending, claimed, retry, done, dead (else 400); `limit` 1-500, default 100; `next` is the `after` for the next page, `null` at the end |
 | `GET /jobs/:id` | 200, the row plus `lease_until` and `body` (the stored event, as JSON); 404 `no job `id``. `:id` is percent-decoded (`a%20b%2Fc` is `a b/c`) |
 | `POST /jobs/:id/requeue` | a `dead` job: 200, now `pending`, attempts 0, due now; the worker delivers it again with the same `Idempotency-Key`, so a destination that applied it already does not apply it twice. Any other state: 409, nothing changes. 404 for no job |
 | any `/jobs` route without `Authorization: Bearer <token>` of a stored token | 401 + `www-authenticate: Bearer`; 503 if the token store fails |

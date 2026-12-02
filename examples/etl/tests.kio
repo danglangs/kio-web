@@ -59,9 +59,9 @@ fn the_shipped_settings_load(conf: Dir) {
             ["customers {day}/customers.csv customers customers.schema.json id", "orders {day}/orders.csv orders orders.schema.json id"]);
   assert_eq(s.sources.map(|x| x.assume_offset), [None, Some(60)]);
   let c = etl::load_schema(conf, s, s.sources[0]).unwrap();
-  assert_eq(c.cols.map(|x| x.name + ":" + x.kind), ["id:integer", "country:string", "email:string", "name:string", "signup_date:date", "vip:boolean"]);
+  assert_eq(c.cols.map(|x| x.name + ":" + x.kind), ["id:integer", "name:string", "email:string", "country:string", "signup_date:date", "vip:boolean"]);
   let o = etl::load_schema(conf, s, s.sources[1]).unwrap();
-  assert_eq(o.cols.map(|x| x.kind), ["integer", "integer", "string", "integer", "timestamp", "string"]);
+  assert_eq(o.cols.map(|x| x.kind), ["integer", "integer", "integer", "string", "timestamp", "string"]);
 }
 
 #[test]
@@ -85,8 +85,8 @@ fn bad_settings_name_their_line() {
 fn a_schema_must_fit_its_source() {
   assert_eq(table_err(toml("[[sources]]\nname = \"people\"\nkey = \"nope\"\n"), PEOPLE),
             "etl.toml: line 5, column 7: key `nope` must be a required property of people.schema.json");
-  assert_eq(table_err(people_toml(""), "{\"properties\": {\"id\": {\"format\": \"email\"}}}"),
-            "people.schema.json: schema/properties/id/format: format `email` is not supported, and ignoring it would pass values the schema refuses; supported: date, date-time");
+  assert_eq(table_err(people_toml(""), "{\"properties\": {\"id\": {\"format\": \"ipv4\"}}}"),
+            "people.schema.json: schema/properties/id/format: format `ipv4` is not supported, and ignoring it would pass values the schema refuses; supported: date, date-time, email, uri");
   assert_eq(table_err(people_toml(""), "{\"required\": [\"id\"]}"), "people.schema.json: needs `properties`: one per CSV column");
   // `format` makes a string a date column; on an integer it says nothing.
   let s = settings(people_toml(""));
@@ -133,13 +133,13 @@ fn rows_are_typed_normalised_and_validated() {
   let t = people("");
   let h = ["id", "name", "born", "seen", "score", "ok"];
   let v = row(t, h, ["7", "Ada", "10/12/1815", "2026-01-04 10:00:00Z", "2.5", "true"]).unwrap();
-  assert_eq(v.to_json(), "{\"born\":\"1815-12-10\",\"id\":7,\"name\":\"Ada\",\"ok\":true,\"score\":2.5,\"seen\":\"2026-01-04T10:00:00.000Z\"}");
+  assert_eq(v.to_json(), "{\"id\":7,\"name\":\"Ada\",\"born\":\"1815-12-10\",\"seen\":\"2026-01-04T10:00:00.000Z\",\"score\":2.5,\"ok\":true}");
   // An empty field is left out: optional columns pass, required ones are named.
   assert_eq(row(t, h, ["8", "Bo", "", "", "3", ""]).unwrap().to_json(), "{\"id\":8,\"name\":\"Bo\",\"score\":3}");
   assert_eq(row(t, h, ["", "", "", "", "", ""]), Err(["/id: missing required property `id`", "/name: missing required property `name`"]));
   assert_eq(row(t, h, ["x", "Cy", "31/02/2000", "", "NaN", "yes"]),
             Err(["/born: `31/02/2000` is not a date: 2000-02 has no day 31 (at byte 0)", "/id: expected integer, got string \"x\"",
-                 "/ok: expected boolean, got string \"yes\"", "/score: expected number, got string \"NaN\""]));
+                 "/score: expected number, got string \"NaN\"", "/ok: expected boolean, got string \"yes\""]));
   // A date that does not read has its own error only, not the schema's `format` error too.
   assert_eq(row(t, h, ["9", "Ed", "", "2026-01-04", "", ""]), Err(["/seen: `2026-01-04` is not a timestamp: expected `T` and a time after the date (at byte 10)"]));
   assert_eq(row(t, h, ["0", "Di", "", "", "", ""]), Err(["/id: 0 is less than the minimum 1"]));
@@ -184,7 +184,7 @@ fn too_many_rejects_refuse_the_load() {
 fn snapshots_and_their_changes() {
   let t = people("");
   let a = etl::snapshot(t, rows(t, "id,name,ok\n2,\"b, c\",true\n1,a,\n").rows);
-  assert_eq(a, "id,born,name,ok,score,seen\n1,,a,,,\n2,,\"b, c\",true,,\n");
+  assert_eq(a, "id,name,born,seen,score,ok\n1,a,,,,\n2,\"b, c\",,,,true\n");
   let b = etl::snapshot(t, rows(t, "id,name,ok\n2,\"b, c\",false\n3,x,\n").rows);
   assert_eq(etl::changes(a, b), etl::Changes { added: 1, removed: 1, changed: 1 });
   assert_eq(etl::changes("", b), etl::Changes { added: 2, removed: 0, changed: 0 });
@@ -215,7 +215,7 @@ fn any_export_loads_consistently(ids_in: List<Int>, names: List<Str>) {
   assert_eq(back.len(), want.len() + 1);
   for i in 0..want.len() {
     let k = want.keys()[i];
-    assert_eq([back[i + 1].fields[0], back[i + 1].fields[2]], [k.to_str(), want.get(k).unwrap()]);
+    assert_eq([back[i + 1].fields[0], back[i + 1].fields[1]], [k.to_str(), want.get(k).unwrap()]);
   }
   assert_eq(etl::changes(snap, snap), etl::Changes { added: 0, removed: 0, changed: 0 });
   assert_eq(etl::changes("", snap).added, want.len());

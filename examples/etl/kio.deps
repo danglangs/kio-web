@@ -4,7 +4,7 @@ config      ../../vendor/config.kio  sha256:00e366523d58867753ae78b15f2d086bd31b
 csv         ../../vendor/csv.kio  sha256:43e7b46f818ea9ea846bca3575821e7f85c3f8d0e515d032d34c4f18b342da2f
 datetime    ../../vendor/datetime.kio  sha256:ad2c132f1823d4186b298d3612b4140e7b12b3ba921b90d8310f30dee1b12a86
 diff        ../../vendor/diff.kio  sha256:76f5be73ad8425a7e20574b89b2612ca412d868c6c1843b39d789e7ecda62f8e
-jsonschema  ../../vendor/jsonschema.kio  sha256:988d99436755c91b323ca18215bf6985efdd942e30e01fe4e2a3fe7e564eb8d5
+jsonschema  ../../vendor/jsonschema.kio  sha256:411392ece1bbc44278c5003af1a9edc4105ff23dbb8d0b7094cdfc518e4a1db7
 log         ../../vendor/log.kio  sha256:b33d9e691a80678efc65ed06718c22243d917c8b5471ab67677e8777eaeaf6ab
 sqlmigrate  ../../vendor/sqlmigrate.kio  sha256:af93bf7e43fc2e4627accd6caaaaaccc1144bb58c263989a3cd0d3613aac8b03
 template    ../../vendor/template.kio  sha256:601b25404725be77fdb30271eb523630514e4690d9768d098df8d6b4e80f25b0

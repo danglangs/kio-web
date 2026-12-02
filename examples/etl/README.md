@@ -83,7 +83,7 @@ Err("2026-01-07: customers 6 loaded, 0 rejected (+1 -0 ~1 since 2026-01-06); ord
 
 `kio test suite.kio --grants tests.grants`: 18 tests, one a property (100 cases). suite.kio declares the modules; the tests are [tests.kio](tests.kio) ([FRICTION.md](FRICTION.md) 13). tests.grants grants `conf` and the shipped inbox read-only and a fixed clock per shipped night (`d5`, `d6`, `d7`); databases are `:memory:`.
 
-- settings: the shipped file; eleven bad files, each error at its line and column (`etl.toml: line 6, column 18: `max_reject_pct` must be 0 to 100`); a schema that does not fit its source (key not required, `format: email`, no `properties`, a bad column name); `format` making a string a date, not an integer
+- settings: the shipped file; eleven bad files, each error at its line and column (`etl.toml: line 6, column 18: `max_reject_pct` must be 0 to 100`); a schema that does not fit its source (key not required, `format: ipv4`, no `properties`, a bad column name); `format` making a string a date, not an integer
 - dates and timestamps: each accepted form, Feb 29, each refusal with its byte; an assumed offset, and none; a bare date as a timestamp refused
 - rows: typing, empty fields left out, every error of a row in order, an unread date named once, a ragged record rejecting its row, header order free; a file sorted by key (numeric), duplicates rejected naming the first line, CRLF and quoted fields; whole-file refusals; the reject threshold at and past its edge; snapshots and their change counts
 - property: any export of `(id, name)` rows: each loaded or rejected, keys distinct and ascending with the first kept, the snapshot reading back as exactly those rows (names with commas, quotes, CR and LF included), no changes against itself

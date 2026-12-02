@@ -19,7 +19,7 @@ then `kio deps pin` in each dependent example.
 | ratelimit.kio | kiolang `libs/ratelimit/ratelimit.kio`, used by examples/monitor |
 | log.kio | kiolang `libs/log/log.kio`, used by examples/monitor and examples/etl |
 | csv.kio | kiolang `libs/csv/csv.kio`, used by examples/etl (LIB33) |
-| jsonschema.kio | kiolang `libs/jsonschema/jsonschema.kio`, used by examples/etl |
+| jsonschema.kio | kiolang `libs/jsonschema/jsonschema.kio`, used by examples/etl and examples/agent-tools; re-copied at L45 (with LIB38: `allOf`, `anyOf`, `oneOf`, `not`, `$ref`, `$defs`, format `email` and `uri`; `enum`/`const` compare objects in any key order) |
 | datetime.kio | kiolang `libs/datetime/datetime.kio`, used by examples/etl |
 | diff.kio | kiolang `libs/diff/diff.kio` (LIB30), used by examples/etl |
 

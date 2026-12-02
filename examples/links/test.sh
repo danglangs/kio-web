@@ -122,7 +122,7 @@ created() {
 # Create: generated and chosen slugs; a taken slug; the fixed clock as created_ms; a ttl.
 created '{"url":"https://a.example/one"}'
 first=$slug
-check GET /api/links "" 200 "\"created_ms\":$clock,\"hits\":0,\"short\":\"/$first\""
+check GET /api/links "" 200 "\"hits\":0,\"short\":\"/$first\",\"created_ms\":$clock"
 check POST /api/links '{"url":"https://b.example/?q=1&r=2","slug":"docs"}' 201 '"slug":"docs"' "$auth"
 check POST /api/links '{"url":"https://c.example/","slug":"docs"}' 409 'is taken' "$auth"
 created '{"url":"http://d.example/","slug":null}'
@@ -148,8 +148,8 @@ wait $pids
 settled /api/links '"hits":22,"short":"/docs"'
 # Sorting and paging.
 redirect "/$second" 'http://d.example/'
-check GET '/api/links?limit=1' "" 200 "{\"items\":[{\"created_ms\":$clock,\"hits\":22,\"short\":\"/docs\""
-settled '/api/links?offset=1&limit=1' "{\"items\":[{\"created_ms\":$clock,\"hits\":1,\"short\":\"/$second\""
+check GET '/api/links?limit=1' "" 200 "{\"items\":[{\"slug\":\"docs\",\"url\":\"https://b.example/?q=1&r=2\",\"hits\":22,\"short\":\"/docs\",\"created_ms\":$clock"
+settled '/api/links?offset=1&limit=1' "{\"items\":[{\"slug\":\"$second\",\"url\":\"http://d.example/\",\"hits\":1,\"short\":\"/$second\",\"created_ms\":$clock"
 check GET '/api/links?offset=1&limit=1' "" 200 '"total":4'
 check GET '/api/links?offset=9' "" 200 '"items":[]'
 check GET '/api/links?limit=x' "" 400 'limit must be an integer'
