@@ -35,4 +35,5 @@ KIO="$KIO" examples/etl/test.sh
 KIO="$KIO" examples/agent-tools/test.sh
 KIO="$KIO" examples/shortlinks/test.sh
 KIO="$KIO" examples/filedrop/test.sh
+KIO="$KIO" examples/board/test.sh
 echo ok

@@ -1,0 +1,16 @@
+<h1>Threads</h1>
+{{#threads.0}}<table class="threads">
+<tr><th>Thread</th><th>By</th><th>Posts</th><th>Last post</th></tr>
+{{/threads.0}}{{#threads}}<tr><td><a href="/t/{{id}}">{{title}}</a></td><td>{{author}}</td><td>{{posts}}</td><td>{{last}}</td></tr>
+{{/threads}}{{#threads.0}}</table>
+{{/threads.0}}{{^threads}}<p>No threads yet.</p>
+{{/threads}}<nav>{{#prev}}<a href="/?page={{prev}}">Newer</a> {{/prev}}{{#next}}<a href="/?page={{next}}">Older</a>{{/next}}</nav>
+{{#user}}<h2>New thread</h2>
+<form method="post" action="/t">
+<input type="hidden" name="csrf_token" value="{{csrf}}">
+<label>Title <input name="title" maxlength="{{max_title}}" required></label>
+<label>Post (Markdown) <textarea name="body" rows="8" maxlength="{{max_body}}" required></textarea></label>
+<button>Post</button>
+</form>
+{{/user}}{{^user}}<p><a href="/login">Log in</a> to post.</p>
+{{/user}}

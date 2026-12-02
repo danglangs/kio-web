@@ -1,0 +1,16 @@
+# server.kio: BOARD_LOGIN_KEY=... BOARD_CSRF_KEY=... kio run server.kio --grants server.grants
+# `login` only checks login tokens (token.kio mints them); `csrf` signs and checks form tokens.
+# Sessions live in their own store, kept across restarts; the rate limits' is per process.
+--dir conf=conf:ro
+--db db=board.db
+--kv sessions=sessions.kv
+--kv hits=:memory:
+--clock clock
+--hmac login=env:BOARD_LOGIN_KEY:verify
+--hmac csrf=env:BOARD_CSRF_KEY
+--rng rng
+--log out=server.log
+--listen 127.0.0.1:8080
+# A post's Markdown is rendered when it is posted: up to about 4,300 fuel a byte (a 4,000-byte list
+# of one-word items: 17.3 M, the whole request 19.0 M), over the default 10 M; 25 M leaves about 24%.
+--fuel 25000000

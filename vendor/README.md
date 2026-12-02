@@ -16,8 +16,8 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | url.kio | kiolang `libs/url/url.kio` (LIB40), declared by router and httpjson; pinned by flow, monitor and etl (`# url: declared by router`); used directly by examples/shortlinks (LIB41); re-copied at LIB42 (`normalize`, `parse_http`) |
 | retry.kio | kiolang `libs/retry/retry.kio`, used by examples/monitor |
 | jwt.kio | kiolang `libs/jwt/jwt.kio` (LIB28), used by examples/monitor and examples/shortlinks; examples/filedrop |
-| template.kio | kiolang `libs/template/template.kio`, used by examples/monitor |
-| markdown.kio | kiolang `libs/markdown/markdown.kio`, used by examples/monitor |
+| template.kio | kiolang `libs/template/template.kio`, used by examples/monitor; examples/board |
+| markdown.kio | kiolang `libs/markdown/markdown.kio`, used by examples/monitor; examples/board |
 | ratelimit.kio | kiolang `libs/ratelimit/ratelimit.kio`, used by examples/monitor and examples/shortlinks; examples/filedrop; re-copied at H64 (`peer_key`, kiolang 6ad9930) |
 | log.kio | kiolang `libs/log/log.kio`, used by examples/monitor, examples/etl and examples/shortlinks; examples/filedrop |
 | csv.kio | kiolang `libs/csv/csv.kio`, used by examples/etl (LIB33) |
@@ -26,7 +26,8 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | encoding.kio | kiolang `libs/encoding/encoding.kio` (copied at LIB41, kiolang ab8234b), used by examples/shortlinks |
 | diff.kio | kiolang `libs/diff/diff.kio` (LIB30), used by examples/etl |
 | cookie.kio | kiolang `libs/cookie/cookie.kio` (LIB43, copied at LIB45, kiolang cb60a66), used by examples/filedrop (declared by session since LIB48); declares `mod datetime;`; re-copied at LIB46 (`sign_until`, `verify_at`, kiolang 6ad9930) |
-| session.kio | kiolang `libs/session/session.kio` (LIB48, kiolang 21fbaae), used by examples/filedrop; declares `mod cookie;`; re-copied at LIB49 (`load` returns `Loaded`, `ends_at`, kiolang c2d0b7c) |
+| session.kio | kiolang `libs/session/session.kio` (LIB48, kiolang 21fbaae), used by examples/filedrop and examples/board; declares `mod cookie;`; re-copied at LIB49 (`load` returns `Loaded`, `ends_at`, kiolang c2d0b7c) |
+| csrf.kio | kiolang `libs/csrf/csrf.kio` (LIB50, copied at LIB51, kiolang 5ae8f23), used by examples/board; declares `mod router;` and `mod url;` |
 | multipart.kio | kiolang `libs/multipart/multipart.kio` (LIB44 with P21, copied at LIB45, kiolang cb60a66), used by examples/filedrop |
 
 Every file copied at kiolang 65dcd5a (LIB32-LIB34, L37-L39), every `kio.deps` re-pinned. What

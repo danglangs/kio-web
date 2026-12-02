@@ -1,0 +1,13 @@
+body { font: 15px/1.5 system-ui, sans-serif; max-width: 48rem; margin: 0 auto; padding: 0 1rem 2rem; color: #1d2330; }
+header { display: flex; justify-content: space-between; align-items: center; padding: .8rem 0; border-bottom: 1px solid #e3e6ec; margin-bottom: 1rem; }
+header .site { font-weight: 600; text-decoration: none; color: inherit; }
+form.logout { display: inline; }
+table.threads { border-collapse: collapse; width: 100%; }
+table.threads th, table.threads td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid #e3e6ec; }
+article { border-bottom: 1px solid #e3e6ec; padding: .4rem 0; }
+.meta { color: #6b7280; font-size: .9em; margin: .2rem 0; }
+.body pre { background: #f4f5f7; padding: .6rem; overflow-x: auto; }
+.error { color: #b42318; }
+label { display: block; margin: .6rem 0; }
+input[name=title], textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; }
+nav { margin: .8rem 0; }

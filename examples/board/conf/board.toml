@@ -1,0 +1,27 @@
+# board's settings, read once when server.kio starts.
+[site]
+title = "kio board"
+# Where browsers load the board from: a form post from any other origin is refused (libs/csrf).
+origins = ["http://127.0.0.1:8080", "http://localhost:8080"]
+
+[auth]
+issuer = "board"
+audience = "board-login"
+
+[session]
+idle_s = 1800             # a session ends after 30 minutes without a request
+absolute_s = 43200        # and 12 hours after it began, however busy
+csrf_max_age_s = 3600     # a form left open longer must be loaded again
+
+[posts]
+max_title = 120           # bytes
+max_body = 4000           # bytes of Markdown (at most 4000), rendered once when posted: up to 17.3 M fuel
+threads_per_page = 30
+posts_per_page = 20
+
+[limits]
+# Requests per client address; posts (threads and replies) per user.
+burst = 60
+per_s = 10
+post_burst = 5
+post_every_s = 10

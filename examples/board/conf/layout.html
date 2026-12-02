@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{page_title}} · {{site}}</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+<a class="site" href="/">{{site}}</a>
+{{#user}}<form class="logout" method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{csrf}}"><span>{{user}}</span> <button>Log out</button></form>{{/user}}{{^user}}<a class="login" href="/login">Log in</a>{{/user}}
+</header>
+<main>
+{{{content}}}
+</main>
+</body>
+</html>

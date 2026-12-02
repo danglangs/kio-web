@@ -1,0 +1,4 @@
+# token.kio: BOARD_LOGIN_KEY=... kio run token.kio --grants token.grants --value sub=NAME
+--dir conf=conf:ro
+--hmac login=env:BOARD_LOGIN_KEY
+--clock clock

@@ -1,0 +1,14 @@
+// board under --listen: threads and replies in Markdown, HTML forms guarded against CSRF, login
+// by a token from token.kio; one access line per request. conf/ is read once, at startup (`init`).
+//   BOARD_LOGIN_KEY=... BOARD_CSRF_KEY=... kio run server.kio --grants server.grants
+mod router;
+mod site;
+
+fn init(conf: Dir) -> Result<site::Startup, Str> { site::startup(conf) }
+
+fn main(req: Incoming, res: Outgoing, st: site::Startup, db: Db, sessions: Kv, hits: Kv, clock: Clock, login: Hmac, csrf: Hmac, rng: Rng, out: Log) -> Result<(), WebErr> {
+  let r = router::request(req);
+  let sv = site::handle(site::Env { db: db, sessions: sessions, hits: hits, clock: clock, login: login, csrf: csrf, rng: rng }, st, r, req.peer());
+  if let Some(line) = site::access(r, sv) { let _ = out.write(line); }
+  router::send(res, sv.res)
+}

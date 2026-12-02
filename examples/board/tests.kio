@@ -1,0 +1,491 @@
+// board's tests (root: suite.kio): kio test suite.kio --grants tests.grants
+// Settings and post rules; the service through site::handle over a fresh database and stores, as
+// a browser drives it (GET a form, post it back with its token and the site's Origin), with login
+// tokens minted by the test login key. Properties: any post renders without a `<` the renderer
+// did not write; any wrong or missing form token is a 403.
+mod sqlmigrate;
+mod router;
+mod url;
+mod jwt;
+mod session;
+mod template;
+mod board;
+mod site;
+
+const APP: Str = "http://127.0.0.1:8080";
+const FORM: Str = "application/x-www-form-urlencoded";
+
+fn toml(extra: Str) -> Str { "[site]\norigins = [\"https://b.example\"]\n[auth]\nissuer = \"i\"\naudience = \"a\"\n" + extra }
+
+fn settings_err(text: Str) -> Str { board::settings(text).unwrap_err() }
+
+// The shipped startup, with the limits out of the way (callers_are_rate_limited sets its own).
+fn startup(conf: Dir) -> site::Startup {
+  let x = site::startup(conf).unwrap();
+  site::Startup { s: board::Settings { burst: 100000, post_burst: 100000, ..x.s }, ..x }
+}
+
+fn migrated(env: site::Env) { let _ = sqlmigrate::migrate(env.db, board::migrations()).unwrap(); }
+
+fn req(method: Str, target: Str, names: List<Str>, values: List<Str>, body: Str) -> router::Request {
+  router::parse(method, target, names, values, body.to_bytes())
+}
+
+fn call(env: site::Env, st: site::Startup, r: router::Request) -> router::Response { site::handle(env, st, r, "192.0.2.1").res }
+
+fn get(env: site::Env, st: site::Startup, cookie: Str, target: Str) -> router::Response {
+  call(env, st, req("GET", target, ["cookie"], [cookie], ""))
+}
+
+// A form post as a browser on the site sends it.
+fn post(env: site::Env, st: site::Startup, cookie: Str, target: Str, form: Str) -> router::Response {
+  call(env, st, req("POST", target, ["origin", "cookie", "content-type"], [APP, cookie, FORM], form))
+}
+
+fn body(res: router::Response) -> Str { res.body.to_str() }
+
+// The `name=value` a browser sends back for the response's `set-cookie`.
+fn jar(res: router::Response) -> Str { router::res_header(res, "set-cookie").unwrap().split(";")[0] }
+
+// The page's form token (the first hidden csrf_token field's value).
+fn token_in(res: router::Response) -> Str {
+  let b = body(res);
+  let at = b.find("name=\"csrf_token\" value=\"").unwrap() + 25;
+  let rest = b.slice(at, b.len());
+  rest.slice(0, rest.find("\"").unwrap())
+}
+
+fn jwt_for(env: site::Env, who: Str) -> Str {
+  let claims = Json::obj().with("iss", Json::Str("board")).with("aud", Json::Str("board-login")).with("sub", Json::Str(who));
+  jwt::issue(env.login, env.clock, claims, 600).unwrap()
+}
+
+// Logs `who` in as a browser does (GET /login, post the form back): the session's cookie.
+fn login(env: site::Env, st: site::Startup, who: Str) -> Str {
+  let f = get(env, st, "", "/login");
+  let res = post(env, st, jar(f), "/login", "csrf_token=" + token_in(f) + "&login_token=" + jwt_for(env, who));
+  assert_eq(res.status, 303);
+  jar(res)
+}
+
+// A thread by the cookie's user: its id.
+fn start(env: site::Env, st: site::Startup, c: Str, title: Str, text: Str) -> Int {
+  let t = token_in(get(env, st, c, "/"));
+  let res = post(env, st, c, "/t", "csrf_token=" + t + "&title=" + url::form_encode(title) + "&body=" + url::form_encode(text));
+  assert_eq(res.status, 303);
+  router::res_header(res, "location").unwrap().strip_prefix("/t/").unwrap().parse_int().unwrap()
+}
+
+fn threads(env: site::Env) -> Int { env.db.query("SELECT count(*) FROM threads", []).unwrap()[0][0].as_int().unwrap() }
+
+fn posts(env: site::Env) -> Int { env.db.query("SELECT count(*) FROM posts", []).unwrap()[0][0].as_int().unwrap() }
+
+// Moves the clock `ms` forward (sleep_ms takes at most a minute; kio test's clock waits for nothing).
+fn wait(clock: Clock, ms: Int) {
+  let mut left = ms;
+  while left > 0 {
+    let n = if left > 60000 { 60000 } else { left };
+    clock.sleep_ms(n);
+    left -= n;
+  }
+}
+
+// ---- settings and rules
+
+#[test]
+fn the_shipped_settings_and_pages_load(conf: Dir) {
+  let st = site::startup(conf).unwrap();
+  let s = st.s;
+  assert_eq(s.origins, ["http://127.0.0.1:8080", "http://localhost:8080"]);
+  assert_eq([s.issuer, s.audience, s.title], ["board", "board-login", "kio board"]);
+  assert_eq([s.idle_s, s.absolute_s, s.csrf_max_age_s, s.max_title, s.max_body], [1800, 43200, 3600, 120, 4000]);
+  assert_eq([s.burst, s.per_s, s.post_burst, s.post_every_s, s.threads_per_page, s.posts_per_page], [60, 10, 5, 10, 30, 20]);
+  assert(st.css.contains("body {"), "css");
+}
+
+#[test]
+fn bad_settings_name_the_key_and_line() {
+  assert_eq(board::settings(toml("")).unwrap().title, "board");
+  assert_eq(settings_err("[auth]\nissuer = \"i\"\naudience = \"a\"\n"), "board.toml: line 1, column 1: missing key `site.origins`");
+  assert_eq(settings_err("[site]\norigins = []\n"), "board.toml: line 2, column 11: `site.origins` must name at least one origin, as `https://board.example`");
+  assert_eq(settings_err("[site]\norigins = [\"https://b.example/board\"]\n"),
+    "board.toml: line 2, column 11: `site.origins` has `https://b.example/board`: write `https://host` or `http://host:port`, without a path");
+  assert_eq(settings_err(toml("[posts]\nmax_body = 5000\n")), "board.toml: line 7, column 12: `posts.max_body` must be 1 to 4000");
+  assert_eq(settings_err(toml("[session]\nidle_s = 60\n")), "board.toml: line 7, column 10: `session.idle_s` must be 120 to 31536000");
+}
+
+#[test]
+fn titles_and_posts_are_checked(conf: Dir) {
+  let s = site::startup(conf).unwrap().s;
+  assert_eq(board::title(s, "  Hello  "), Ok("Hello"));
+  assert_eq(board::title(s, "   "), Err("the title is empty"));
+  assert_eq(board::title(s, "x".repeat(121)), Err("the title is 121 bytes; at most 120"));
+  assert_eq(board::title(s, "a\nb"), Err("the title holds a line break or control character"));
+  assert_eq(board::body(s, "line\r\nnext\r\n\r\n"), Ok("line\nnext"));
+  assert_eq(board::body(s, "\r\n"), Err("the post is empty"));
+  assert_eq(board::body(s, "x".repeat(4001)), Err("the post is 4001 bytes; at most 4000"));
+}
+
+// ---- the service
+
+#[test]
+fn every_page_carries_security_headers(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  for target in ["/", "/login", "/t/9", "/nope"] {
+    let res = get(env, st, "", target);
+    assert_eq(router::res_header(res, "content-security-policy"), Some(site::CSP));
+    assert_eq(router::res_header(res, "x-content-type-options"), Some("nosniff"));
+    assert_eq(router::res_header(res, "x-frame-options"), Some("DENY"));
+    assert_eq(router::res_header(res, "referrer-policy"), Some("same-origin"));
+    assert_eq(router::res_header(res, "cache-control"), Some("no-store"));
+    assert_eq(router::res_header(res, "content-type"), Some("text/html; charset=utf-8"));
+    assert(!body(res).contains("<script") && !body(res).contains(" style="), "no script, no inline style: " + target);
+  }
+  let css = get(env, st, "", "/style.css");
+  assert_eq([router::res_header(css, "content-type").unwrap(), router::res_header(css, "cache-control").unwrap()], ["text/css; charset=utf-8", "public, max-age=3600"]);
+  assert(site::CSP.contains("frame-ancestors 'none'") && !site::CSP.contains("script-src"), "csp");
+}
+
+#[test]
+fn login_rotates_the_session(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  // Anonymous: the index offers a login link and no form.
+  let anon = get(env, st, "", "/");
+  assert(body(anon).contains("<a class=\"login\" href=\"/login\">Log in</a>") && !body(anon).contains("csrf_token"), body(anon));
+  assert_eq(router::res_header(anon, "set-cookie"), None);
+  // GET /login makes an anonymous session for the form's token.
+  let f = get(env, st, "", "/login");
+  let c0 = jar(f);
+  assert_eq(router::res_header(f, "set-cookie").unwrap(), c0 + "; Path=/; Secure; HttpOnly; SameSite=Lax");
+  let t0 = token_in(f);
+  let res = post(env, st, c0, "/login", "csrf_token=" + t0 + "&login_token=" + jwt_for(env, "alice"));
+  assert_eq([res.status.to_str(), router::res_header(res, "location").unwrap()], ["303", "/"]);
+  // A new id (rotated): the one from before login is refused, so a planted id is worthless.
+  let c1 = jar(res);
+  assert(c1 != c0, "rotated");
+  assert_eq(env.sessions.keys("").unwrap().len(), 1);
+  let page = body(get(env, st, c1, "/"));
+  assert(page.contains("<span>alice</span> <button>Log out</button>") && page.contains("<form method=\"post\" action=\"/t\">"), page);
+  assert_eq(post(env, st, c0, "/login", "csrf_token=" + t0 + "&login_token=" + jwt_for(env, "mallory")).status, 403);
+  // The old form token was bound to the old id.
+  assert_eq(body(post(env, st, c1, "/t", "csrf_token=" + t0 + "&title=x&body=y")).contains("csrf: the token was not issued for this session"), true);
+  // Logging in over a user's session makes a new one for the new user.
+  let f2 = get(env, st, c1, "/login");
+  assert_eq(router::res_header(f2, "set-cookie"), None);
+  assert(body(f2).contains("You are logged in as alice"), body(f2));
+  let res2 = post(env, st, c1, "/login", "csrf_token=" + token_in(f2) + "&login_token=" + jwt_for(env, "bob"));
+  let c2 = jar(res2);
+  assert(c2 != c1, "new session");
+  assert(body(get(env, st, c2, "/")).contains("<span>bob</span>"), "bob");
+  assert(!body(get(env, st, c1, "/")).contains("<span>alice</span>"), "alice's session gone");
+}
+
+#[test]
+fn bad_login_tokens_are_refused(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let f = get(env, st, "", "/login");
+  let c = jar(f);
+  let t = token_in(f);
+  let none = post(env, st, c, "/login", "csrf_token=" + t + "&login_token=");
+  assert_eq(none.status, 401);
+  assert(body(none).contains("paste a login token"), body(none));
+  let j = jwt_for(env, "alice");
+  let forged = post(env, st, c, "/login", "csrf_token=" + t + "&login_token=" + j.slice(0, j.len() - 2) + "AA");
+  assert(body(forged).contains("token refused: bad signature"), body(forged));
+  let wrong_aud = jwt::issue(env.login, env.clock, Json::obj().with("iss", Json::Str("board")).with("aud", Json::Str("x")).with("sub", Json::Str("a")), 600).unwrap();
+  assert(body(post(env, st, c, "/login", "csrf_token=" + t + "&login_token=" + wrong_aud)).contains("token refused: claim: `aud` does not include `board-login`"), "aud");
+  // A form token is not a login token.
+  assert_eq(post(env, st, c, "/login", "csrf_token=" + t + "&login_token=" + t).status, 401);
+}
+
+#[test]
+fn threads_and_replies(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let id = start(env, st, c, "First *thread*", "Hello **world**.\r\n\r\n- one\r\n- two");
+  let page = body(get(env, st, c, "/t/" + id.to_str()));
+  // The title is text (escaped, not Markdown); the post is rendered Markdown.
+  assert(page.contains("<h1>First *thread*</h1>"), page);
+  assert(page.contains("<div class=\"body\"><p>Hello <strong>world</strong>.</p>\n<ul>\n<li>one</li>\n<li>two</li>\n</ul>\n</div>"), page);
+  assert(page.contains("<p class=\"meta\">#1 alice, 2026-01-01 00:00 UTC</p>"), page);
+  // A reply from bob; the thread moves to the top of the index.
+  let b = login(env, st, "bob");
+  let other = start(env, st, b, "Second", "x");
+  env.clock.sleep_ms(1000);
+  let res = post(env, st, b, "/t/" + id.to_str(), "csrf_token=" + token_in(get(env, st, b, "/t/" + id.to_str())) + "&body=" + url::form_encode("A `reply` & more"));
+  assert_eq([res.status.to_str(), router::res_header(res, "location").unwrap()], ["303", "/t/" + id.to_str() + "?page=1#p3"]);
+  let after = body(get(env, st, "", "/t/" + id.to_str()));
+  assert(after.contains("<p class=\"meta\">#2 bob, ") && after.contains("<p>A <code>reply</code> &amp; more</p>"), after);
+  assert(after.contains("2 posts.") && after.contains("<a href=\"/login\">Log in</a> to reply."), after);
+  let index = body(get(env, st, "", "/"));
+  let first = index.find("<a href=\"/t/" + id.to_str() + "\">").unwrap();
+  assert(first < index.find("<a href=\"/t/" + other.to_str() + "\">").unwrap(), index);
+  assert_eq([threads(env), posts(env)], [2, 3]);
+  assert_eq(get(env, st, "", "/t/99").status, 404);
+  assert_eq(post(env, st, b, "/t/99", "csrf_token=" + token_in(get(env, st, b, "/")) + "&body=x").status, 404);
+}
+
+#[test]
+fn pages_of_posts(env: site::Env, conf: Dir) {
+  migrated(env);
+  let x = startup(conf);
+  let st = site::Startup { s: board::Settings { posts_per_page: 2, threads_per_page: 2, ..x.s }, ..x };
+  let c = login(env, st, "alice");
+  let id = start(env, st, c, "t", "p1");
+  let t = token_in(get(env, st, c, "/"));
+  let mut at: List<Str> = [];
+  for i in 2..6 { at.push(router::res_header(post(env, st, c, "/t/" + id.to_str(), "csrf_token=" + t + "&body=p" + i.to_str()), "location").unwrap()); }
+  assert_eq(at, ["/t/1?page=1#p2", "/t/1?page=2#p3", "/t/1?page=2#p4", "/t/1?page=3#p5"]);
+  let p2 = body(get(env, st, "", "/t/1?page=2"));
+  assert(p2.contains("<p>p3</p>") && p2.contains("<p>p4</p>") && !p2.contains("<p>p1</p>") && p2.contains("#3 alice"), p2);
+  assert(p2.contains("<a href=\"/t/1?page=1\">Earlier</a> <a href=\"/t/1?page=3\">Later</a>"), p2);
+  assert_eq(get(env, st, "", "/t/1?page=4").status, 400);
+  assert_eq(get(env, st, "", "/?page=x").status, 400);
+  for i in 0..3 { let _ = start(env, st, c, "more " + i.to_str(), "x"); }
+  assert(body(get(env, st, "", "/")).contains("<a href=\"/?page=2\">Older</a>"), "older");
+}
+
+#[test]
+fn forms_need_the_site_origin_and_the_session_token(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let t = token_in(get(env, st, c, "/"));
+  let form = "csrf_token=" + t + "&title=hi&body=there";
+  // Another site posting with the user's cookie: its Origin gives it away, or its Referer.
+  let evil = call(env, st, req("POST", "/t", ["origin", "cookie", "content-type"], ["https://evil.example", c, FORM], form));
+  assert_eq(evil.status, 403);
+  assert(body(evil).contains("csrf: the request comes from `https://evil.example`, not an allowed origin"), body(evil));
+  assert_eq(call(env, st, req("POST", "/t", ["referer", "cookie", "content-type"], ["https://evil.example/x", c, FORM], form)).status, 403);
+  assert(body(call(env, st, req("POST", "/t", ["cookie", "content-type"], [c, FORM], form))).contains("csrf: the request has neither Origin nor Referer"), "none");
+  assert_eq(call(env, st, req("POST", "/t", ["origin", "cookie", "content-type"], ["null", c, FORM], form)).status, 403);
+  // Same origin, but no token, or the token of another session (the attacker's own).
+  assert(body(post(env, st, c, "/t", "title=hi&body=there")).contains("csrf: no token was sent"), "no token");
+  let theirs = token_in(get(env, st, login(env, st, "mallory"), "/"));
+  assert(body(post(env, st, c, "/t", "csrf_token=" + theirs + "&title=hi&body=there")).contains("csrf: the token was not issued for this session"), "theirs");
+  // No session at all.
+  assert(body(post(env, st, "", "/t", form)).contains("no session: load the form first"), "no session");
+  assert_eq([threads(env), posts(env)], [0, 0]);
+  // From the site, by Referer when the browser sends no Origin: taken.
+  let ok = call(env, st, req("POST", "/t", ["referer", "cookie", "content-type"], [APP + "/", c, FORM], form));
+  assert_eq(ok.status, 303);
+  assert_eq(threads(env), 1);
+}
+
+#[test]
+fn a_form_left_open_expires(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let t = token_in(get(env, st, c, "/"));
+  // Keep the session alive (30 minutes idle) past the token's hour.
+  for _ in 0..3 { wait(env.clock, 1200000); assert_eq(get(env, st, c, "/").status, 200); }
+  let res = post(env, st, c, "/t", "csrf_token=" + t + "&title=hi&body=there");
+  assert_eq(res.status, 403);
+  assert(body(res).contains("csrf: the token is expired; reload the form"), body(res));
+  assert_eq(post(env, st, c, "/t", "csrf_token=" + token_in(get(env, st, c, "/")) + "&title=hi&body=there").status, 303);
+}
+
+#[test]
+fn logout_ends_the_session(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let t = token_in(get(env, st, c, "/"));
+  let out = post(env, st, c, "/logout", "csrf_token=" + t);
+  assert_eq([out.status.to_str(), router::res_header(out, "location").unwrap()], ["303", "/"]);
+  assert_eq(router::res_header(out, "set-cookie"), Some("__Host-session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"));
+  assert_eq(env.sessions.keys(""), Ok([]));
+  // The copied cookie: shown the page anonymously, the cookie cleared; a post with it refused.
+  let page = get(env, st, c, "/");
+  assert(body(page).contains("Log in</a> to post."), body(page));
+  assert_eq(router::res_header(page, "set-cookie"), Some("__Host-session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"));
+  let again = post(env, st, c, "/t", "csrf_token=" + t + "&title=hi&body=there");
+  assert_eq(again.status, 403);
+  assert(body(again).contains("your session has ended; load the page again"), body(again));
+  // Logout is a form post too: no token, no logout.
+  let d = login(env, st, "bob");
+  assert_eq(post(env, st, d, "/logout", "").status, 403);
+  assert_eq(env.sessions.keys("").unwrap().len(), 1);
+}
+
+#[test]
+fn an_anonymous_session_cannot_post(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let f = get(env, st, "", "/login");
+  let res = post(env, st, jar(f), "/t", "csrf_token=" + token_in(f) + "&title=hi&body=there");
+  assert_eq(res.status, 403);
+  assert(body(res).contains("log in to post"), body(res));
+}
+
+#[test]
+fn bad_forms_say_why(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let t = token_in(get(env, st, c, "/"));
+  let empty = post(env, st, c, "/t", "csrf_token=" + t + "&title=+&body=x");
+  assert_eq(empty.status, 400);
+  assert(body(empty).contains("<p class=\"error\">the title is empty</p>"), body(empty));
+  assert(body(post(env, st, c, "/t", "csrf_token=" + t + "&title=x&body=" + "y".repeat(4001))).contains("the post is 4001 bytes; at most 4000"), "long");
+  assert(body(post(env, st, c, "/t", "csrf_token=" + t + "&title=a%0Ab&body=y")).contains("the title holds a line break"), "line break");
+  let enc = post(env, st, c, "/t", "csrf_token=" + t + "&title=%zz&body=y");
+  assert_eq(enc.status, 400);
+  assert(body(enc).contains("form parameter `title`"), body(enc));
+  // A JSON body carries no form token: refused before its type is looked at.
+  let json = call(env, st, req("POST", "/t", ["origin", "cookie", "content-type", "x-csrf-token"], [APP, c, "application/json", t], "{}"));
+  assert_eq(json.status, 415);
+  let big = post(env, st, c, "/t", "csrf_token=" + t + "&body=" + "x".repeat(40000));
+  assert_eq(big.status, 413);
+  assert_eq(router::res_header(big, "content-type"), Some("text/html; charset=utf-8"));
+  assert_eq([threads(env), posts(env)], [0, 0]);
+}
+
+#[test]
+fn errors_are_pages(env: site::Env, conf: Dir) {
+  let st = startup(conf);
+  let res = get(env, st, "", "/");
+  assert_eq(res.status, 503);
+  assert(body(res).contains("run migrate.kio first"), body(res));
+  migrated(env);
+  let nope = get(env, st, "", "/nope");
+  assert_eq(nope.status, 404);
+  assert(body(nope).contains("<h1>404 Not found</h1>"), body(nope));
+  let put = call(env, st, req("PUT", "/t", [], [], ""));
+  assert_eq([put.status.to_str(), router::res_header(put, "allow").unwrap()], ["405", "POST"]);
+  assert_eq(get(env, st, "", "/t/x").status, 400);
+  // An error page escapes its message.
+  assert(body(site::fail(st, 400, "<b>&")).contains("<p class=\"error\">&lt;b&gt;&amp;</p>"), "escaped");
+}
+
+#[test]
+fn callers_are_rate_limited(env: site::Env, conf: Dir) {
+  migrated(env);
+  let x = site::startup(conf).unwrap();
+  let st = site::Startup { s: board::Settings { burst: 5, post_burst: 2, ..x.s }, ..x };
+  let mut codes: List<Int> = [];
+  for _ in 0..6 { codes.push(get(env, st, "", "/").status); }
+  assert_eq(codes, [200, 200, 200, 200, 200, 429]);
+  let last = get(env, st, "", "/");
+  assert_eq(router::res_header(last, "retry-after"), Some("1"));
+  assert_eq(site::handle(env, st, req("GET", "/", [], [], ""), "2001:db8::1").res.status, 200);
+  env.clock.sleep_ms(10000);
+  // Posts: 2, then one every 10 s, per user.
+  let c = login(env, st, "alice");
+  let t = token_in(get(env, st, c, "/"));
+  let mut posted: List<Int> = [];
+  for i in 0..3 { posted.push(post(env, st, c, "/t", "csrf_token=" + t + "&title=t" + i.to_str() + "&body=x").status); }
+  assert_eq(posted, [303, 303, 429]);
+  env.clock.sleep_ms(10000);
+  assert_eq(post(env, st, c, "/t", "csrf_token=" + t + "&title=t&body=x").status, 303);
+}
+
+#[test]
+fn access_lines_name_the_user(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let r = req("GET", "/?page=1&secret=1", ["cookie", "x-request-id"], [c, "t-1"], "");
+  assert_eq(site::access(r, site::handle(env, st, r, "192.0.2.1")).unwrap(), "level=info msg=request request_id=t-1 client=alice method=GET path=/ status=200");
+  let p = req("POST", "/t", ["x-request-id"], ["t-2"], "");
+  assert_eq(site::access(p, site::handle(env, st, p, "192.0.2.1")).unwrap(), "level=warn msg=request request_id=t-2 client=- method=POST path=/t status=403");
+}
+
+// ---- what a post may hold
+
+// The tags libs/markdown writes; every `<` in a post's HTML starts one of them.
+fn tags() -> List<Str> {
+  ["p>", "/p>", "em>", "/em>", "strong>", "/strong>", "code>", "code class=\"language-", "/code>", "pre>", "/pre>",
+  "a href=\"", "/a>", "h1>", "/h1>", "h2>", "/h2>", "h3>", "/h3>", "h4>", "/h4>", "h5>", "/h5>", "h6>", "/h6>",
+  "ul>", "/ul>", "ol>", "ol start=\"", "/ol>", "li>", "/li>", "blockquote>", "/blockquote>", "hr />", "br />"]
+}
+
+// Each post's HTML on a thread page.
+fn bodies(page: Str) -> List<Str> {
+  let parts = page.split("<div class=\"body\">");
+  parts.slice(1, parts.len()).map(|p: Str| p.slice(0, p.find("</div>").unwrap_or(p.len())))
+}
+
+fn inert(h: Str) {
+  let b = h.to_bytes();
+  for i in 0..b.len() {
+    if b[i] == b'<' {
+      let rest = h.slice(i + 1, h.len());
+      assert(tags().any(|t: Str| rest.starts_with(t)), "a `<` the renderer did not write: " + h);
+    }
+  }
+  let low = h.to_lowercase();
+  for bad in ["href=\"javascript:", "href=\"data:", "href=\"vbscript:", "<script", "<img", "<svg", "<iframe"] {
+    assert(!low.contains(bad), "`" + bad + "` in " + h);
+  }
+}
+
+#[test]
+fn xss_payloads_render_inert(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let payloads = ["<script>alert(1)</script>", "<img src=x onerror=alert(1)>", "[x](javascript:alert(1))", "[x](JaVaScRiPt:alert(1))",
+    "<a href=\"javascript:alert(1)\">x</a>", "\"><svg onload=alert(1)>", "`<b>` and <b>bold</b>", "[x](java\tscript:alert(1))",
+    "<https://ok.example/?a=<b>>", "[x](\"onmouseover=alert(1) \"t\")", "```\"><script>\nalert(1)\n```", "&lt;script&gt; &#60;", "</div><script>alert(1)</script>"];
+  let id = start(env, st, c, "<script>alert('t')</script>", payloads[0]);
+  let t = token_in(get(env, st, c, "/"));
+  for p in payloads.slice(1, payloads.len()) {
+    assert_eq(post(env, st, c, "/t/" + id.to_str(), "csrf_token=" + t + "&body=" + url::form_encode(p)).status, 303);
+  }
+  let page = body(get(env, st, c, "/t/" + id.to_str()));
+  assert(!page.to_lowercase().contains("<script") && !page.contains("<img") && !page.contains("<svg"), page);
+  assert(page.contains("<h1>&lt;script&gt;alert(&#39;t&#39;)&lt;/script&gt;</h1>"), page);
+  assert(page.contains("<div class=\"body\"><p>&lt;script&gt;alert(1)&lt;/script&gt;</p>"), page);
+  assert(page.contains("<p>x</p>"), "a javascript: link is its text");
+  let bs = bodies(page);
+  assert_eq(bs.len(), payloads.len());
+  for h in bs { inert(h); }
+  // The index escapes the title too.
+  assert(body(get(env, st, "", "/")).contains(">&lt;script&gt;alert(&#39;t&#39;)&lt;/script&gt;</a>"), "index");
+}
+
+// Any post text renders with every `<` one the Markdown renderer wrote, and any title as text.
+// Markup characters are made common: `~` is a script tag, `^` an image, `|` a javascript: link.
+#[test]
+fn any_post_renders_without_unescaped_lt(env: site::Env, conf: Dir, text: Str, title: Str) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "p");
+  let post = ("a " + text).replace("~", "<script>alert(1)</script>").replace("^", "<img src=x onerror=alert(1)>").replace("|", "[x](javascript:alert(1))");
+  let head = "<i>" + title.replace("\n", " ").replace("\r", " ").replace("\t", " ").replace("\0", " ");
+  let id = start(env, st, c, head, post);
+  let page = body(get(env, st, c, "/t/" + id.to_str()));
+  let bs = bodies(page);
+  assert_eq(bs.len(), 1);
+  inert(bs[0]);
+  assert(page.contains("<h1>" + template::escape(head.trim()) + "</h1>"), "title as text: " + page);
+}
+
+// A form post without its session's token, or with any other, is a 403 and changes nothing.
+#[test]
+fn any_wrong_csrf_token_is_403(env: site::Env, conf: Dir, sent: Str, at: Int) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let good = token_in(get(env, st, c, "/"));
+  let _ = start(env, st, c, "t", "x");
+  // One character of the good token changed, and whatever was sent.
+  let i = at.within(0, good.len());
+  let swap = if good.slice(i, i + 1) == "A" { "B" } else { "A" };
+  let changed = good.slice(0, i) + swap + good.slice(i + 1, good.len());
+  for t in [sent, changed, good + "x", ""] {
+    assume(t != good);
+    for target in ["/t", "/t/1", "/logout", "/login"] {
+      let form = if t == "" { "title=x&body=y&login_token=z" } else { "csrf_token=" + url::form_encode(t) + "&title=x&body=y&login_token=z" };
+      assert_eq(post(env, st, c, target, form).status, 403);
+    }
+  }
+  assert_eq([threads(env), posts(env)], [1, 1]);
+  assert(body(get(env, st, c, "/")).contains("<span>alice</span>"), "still logged in");
+}

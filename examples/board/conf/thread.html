@@ -1,0 +1,14 @@
+<h1>{{title}}</h1>
+<p class="meta">Started by {{author}}, {{started}}; {{count}} posts.</p>
+{{#posts}}<article id="p{{id}}"><p class="meta">#{{n}} {{author}}, {{when}}</p>
+<div class="body">{{{html}}}</div>
+</article>
+{{/posts}}<nav>{{#prev}}<a href="/t/{{id}}?page={{prev}}">Earlier</a> {{/prev}}{{#next}}<a href="/t/{{id}}?page={{next}}">Later</a>{{/next}}</nav>
+{{#user}}<h2>Reply</h2>
+<form method="post" action="/t/{{id}}">
+<input type="hidden" name="csrf_token" value="{{csrf}}">
+<label>Post (Markdown) <textarea name="body" rows="6" maxlength="{{max_body}}" required></textarea></label>
+<button>Reply</button>
+</form>
+{{/user}}{{^user}}<p><a href="/login">Log in</a> to reply.</p>
+{{/user}}

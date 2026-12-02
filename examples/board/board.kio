@@ -1,0 +1,174 @@
+// board's shared parts: settings from conf/board.toml, the database schema and its queries, and
+// the rules for what a post may hold.
+mod config;
+mod sqlmigrate;
+
+pub struct Settings {
+  title: Str, origins: List<Str>, issuer: Str, audience: Str,
+  idle_s: Int, absolute_s: Int, csrf_max_age_s: Int,
+  max_title: Int, max_body: Int, threads_per_page: Int, posts_per_page: Int,
+  burst: Int, per_s: Int, post_burst: Int, post_every_s: Int,
+}
+
+// ---- settings ----
+
+fn bad(d: config::Doc, path: Str, msg: Str) -> config::ConfigErr { config::err_at(d, path, "`" + path + "` " + msg) }
+
+fn int_in(d: config::Doc, path: Str, default: Int, lo: Int, hi: Int) -> Result<Int, config::ConfigErr> {
+  let n = config::doc_int_opt(d, path)?.unwrap_or(default);
+  if n < lo || n > hi { return Err(bad(d, path, "must be " + lo.to_str() + " to " + hi.to_str())); }
+  Ok(n)
+}
+
+// Origins as libs/csrf compares them: `http(s)://host[:port]`, no path.
+fn origins(d: config::Doc, path: Str) -> Result<List<Str>, config::ConfigErr> {
+  let os = config::doc_str_list(d, path)?;
+  if os.len() == 0 { return Err(bad(d, path, "must name at least one origin, as `https://board.example`")); }
+  for o in os {
+    let rest = o.strip_prefix("https://").unwrap_or(o.strip_prefix("http://").unwrap_or(""));
+    if rest == "" || rest.contains("/") || rest.contains("?") || rest.contains("#") || rest.contains("@") {
+      return Err(bad(d, path, "has `" + o + "`: write `https://host` or `http://host:port`, without a path"));
+    }
+  }
+  Ok(os)
+}
+
+fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
+  // libs/session's bounds: idle 2 minutes to 365 days, absolute from idle to 365 days.
+  let idle_s = int_in(d, "session.idle_s", 1800, 120, 31536000)?;
+  let absolute_s = int_in(d, "session.absolute_s", 43200, idle_s, 31536000)?;
+  Ok(Settings {
+    title: config::doc_str_opt(d, "site.title")?.unwrap_or("board"),
+    origins: origins(d, "site.origins")?,
+    issuer: config::doc_str(d, "auth.issuer")?,
+    audience: config::doc_str(d, "auth.audience")?,
+    idle_s: idle_s,
+    absolute_s: absolute_s,
+    csrf_max_age_s: int_in(d, "session.csrf_max_age_s", 3600, 60, 86400)?,
+    max_title: int_in(d, "posts.max_title", 120, 1, 1000)?,
+    // A post is rendered once, when it is written: up to about 4,300 fuel a byte of Markdown (a
+    // long list), so 4,000 bytes take up to 17.3 M (server.grants' --fuel).
+    max_body: int_in(d, "posts.max_body", 4000, 1, 4000)?,
+    threads_per_page: int_in(d, "posts.threads_per_page", 30, 1, 200)?,
+    posts_per_page: int_in(d, "posts.posts_per_page", 20, 1, 100)?,
+    burst: int_in(d, "limits.burst", 60, 1, 100000)?,
+    per_s: int_in(d, "limits.per_s", 10, 1, 100000)?,
+    post_burst: int_in(d, "limits.post_burst", 5, 1, 100000)?,
+    post_every_s: int_in(d, "limits.post_every_s", 10, 1, 86400)?,
+  })
+}
+
+// board.toml's text to settings, or the first problem at its line and column.
+pub fn settings(text: Str) -> Result<Settings, Str> {
+  let d = config::parse_doc(text).map_err(|e| "board.toml: " + config::err_text(e))?;
+  read(d).map_err(|e| "board.toml: " + config::err_text(e))
+}
+
+pub fn load(conf: Dir) -> Result<Settings, Str> {
+  let bytes = conf.read("board.toml").map_err(|e| "conf/board.toml: " + e.to_str())?;
+  settings(bytes.try_to_str().ok_or("conf/board.toml is not UTF-8")?)
+}
+
+// ---- what a post may hold ----
+
+fn control(b: Int) -> Bool { b < 32 || b == 127 }
+
+// A thread's title: trimmed, 1 to `max_title` bytes, one line without control characters.
+pub fn title(s: Settings, sent: Str) -> Result<Str, Str> {
+  let t = sent.trim();
+  if t == "" { return Err("the title is empty"); }
+  if t.len() > s.max_title { return Err("the title is " + t.len().to_str() + " bytes; at most " + s.max_title.to_str()); }
+  if t.to_bytes().any(control) { return Err("the title holds a line break or control character"); }
+  Ok(t)
+}
+
+// A post's Markdown: line ends as LF (a browser sends a textarea's as CRLF), trimmed, 1 to
+// `max_body` bytes.
+pub fn body(s: Settings, sent: Str) -> Result<Str, Str> {
+  let t = sent.replace("\r\n", "\n").replace("\r", "\n").trim();
+  if t == "" { return Err("the post is empty"); }
+  if t.len() > s.max_body { return Err("the post is " + t.len().to_str() + " bytes; at most " + s.max_body.to_str()); }
+  Ok(t)
+}
+
+// ---- database ----
+
+// Append only: sqlmigrate refuses an edited or removed step.
+pub fn migrations() -> List<sqlmigrate::Migration> {
+  [
+    sqlmigrate::Migration { version: 1, name: "threads and posts", sql: [
+      "CREATE TABLE threads (id INTEGER PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL, created_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL, posts INTEGER NOT NULL)",
+      "CREATE INDEX threads_last ON threads (last_ms DESC, id DESC)",
+      "CREATE TABLE posts (id INTEGER PRIMARY KEY, thread_id INTEGER NOT NULL REFERENCES threads (id), author TEXT NOT NULL, body TEXT NOT NULL, html TEXT NOT NULL, created_ms INTEGER NOT NULL)",
+      "CREATE INDEX posts_thread ON posts (thread_id, id)",
+    ] },
+  ]
+}
+
+// Whether the database has exactly this program's migrations (two queries; per request).
+pub fn ready(db: Db) -> Bool { sqlmigrate::is_current(db, migrations()).unwrap_or(false) }
+
+pub struct Thread { id: Int, title: Str, author: Str, created_ms: Int, last_ms: Int, posts: Int }
+
+pub struct Post { id: Int, author: Str, html: Str, created_ms: Int }
+
+fn int(v: SqlValue) -> Int { v.as_int().unwrap_or(0) }
+
+fn text(v: SqlValue) -> Str { v.as_str().unwrap_or("") }
+
+fn thread(r: List<SqlValue>) -> Thread {
+  Thread { id: int(r[0]), title: text(r[1]), author: text(r[2]), created_ms: int(r[3]), last_ms: int(r[4]), posts: int(r[5]) }
+}
+
+const THREAD_COLS: Str = "id, title, author, created_ms, last_ms, posts";
+
+// A page of threads, the most recently active first, and how many there are.
+pub fn threads(db: Db, limit: Int, offset: Int) -> Result<List<Thread>, DbErr> {
+  Ok(db.query("SELECT " + THREAD_COLS + " FROM threads ORDER BY last_ms DESC, id DESC LIMIT ? OFFSET ?",
+    [SqlValue::Int(limit), SqlValue::Int(offset)])?.map(thread))
+}
+
+pub fn thread_count(db: Db) -> Result<Int, DbErr> { Ok(int(db.query("SELECT count(*) FROM threads", [])?[0][0])) }
+
+pub fn find(db: Db, id: Int) -> Result<Option<Thread>, DbErr> {
+  let rows = db.query("SELECT " + THREAD_COLS + " FROM threads WHERE id = ?", [SqlValue::Int(id)])?;
+  if rows.len() == 0 { return Ok(None); }
+  Ok(Some(thread(rows[0])))
+}
+
+// A page of a thread's posts, oldest first.
+pub fn posts(db: Db, thread_id: Int, limit: Int, offset: Int) -> Result<List<Post>, DbErr> {
+  let rows = db.query("SELECT id, author, html, created_ms FROM posts WHERE thread_id = ? ORDER BY id LIMIT ? OFFSET ?",
+    [SqlValue::Int(thread_id), SqlValue::Int(limit), SqlValue::Int(offset)])?;
+  Ok(rows.map(|r: List<SqlValue>| Post { id: int(r[0]), author: text(r[1]), html: text(r[2]), created_ms: int(r[3]) }))
+}
+
+// A new thread and its first post, in one transaction: the thread's id.
+pub fn start(db: Db, author: Str, title: Str, body: Str, html: Str, now: Int) -> Result<Int, DbErr> {
+  let rows = db.transaction_rows([
+    "INSERT INTO threads (title, author, created_ms, last_ms, posts) VALUES (?, ?, ?, ?, 1)",
+    "INSERT INTO posts (thread_id, author, body, html, created_ms) VALUES (last_insert_rowid(), ?, ?, ?, ?) RETURNING thread_id",
+  ], [
+    [SqlValue::Text(title), SqlValue::Text(author), SqlValue::Int(now), SqlValue::Int(now)],
+    [SqlValue::Text(author), SqlValue::Text(body), SqlValue::Text(html), SqlValue::Int(now)],
+  ])?;
+  Ok(int(rows[0][0]))
+}
+
+// A reply, in one transaction with the thread's count and time: the post's id and its number in
+// the thread (from 1). A thread that does not exist is a foreign key error.
+pub struct Replied { id: Int, n: Int }
+
+pub fn reply(db: Db, thread_id: Int, author: Str, body: Str, html: Str, now: Int) -> Result<Replied, DbErr> {
+  let rows = db.transaction_rows([
+    "INSERT INTO posts (thread_id, author, body, html, created_ms) VALUES (?, ?, ?, ?, ?)",
+    "UPDATE threads SET posts = posts + 1, last_ms = ? WHERE id = ? RETURNING last_insert_rowid(), posts",
+  ], [
+    [SqlValue::Int(thread_id), SqlValue::Text(author), SqlValue::Text(body), SqlValue::Text(html), SqlValue::Int(now)],
+    [SqlValue::Int(now), SqlValue::Int(thread_id)],
+  ])?;
+  Ok(Replied { id: int(rows[0][0]), n: int(rows[0][1]) })
+}
+
+// `ms` as `2026-01-01 00:00 UTC`.
+pub fn when(ms: Int) -> Str { ms.iso_utc().slice(0, 16).replace("T", " ") + " UTC" }

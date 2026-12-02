@@ -1,0 +1,12 @@
+// Mints a login token for `sub` with the login key: HS256, the settings' issuer and audience,
+// expiring in 10 minutes. The server only verifies these; a user pastes one into /login.
+//   BOARD_LOGIN_KEY=... kio run token.kio --grants token.grants --value sub=alice
+mod jwt;
+mod board;
+
+fn main(conf: Dir, login: Hmac, clock: Clock, sub: Value) -> Result<Str, Str> {
+  let s = board::load(conf)?;
+  if sub.get() == "" { return Err("`sub` is empty: name who the token is for"); }
+  let claims = Json::obj().with("iss", Json::Str(s.issuer)).with("aud", Json::Str(s.audience)).with("sub", Json::Str(sub.get()));
+  jwt::issue(login, clock, claims, 600).map_err(jwt::err_text)
+}

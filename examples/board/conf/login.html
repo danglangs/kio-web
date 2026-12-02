@@ -1,0 +1,8 @@
+<h1>Log in</h1>
+{{#user}}<p>You are logged in as {{user}}; a token for another name logs you in as them.</p>
+{{/user}}<form method="post" action="/login">
+<input type="hidden" name="csrf_token" value="{{csrf}}">
+<label>Login token <textarea name="login_token" rows="4" required></textarea></label>
+<button>Log in</button>
+</form>
+<p>A token comes from whoever runs the board (<code>token.kio</code>).</p>

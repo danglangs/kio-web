@@ -1,0 +1,369 @@
+// The HTTP side (server.kio under --listen): HTML pages from libs/template, posts rendered once
+// from Markdown by libs/markdown (raw HTML shown as text), forms read with libs/url and guarded by
+// libs/csrf (an allowed Origin or Referer, and a token bound to the session), sessions by
+// libs/session (a login token checked by libs/jwt with a verify-only key), limits per address
+// and per poster by libs/ratelimit, an access line per request through libs/log. Roots that
+// declare `mod site;` also declare its modules below.
+mod board;
+mod router;
+mod url;
+mod jwt;
+mod session;
+mod cookie;
+mod csrf;
+mod template;
+mod markdown;
+mod ratelimit;
+mod log;
+
+pub enum Act { Index, Style, Thread, Start, Reply, LoginForm, Login, Logout }
+
+pub fn routes() -> List<router::Route<Act>> {
+  [router::get("/", Act::Index), router::get("/style.css", Act::Style),
+   router::get("/t/:id", Act::Thread), router::post("/t", Act::Start), router::post("/t/:id", Act::Reply),
+   router::get("/login", Act::LoginForm), router::post("/login", Act::Login), router::post("/logout", Act::Logout)]
+}
+
+// A form is at most `posts.max_body` (4,000 at most) bytes of text, three times that encoded.
+pub const MAX_BODY: Int = 32768;
+
+// No script at all, styles only from /style.css, forms only to this origin, never in a frame.
+pub const CSP: Str = "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+// ---- startup ----
+
+pub struct Pages { layout: template::Template, index: template::Template, thread: template::Template, login: template::Template, error: template::Template }
+
+// What the server works out once (server.kio's `init`): settings, parsed templates, the style sheet.
+pub struct Startup { s: board::Settings, pages: Pages, css: Str }
+
+fn page_file(conf: Dir, name: Str) -> Result<template::Template, Str> {
+  let src = conf.read(name).map_err(|e| "conf/" + name + ": " + e.to_str())?.try_to_str().ok_or("conf/" + name + " is not UTF-8")?;
+  template::parse(src).map_err(|e| "conf/" + name + ":" + template::err_to_str(e))
+}
+
+pub fn startup(conf: Dir) -> Result<Startup, Str> {
+  let pages = Pages {
+    layout: page_file(conf, "layout.html")?, index: page_file(conf, "index.html")?, thread: page_file(conf, "thread.html")?,
+    login: page_file(conf, "login.html")?, error: page_file(conf, "error.html")?,
+  };
+  let css = conf.read("style.css").map_err(|e| "conf/style.css: " + e.to_str())?.try_to_str().ok_or("conf/style.css is not UTF-8")?;
+  Ok(Startup { s: board::load(conf)?, pages: pages, css: css })
+}
+
+// ---- what one request may use ----
+
+// `login` only verifies login tokens; `csrf` signs and checks form tokens; `rng` draws session
+// ids and request ids.
+pub struct Env { db: Db, sessions: Kv, hits: Kv, clock: Clock, login: Hmac, csrf: Hmac, rng: Rng }
+
+// ---- pages ----
+
+fn html(status: Int, body: Str) -> router::Response { router::respond(status, "text/html; charset=utf-8", body.to_bytes()) }
+
+// Who is asking: the session's user (`None`: anonymous) and a form token for the session ("" without one).
+pub struct Viewer { user: Option<Str>, csrf: Str }
+
+fn anonymous() -> Viewer { Viewer { user: None, csrf: "" } }
+
+fn with_viewer(data: Json, v: Viewer) -> Json {
+  let user = match v.user { Some(u) => Json::Str(u), None => Json::Bool(false) };
+  data.with("user", user).with("csrf", Json::Str(v.csrf))
+}
+
+fn broken(e: template::TplErr) -> router::Response { router::text(500, "template: " + template::err_to_str(e) + "\n") }
+
+// `t` with `data`, inside the layout.
+fn render(st: Startup, v: Viewer, title: Str, t: template::Template, data: Json) -> Result<Str, router::Response> {
+  let content = template::render(t, with_viewer(data, v)).map_err(broken)?;
+  let outer = Json::obj().with("site", Json::Str(st.s.title)).with("page_title", Json::Str(title)).with("content", Json::Str(content));
+  template::render(st.pages.layout, with_viewer(outer, v)).map_err(broken)
+}
+
+fn reason(status: Int) -> Str {
+  match status {
+    400 => "Bad request", 401 => "Not logged in", 403 => "Forbidden", 404 => "Not found", 405 => "Method not allowed",
+    413 => "Too large", 415 => "Unsupported form", 429 => "Too many requests", 503 => "Unavailable", _ => "Error",
+  }
+}
+
+// An error page: `status` and `message`, escaped, under the layout (anonymous: no form, no token).
+pub fn fail(st: Startup, status: Int, message: Str) -> router::Response {
+  let data = Json::obj().with("status", Json::Num(status)).with("reason", Json::Str(reason(status)))
+    .with("message", Json::Str(message)).with("back", Json::Str("/"));
+  match render(st, anonymous(), reason(status), st.pages.error, data) {
+    Ok(page) => html(status, page),
+    Err(x) => x,
+  }
+}
+
+// libs/router's JSON error (404, 405 with `allow`, 400, 413) as an error page, its headers kept.
+fn htmlize(st: Startup, res: router::Response) -> router::Response {
+  let msg = res.body.try_to_str().unwrap_or("").parse_json().ok().and_then(|j: Json| j.get_str("error")).unwrap_or("");
+  let mut out = fail(st, res.status, msg);
+  for h in res.headers { if h.name != "content-type" { out = router::with_header(out, h.name, h.value); } }
+  out
+}
+
+fn dberr(st: Startup, e: DbErr) -> router::Response { fail(st, 500, "database: " + e.to_str()) }
+
+fn store_err(st: Startup, e: session::SessionErr) -> router::Response { fail(st, 503, session::err_to_str(e)) }
+
+// Security headers on every response.
+pub fn secure(r: router::Request, res: router::Response) -> router::Response {
+  let a = router::with_header(router::with_header(res, "content-security-policy", CSP), "x-frame-options", "DENY");
+  let b = router::with_header(a, "referrer-policy", "same-origin");
+  if router::res_header(b, "cache-control").is_none() { router::with_header(b, "cache-control", "no-store") } else { b }
+}
+
+// ---- sessions ----
+
+// libs/session's store (`__Host-session`, keys under `session:`) with the settings' timeouts.
+pub fn store(s: board::Settings) -> session::Store {
+  session::Store { idle_ms: s.idle_s * 1000, absolute_ms: s.absolute_s * 1000, ..session::store() }
+}
+
+pub fn user_of(loaded: session::Loaded) -> Option<Str> {
+  match loaded { session::Loaded::Live(x) => x.data.get_str("user"), _ => None }
+}
+
+// The viewer of a live session, with a form token for it.
+fn viewer(key: Hmac, clock: Clock, st: Startup, x: session::Session) -> Result<Viewer, router::Response> {
+  let t = csrf::token(key, x.id, clock.now_ms()).map_err(|e| fail(st, 500, csrf::err_to_str(e)))?;
+  Ok(Viewer { user: x.data.get_str("user"), csrf: t })
+}
+
+// The viewer of a page that shows forms only to users: a token only for a logged-in session.
+fn reader(key: Hmac, clock: Clock, st: Startup, loaded: session::Loaded) -> Result<Viewer, router::Response> {
+  match loaded {
+    session::Loaded::Live(x) => if x.data.get_str("user").is_some() { viewer(key, clock, st, x) } else { Ok(anonymous()) },
+    _ => Ok(anonymous()),
+  }
+}
+
+// ---- form posts ----
+
+fn refused(st: Startup, e: csrf::CsrfErr) -> router::Response { fail(st, 403, csrf::err_to_str(e)) }
+
+// Every POST: from an allowed origin, with a live session and that session's form token.
+pub fn guard(key: Hmac, clock: Clock, st: Startup, loaded: session::Loaded, r: router::Request) -> Result<session::Session, router::Response> {
+  csrf::same_origin(r, st.s.origins).map_err(|e| refused(st, e))?;
+  let x = match loaded {
+    session::Loaded::Live(x) => x,
+    session::Loaded::Refused => return Err(fail(st, 403, "your session has ended; load the page again")),
+    session::Loaded::None => return Err(fail(st, 403, "no session: load the form first")),
+  };
+  csrf::check(key, x.id, csrf::submitted(r).unwrap_or(""), clock.now_ms(), st.s.csrf_max_age_s * 1000).map_err(|e| refused(st, e))?;
+  Ok(x)
+}
+
+// An `application/x-www-form-urlencoded` body's fields (libs/url: `+` a space, `%XX` decoded).
+pub fn fields(st: Startup, r: router::Request) -> Result<List<url::Param>, router::Response> {
+  let ct = router::header(r, "content-type").unwrap_or("").to_lowercase().split(";")[0].trim();
+  if ct != "application/x-www-form-urlencoded" { return Err(fail(st, 415, "send the form as application/x-www-form-urlencoded, not `" + ct + "`")); }
+  let text = r.body.try_to_str().ok_or(fail(st, 400, "the form is not UTF-8"))?;
+  url::query_parse_strict(text).map_err(|e| fail(st, 400, "form " + url::err_text(e)))
+}
+
+fn field(f: List<url::Param>, name: Str) -> Str { url::query_get(f, name).unwrap_or("") }
+
+// ---- limits ----
+
+fn too_many(st: Startup, d: ratelimit::Decision) -> router::Response {
+  let secs = ratelimit::retry_after_secs(d).to_str();
+  router::with_header(fail(st, 429, "too many requests; try again in " + secs + " s"), "retry-after", secs)
+}
+
+fn spend(hits: Kv, clock: Clock, st: Startup, l: ratelimit::Limit, key: Str) -> Result<(), router::Response> {
+  let d = ratelimit::allow(hits, clock, l, key).map_err(|e| fail(st, 503, "rate limit store: " + ratelimit::err_to_str(e)))?;
+  if d.ok { Ok(()) } else { Err(too_many(st, d)) }
+}
+
+// Every request, per client address (`req.peer()`; an IPv6 client by its /64).
+fn per_address(hits: Kv, clock: Clock, st: Startup, peer: Str) -> Result<(), router::Response> {
+  spend(hits, clock, st, ratelimit::with_prefix(ratelimit::token_bucket(st.s.burst, st.s.per_s, 1000), "addr:"), ratelimit::peer_key(peer))
+}
+
+// Threads and replies, per user: `post_burst`, then one every `post_every_s`.
+fn per_poster(hits: Kv, clock: Clock, st: Startup, user: Str) -> Result<(), router::Response> {
+  spend(hits, clock, st, ratelimit::with_prefix(ratelimit::token_bucket(st.s.post_burst, 1, st.s.post_every_s * 1000), "post:"), user)
+}
+
+// ---- requests ----
+
+// The response and the user it was served for (`-`: anonymous).
+pub struct Served { res: router::Response, client: Str }
+
+// `peer` is the client's address, `req.peer()`.
+pub fn handle(env: Env, st: Startup, r: router::Request, peer: Str) -> Served {
+  let mw = router::after(router::after(router::before(router::stack(), router::max_body(MAX_BODY)), router::nosniff), secure);
+  let mut client = "-";
+  let out = match router::run_before(mw, r) {
+    Err(early) => htmlize(st, early),
+    Ok(r2) => match per_address(env.hits, env.clock, st, peer) {
+      Err(x) => x,
+      Ok(_) => match router::route(routes(), r2) {
+        Err(x) => htmlize(st, x),
+        Ok(m) => match m.action {
+          Act::Style => router::with_header(router::respond(200, "text/css; charset=utf-8", st.css.to_bytes()), "cache-control", "public, max-age=3600"),
+          _ => match session::load(env.sessions, store(st.s), env.clock, router::header(r2, "cookie").unwrap_or("")) {
+            Err(e) => store_err(st, e),
+            Ok(loaded) => {
+              if let Some(u) = user_of(loaded) { client = u; }
+              match serve(env, st, loaded, m, r2) { Ok(x) => x, Err(x) => x }
+            }
+          },
+        },
+      },
+    },
+  };
+  let id = log::request_id(r, env.rng);
+  Served { res: router::with_header(router::run_after(mw, r, out), "x-request-id", id), client: client }
+}
+
+fn serve(env: Env, st: Startup, loaded: session::Loaded, m: router::Matched<Act>, r: router::Request) -> Result<router::Response, router::Response> {
+  if !board::ready(env.db) { return Err(fail(st, 503, "the database schema is not this program's; run migrate.kio first")); }
+  if csrf::safe(r.method) {
+    let res = match m.action {
+      Act::LoginForm => login_form(env.sessions, env.clock, env.rng, env.csrf, st, loaded)?,
+      Act::Thread => thread(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::param_int(m, "id").map_err(|e| htmlize(st, e))?, r)?,
+      _ => index(env.db, st, reader(env.csrf, env.clock, st, loaded)?, r)?,
+    };
+    // A cookie naming no live session (expired, logged out) is cleared, and the page shown anonymously.
+    return Ok(match loaded {
+      session::Loaded::Refused => if router::res_header(res, "set-cookie").is_none() {
+        router::with_header(res, "set-cookie", session::clear_cookie(store(st.s)).map_err(|e| store_err(st, e))?)
+      } else { res },
+      _ => res,
+    });
+  }
+  let x = guard(env.csrf, env.clock, st, loaded, r)?;
+  match m.action {
+    Act::Login => login(env.sessions, env.clock, env.rng, env.login, st, x, r),
+    Act::Logout => logout(env.sessions, st, x),
+    _ => {
+      let Some(user) = x.data.get_str("user") else { return Err(fail(st, 403, "log in to post")); };
+      per_poster(env.hits, env.clock, st, user)?;
+      match m.action {
+        Act::Start => start(env.db, env.clock, st, user, r),
+        _ => reply(env.db, env.clock, st, user, router::param_int(m, "id").map_err(|e| htmlize(st, e))?, r),
+      }
+    }
+  }
+}
+
+fn page_of(q: Map<Str, List<Str>>, st: Startup, last: Int) -> Result<Int, router::Response> {
+  router::query_int(q, "page", 1, 1, last.max(1)).map_err(|e| htmlize(st, e))
+}
+
+fn pages(page: Int, last: Int) -> Json {
+  Json::obj().with("prev", if page > 1 { Json::Num(page - 1) } else { Json::Null })
+    .with("next", if page < last { Json::Num(page + 1) } else { Json::Null })
+}
+
+fn last_page(n: Int, per: Int) -> Int { ((n + per - 1) / per).max(1) }
+
+// GET /: the threads, most recently active first; a form for a new one when logged in.
+fn index(db: Db, st: Startup, v: Viewer, r: router::Request) -> Result<router::Response, router::Response> {
+  let q = router::query(r).map_err(|e| htmlize(st, e))?;
+  let per = st.s.threads_per_page;
+  let last = last_page(board::thread_count(db).map_err(|e| dberr(st, e))?, per);
+  let page = page_of(q, st, last)?;
+  let ts = board::threads(db, per, (page - 1) * per).map_err(|e| dberr(st, e))?;
+  let rows = ts.map(|t: board::Thread| Json::obj().with("id", Json::Num(t.id)).with("title", Json::Str(t.title))
+    .with("author", Json::Str(t.author)).with("posts", Json::Num(t.posts)).with("last", Json::Str(board::when(t.last_ms))));
+  let data = pages(page, last).with("threads", Json::Arr(rows))
+    .with("max_title", Json::Num(st.s.max_title)).with("max_body", Json::Num(st.s.max_body));
+  Ok(html(200, render(st, v, "Threads", st.pages.index, data)?))
+}
+
+// GET /t/:id: a page of the thread's posts, their HTML as rendered when posted; a reply form when logged in.
+fn thread(db: Db, st: Startup, v: Viewer, id: Int, r: router::Request) -> Result<router::Response, router::Response> {
+  let Some(t) = board::find(db, id).map_err(|e| dberr(st, e))? else { return Err(fail(st, 404, "no thread " + id.to_str())); };
+  let q = router::query(r).map_err(|e| htmlize(st, e))?;
+  let per = st.s.posts_per_page;
+  let last = last_page(t.posts, per);
+  let page = page_of(q, st, last)?;
+  let ps = board::posts(db, id, per, (page - 1) * per).map_err(|e| dberr(st, e))?;
+  let mut rows: List<Json> = [];
+  for i in 0..ps.len() {
+    let p = ps[i];
+    rows.push(Json::obj().with("id", Json::Num(p.id)).with("n", Json::Num((page - 1) * per + i + 1)).with("author", Json::Str(p.author))
+      .with("when", Json::Str(board::when(p.created_ms))).with("html", Json::Str(p.html)));
+  }
+  let data = pages(page, last).with("id", Json::Num(t.id)).with("title", Json::Str(t.title)).with("author", Json::Str(t.author))
+    .with("started", Json::Str(board::when(t.created_ms))).with("count", Json::Num(t.posts)).with("posts", Json::Arr(rows))
+    .with("max_body", Json::Num(st.s.max_body));
+  Ok(html(200, render(st, v, t.title, st.pages.thread, data)?))
+}
+
+// GET /login: the form, for the request's session, or a new anonymous one (its cookie set) so the
+// form's token has a session to be bound to.
+fn login_form(sessions: Kv, clock: Clock, rng: Rng, key: Hmac, st: Startup, loaded: session::Loaded) -> Result<router::Response, router::Response> {
+  let mut set = "";
+  let x = match loaded {
+    session::Loaded::Live(x) => x,
+    _ => {
+      let c = session::create(sessions, store(st.s), clock, rng, Json::obj()).map_err(|e| store_err(st, e))?;
+      set = c.set_cookie;
+      c.session
+    }
+  };
+  let page = html(200, render(st, viewer(key, clock, st, x)?, "Log in", st.pages.login, Json::obj())?);
+  Ok(if set == "" { page } else { router::with_header(page, "set-cookie", set) })
+}
+
+pub fn rules(s: board::Settings) -> jwt::Rules {
+  jwt::Rules { issuer: Some(s.issuer), audience: Some(s.audience), require_exp: true, ..jwt::rules() }
+}
+
+// POST /login (`login_token`, from token.kio): the session gets a new id holding the user. An
+// anonymous session is rotated (its id from before login is worthless after); one that already had
+// a user is destroyed and a new one created, so the absolute timeout counts from this login.
+fn login(sessions: Kv, clock: Clock, rng: Rng, key: Hmac, st: Startup, x: session::Session, r: router::Request) -> Result<router::Response, router::Response> {
+  let f = fields(st, r)?;
+  let t = field(f, "login_token").trim();
+  if t == "" { return Err(fail(st, 401, "paste a login token")); }
+  let claims = jwt::verify(key, clock, t, rules(st.s)).map_err(|e| fail(st, 401, "token refused: " + jwt::err_text(e)))?;
+  let sub = claims.get_str("sub").unwrap_or("");
+  if sub == "" { return Err(fail(st, 401, "token refused: no `sub`")); }
+  let data = Json::obj().with("user", Json::Str(sub));
+  let c = if x.data.get_str("user").is_some() {
+    let _ = session::destroy(sessions, store(st.s), x).map_err(|e| store_err(st, e))?;
+    session::create(sessions, store(st.s), clock, rng, data)
+  } else {
+    session::rotate(sessions, store(st.s), clock, rng, x, data)
+  }.map_err(|e| store_err(st, e))?;
+  Ok(router::with_header(router::redirect(303, "/"), "set-cookie", c.set_cookie))
+}
+
+// POST /logout: the session is deleted, so its cookie, wherever copied, is refused from now on.
+fn logout(sessions: Kv, st: Startup, x: session::Session) -> Result<router::Response, router::Response> {
+  let set = session::destroy(sessions, store(st.s), x).map_err(|e| store_err(st, e))?;
+  Ok(router::with_header(router::redirect(303, "/"), "set-cookie", set))
+}
+
+// POST /t (`title`, `body`): a thread and its first post; 303 to it.
+fn start(db: Db, clock: Clock, st: Startup, user: Str, r: router::Request) -> Result<router::Response, router::Response> {
+  let f = fields(st, r)?;
+  let title = board::title(st.s, field(f, "title")).map_err(|m| fail(st, 400, m))?;
+  let body = board::body(st.s, field(f, "body")).map_err(|m| fail(st, 400, m))?;
+  let id = board::start(db, user, title, body, markdown::to_html(body), clock.now_ms()).map_err(|e| dberr(st, e))?;
+  Ok(router::redirect(303, "/t/" + id.to_str()))
+}
+
+// POST /t/:id (`body`): a reply; 303 to it, on the thread's last page.
+fn reply(db: Db, clock: Clock, st: Startup, user: Str, id: Int, r: router::Request) -> Result<router::Response, router::Response> {
+  let Some(_) = board::find(db, id).map_err(|e| dberr(st, e))? else { return Err(fail(st, 404, "no thread " + id.to_str())); };
+  let f = fields(st, r)?;
+  let body = board::body(st.s, field(f, "body")).map_err(|m| fail(st, 400, m))?;
+  let p = board::reply(db, id, user, body, markdown::to_html(body), clock.now_ms()).map_err(|e| dberr(st, e))?;
+  let page = last_page(p.n, st.s.posts_per_page);
+  Ok(router::redirect(303, "/t/" + id.to_str() + "?page=" + page.to_str() + "#p" + p.id.to_str()))
+}
+
+// The request's access line under its request id and user: warn for a 4xx, error for a 5xx.
+pub fn access(r: router::Request, sv: Served) -> Option<Str> {
+  let l = log::with(log::logger(log::Format::Logfmt, log::Level::Info), [log::str("request_id", router::res_header(sv.res, "x-request-id").unwrap_or("")), log::str("client", sv.client)]);
+  log::request_line(l, r, sv.res)
+}
