@@ -49,14 +49,14 @@ fn judge(t: monitor::Target, r: httpjson::Reply) -> Option<Str> {
   if got == want { None } else { Some("`status` is `" + got + "`, expected `" + want + "`") }
 }
 
-// GET the target's path, retrying what httpjson calls retryable (no answer, 408, 429, 5xx).
+// GET the target's URL, retrying what httpjson calls retryable (no answer, 408, 429, 5xx).
 pub fn probe(target: Http, t: monitor::Target, clock: Clock, rng: Rng) -> monitor::Check {
   let p = policy();
   let started = clock.now_ms();
   let mut st = retry::start(clock);
   loop {
     let c = httpjson::with_timeout(httpjson::client(), retry::timeout_ms(p, st, t.timeout_ms, clock));
-    let err = match httpjson::get(target, c, t.path) {
+    let err = match httpjson::get(target, c, t.url) {
       Ok(r) => {
         let ms = clock.now_ms() - started;
         return match judge(t, r) {
@@ -82,7 +82,7 @@ pub fn probe(target: Http, t: monitor::Target, clock: Clock, rng: Rng) -> monito
 }
 
 pub fn alert_body(t: monitor::Target, o: Outcome, c: monitor::Check) -> Json {
-  Json::obj().with("target", Json::Str(t.name)).with("path", Json::Str(t.path))
+  Json::obj().with("target", Json::Str(t.name)).with("url", Json::Str(t.url))
     .with("event", Json::Str(o.event.unwrap_or(""))).with("at", Json::Str(c.at_ms.iso_utc()))
     .with("status", Json::Num(c.status)).with("error", Json::Str(c.error))
     .with("fails", Json::Num(o.status.fails)).with("seq", Json::Num(o.status.transitions))

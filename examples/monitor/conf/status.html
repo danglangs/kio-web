@@ -22,7 +22,7 @@ small { color: #6b7280; }
 <div class="intro">{{{intro_html}}}</div>
 <table>
 <tr><th>Target</th><th>State</th><th>Since</th><th>Uptime</th><th>Recent checks</th></tr>
-{{#targets}}<tr><td><a href="/api/targets/{{name}}">{{name}}</a><br><small>{{path}}</small></td><td class="{{state}}">{{state}}</td><td>{{since}}</td><td>{{uptime}}</td><td class="strip">{{#checks}}<span class="{{cls}}" title="{{title}}"></span>{{/checks}}{{#last_error}}<br><small>{{last_error}}</small>{{/last_error}}</td></tr>
+{{#targets}}<tr><td><a href="/api/targets/{{name}}">{{name}}</a><br><small>{{url}}</small></td><td class="{{state}}">{{state}}</td><td>{{since}}</td><td>{{uptime}}</td><td class="strip">{{#checks}}<span class="{{cls}}" title="{{title}}"></span>{{/checks}}{{#last_error}}<br><small>{{last_error}}</small>{{/last_error}}</td></tr>
 {{/targets}}
 </table>
 <p><small>Generated {{generated}}. JSON: <a href="/api/targets">/api/targets</a>, <a href="/api/alerts">/api/alerts</a>.</small></p>

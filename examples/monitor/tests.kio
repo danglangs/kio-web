@@ -9,9 +9,12 @@ fn toml(targets: Str) -> Str {
   "[monitor]\ntitle = \"T\"\nalert_after = 2\n[alerts]\npath = \"/hooks/monitor\"\naudience = \"ops-webhook\"\n" + targets
 }
 
-fn tgt(name: Str, path: Str, schedule: Str) -> Str {
-  "[[targets]]\nname = \"" + name + "\"\npath = \"" + path + "\"\nschedule = \"" + schedule + "\"\n"
+fn tgt(name: Str, url: Str, schedule: Str) -> Str {
+  "[[targets]]\nname = \"" + name + "\"\nurl = \"" + url + "\"\nschedule = \"" + schedule + "\"\n"
 }
+
+// A target on a.example, which target.http stands in for with b.example.
+fn on_a(path: Str) -> Str { "https://a.example" + path }
 
 fn settings(targets: Str) -> monitor::Settings { monitor::settings(toml(targets)).unwrap() }
 
@@ -36,26 +39,30 @@ fn st(db: Db, name: Str) -> Str {
 fn the_shipped_settings_load(conf: Dir) {
   let s = monitor::load(conf).unwrap();
   assert_eq(s.title, "Example services");
-  assert_eq(s.targets.map(|t| t.name + " " + t.path + " " + t.schedule), ["api /health * * * * *", "search /search/health */5 * * * *"]);
+  assert_eq(s.targets.map(|t| t.name + " " + t.url + " " + t.schedule), ["api https://api.example/health * * * * *", "search https://search.example/search/health */5 * * * *"]);
   assert_eq(s.targets.map(|t| t.expect), [Some("ok"), None]);
   assert_eq(s.alert_after, 2);
   assert_eq(s.alert_path, "/hooks/monitor");
   assert_eq(s.api_keys, ["demo-key".sha256().to_hex()]);
-  assert(s.intro.contains("**one host**"), "intro");
+  assert(s.intro.contains("**two hosts**"), "intro");
 }
 
 #[test]
 fn bad_settings_name_the_key() {
-  let ok = tgt("a", "/a", "* * * * *");
+  let ok = tgt("a", on_a("/a"), "* * * * *");
   let cases = [
     ["[monitor]\ntitle = = 1", "monitor.toml: line 2, column 9: "],
     ["title = 1", "missing key `monitor`"],
-    [toml(tgt("a", "/a", "* * *")), "targets[0]: `schedule`: "],
-    [toml(tgt("a", "/a", "* * * * *") + "timeout_ms = \"2s\"\n"), "targets[0]: `timeout_ms` must be an integer, found a string"],
-    [toml(ok + tgt("a", "/b", "@daily")), "targets[1]: `name` `a` is used twice"],
-    [toml(tgt("A b", "/a", "@daily")), "targets[0]: `name` must be 1-32 of a-z 0-9 - _, found `A b`"],
-    [toml(tgt("a", "a", "@daily")), "targets[0]: `path` must start with /"],
-    [toml(tgt("a", "/x/../admin", "@daily")), "targets[0]: `path` must start with /"],
+    [toml(tgt("a", on_a("/a"), "* * *")), "targets[0]: `schedule`: "],
+    [toml(tgt("a", on_a("/a"), "* * * * *") + "timeout_ms = \"2s\"\n"), "targets[0]: `timeout_ms` must be an integer, found a string"],
+    [toml(ok + tgt("a", on_a("/b"), "@daily")), "targets[1]: `name` `a` is used twice"],
+    [toml(tgt("A b", on_a("/a"), "@daily")), "targets[0]: `name` must be 1-32 of a-z 0-9 - _, found `A b`"],
+    [toml(tgt("a", "/a", "@daily")), "targets[0]: `url` must be http(s)://host/path"],
+    [toml(tgt("a", "ftp://a.example/a", "@daily")), "targets[0]: `url` must be http(s)://host/path"],
+    [toml(tgt("a", "https://a.example", "@daily")), "targets[0]: `url` must be http(s)://host/path"],
+    [toml(tgt("a", "https:///a", "@daily")), "targets[0]: `url` must be http(s)://host/path"],
+    [toml(tgt("a", "https://u@a.example/a", "@daily")), "targets[0]: `url` must be http(s)://host/path"],
+    [toml(tgt("a", "https://a.example/x/../admin", "@daily")), "targets[0]: `url` must be http(s)://host/path"],
     [toml(""), "missing key `targets`"],
     ["targets = []\n" + toml(""), "`targets` is empty"],
     [toml(ok).replace("alert_after = 2", "alert_after = 0"), "monitor.`alert_after` must be 1 to 100"],
@@ -70,7 +77,7 @@ fn bad_settings_name_the_key() {
 
 #[test]
 fn schedules_decide_what_is_due() {
-  let s = settings(tgt("a", "/a", "*/5 * * * *"));
+  let s = settings(tgt("a", on_a("/a"), "*/5 * * * *"));
   let t = s.targets[0];
   let at = |ms: Int| monitor::Status { target: "a", state: "up", since_ms: 0, fails: 0, transitions: 0, last_ms: ms };
   assert(check::due(t, None, T0), "never checked");
@@ -126,11 +133,12 @@ fn alerts_follow_state_changes(results: List<Bool>, n: Int) {
 #[test]
 fn a_pass_checks_records_and_queues(db: Db, target: Http, clock: Clock, rng: Rng, out: Log) {
   migrated(db);
-  let s = settings(tgt("ok", "/ok", "* * * * *") + "expect = \"ok\"\n" + tgt("flaky", "/flaky", "* * * * *")
-    + tgt("down", "/down", "* * * * *") + tgt("degraded", "/degraded", "* * * * *") + "expect = \"ok\"\n"
-    + tgt("teapot", "/teapot", "*/5 * * * *") + tgt("text", "/text", "*/5 * * * *") + tgt("text-json", "/text", "*/5 * * * *") + "expect = \"ok\"\n");
+  let s = settings(tgt("ok", on_a("/ok"), "* * * * *") + "expect = \"ok\"\n" + tgt("flaky", on_a("/flaky"), "* * * * *")
+    + tgt("down", on_a("/down"), "* * * * *") + tgt("degraded", on_a("/degraded"), "* * * * *") + "expect = \"ok\"\n"
+    + tgt("teapot", on_a("/teapot"), "*/5 * * * *") + tgt("text", on_a("/text"), "*/5 * * * *") + tgt("text-json", on_a("/text"), "*/5 * * * *") + "expect = \"ok\"\n"
+    + tgt("b-ok", "https://b.example/ok", "*/5 * * * *") + "expect = \"ok\"\n" + tgt("c-ok", "https://c.example/ok", "*/5 * * * *"));
   let p = check::pass(db, target, clock, rng, out, s).unwrap();
-  assert_eq(p.checked, ["ok up", "flaky up", "down unknown", "degraded unknown", "teapot unknown", "text up", "text-json unknown"]);
+  assert_eq(p.checked, ["ok up", "flaky up", "down unknown", "degraded unknown", "teapot unknown", "text up", "text-json unknown", "b-ok unknown", "c-ok unknown"]);
   assert_eq(p.alerts.len(), 0);
   let flaky = monitor::recent(db, "flaky", 1).unwrap()[0];
   assert_eq([flaky.status, flaky.tries], [200, 2]);
@@ -141,6 +149,11 @@ fn a_pass_checks_records_and_queues(db: Db, target: Http, clock: Clock, rng: Rng
   assert_eq([tea.status, tea.tries], [418, 1]);        // not retryable
   assert_eq(tea.error, "status 418: {\"error\":\"short and stout\"} (1 tries, not retryable)");
   assert_eq(monitor::recent(db, "text-json", 1).unwrap()[0].error, "body is not JSON: expected a value at byte 0");
+  // b.example's /ok has an entry of its own; c.example is outside the fake's origins: denied, not retried.
+  assert_eq(monitor::recent(db, "b-ok", 1).unwrap()[0].error, "`status` is `degraded`, expected `ok`");
+  let c = monitor::recent(db, "c-ok", 1).unwrap()[0];
+  assert_eq([c.status, c.tries], [0, 1]);
+  assert_eq(c.error, "denied (1 tries, not retryable)");
   // Same minute: nothing is due.
   assert_eq(check::pass(db, target, clock, rng, out, s).unwrap().checked.len(), 0);
   // A minute on: the every-minute targets again; `down` and `degraded` fail twice and alert.
@@ -159,7 +172,7 @@ fn a_pass_checks_records_and_queues(db: Db, target: Http, clock: Clock, rng: Rng
 #[test]
 fn recovery_alerts_once(db: Db, target: Http, clock: Clock, rng: Rng, out: Log) {
   migrated(db);
-  let s = settings(tgt("r", "/recover", "* * * * *"));
+  let s = settings(tgt("r", on_a("/recover"), "* * * * *"));
   let mut alerts: List<Str> = [];
   for i in 0..4 {
     let p = check::pass(db, target, clock, rng, out, s).unwrap();
@@ -177,7 +190,7 @@ fn recovery_alerts_once(db: Db, target: Http, clock: Clock, rng: Rng, out: Log) 
 #[test]
 fn a_redetected_change_is_queued_once(db: Db, target: Http, clock: Clock, rng: Rng, out: Log) {
   migrated(db);
-  let s = settings(tgt("down", "/down", "* * * * *"));
+  let s = settings(tgt("down", on_a("/down"), "* * * * *"));
   let _ = check::pass(db, target, clock, rng, out, s).unwrap();
   clock.sleep_ms(60000);
   assert_eq(check::pass(db, target, clock, rng, out, s).unwrap().alerts, ["down:1 down"]);
@@ -205,7 +218,7 @@ fn body_of(rec: Str) -> Str { let i = rec.find("\n\n").unwrap(); rec.slice(i + 2
 #[test]
 fn alerts_go_out_signed(db: Db, hook: Http, key: Hmac, clock: Clock, sent: Dir) {
   migrated(db);
-  let s = settings(tgt("a", "/a", "* * * * *"));
+  let s = settings(tgt("a", on_a("/a"), "* * * * *"));
   let ev = Json::obj().with("target", Json::Str("a")).with("event", Json::Str("down")).with("error", Json::Str("<b>x</b> \"q\""));
   assert(jobqueue::enqueue(db, monitor::queue(), "a:1", ev.to_json(), T0).unwrap(), "queued");
   let d = alert::deliver(db, hook, key, clock, s).unwrap();
@@ -232,7 +245,7 @@ fn alerts_go_out_signed(db: Db, hook: Http, key: Hmac, clock: Clock, sent: Dir) 
 #[test]
 fn a_failed_delivery_is_retried_after_backoff(db: Db, hook: Http, key: Hmac, clock: Clock, sent: Dir) {
   migrated(db);
-  let s = monitor::Settings { alert_path: "/hooks/flaky", ..settings(tgt("a", "/a", "* * * * *")) };
+  let s = monitor::Settings { alert_path: "/hooks/flaky", ..settings(tgt("a", on_a("/a"), "* * * * *")) };
   assert(jobqueue::enqueue(db, monitor::queue(), "a:1", "{\"target\":\"a\"}", T0).unwrap(), "queued");
   let d = alert::deliver(db, hook, key, clock, s).unwrap();
   assert_eq([d.sent, d.failed], [0, 1]);
@@ -313,7 +326,7 @@ fn the_page_renders_escaped(db: Db, conf: Dir, hits: Kv, clock: Clock) {
   let html = body(r);
   assert(html.contains("<title>Example services</title>"), "title");
   assert(html.contains("Some targets are down."), "banner");
-  assert(html.contains("<strong>one host</strong>"), "markdown intro");
+  assert(html.contains("<strong>two hosts</strong>"), "markdown intro");
   assert(html.contains("<a href=\"https://wiki.example/runbook\">ops wiki</a>"), "link");
   assert(html.contains("<a href=\"mailto:ops@example.com\">ops@example.com</a>"), "autolink");
   assert(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "error escaped");

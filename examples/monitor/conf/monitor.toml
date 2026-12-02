@@ -1,12 +1,13 @@
 # What the monitor checks and where it sends alerts. Read by checker.kio, notifier.kio and
-# server.kio from `--dir conf=conf:ro`. Every target is a path on the one host granted as `target`.
+# server.kio from `--dir conf=conf:ro`. A target's `url` names its origin, one of those
+# checker.grants grants as `--http target=`.
 
 [monitor]
 title = "Example services"
 alert_after = 2          # consecutive failed checks before a target is down
 history = 20             # checks per target on the status page and in its uptime
 intro = """
-Checks run from **one host**; a target is *down* after two failed checks in a row.
+Checks run against **two hosts**; a target is *down* after two failed checks in a row.
 Runbook: [ops wiki](https://wiki.example/runbook). Questions: <ops@example.com>.
 """
 
@@ -21,13 +22,13 @@ keys_sha256 = ["c48a01f49fd0f2cc404bc3cbbc80e91457a3d41bb429a695243de4c61794155c
 
 [[targets]]
 name = "api"
-path = "/health"
+url = "https://api.example/health"
 schedule = "* * * * *"
 timeout_ms = 2000
 expect = "ok"            # the JSON reply's `status` field must be this
 
 [[targets]]
 name = "search"
-path = "/search/health"
+url = "https://search.example/search/health"
 schedule = "*/5 * * * *"
 timeout_ms = 2000

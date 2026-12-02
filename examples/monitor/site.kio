@@ -86,7 +86,7 @@ fn opt_time(ms: Int) -> Json { if ms == 0 { Json::Null } else { Json::Str(ms.iso
 fn summary(db: Db, s: monitor::Settings, t: monitor::Target) -> Result<Json, router::Response> {
   let st = monitor::status(db, t.name).map_err(dberr)?;
   let recent = monitor::recent(db, t.name, s.history).map_err(dberr)?;
-  let j = Json::obj().with("name", Json::Str(t.name)).with("path", Json::Str(t.path)).with("schedule", Json::Str(t.schedule));
+  let j = Json::obj().with("name", Json::Str(t.name)).with("url", Json::Str(t.url)).with("schedule", Json::Str(t.schedule));
   let j = match st {
     None => j.with("state", Json::Str("unknown")).with("since", Json::Null).with("fails", Json::Num(0)),
     Some(x) => j.with("state", Json::Str(x.state)).with("since", opt_time(x.since_ms)).with("fails", Json::Num(x.fails)),
@@ -135,7 +135,7 @@ pub fn page_data(s: monitor::Settings, intro_html: Str, rows: List<Json>, now_ms
     let up = match j.get_int("uptime_pct") { Some(p) => p.to_str() + "%", None => "n/a" };
     let last = j.get("last").unwrap_or(Json::Null);
     let err = last.get_str("error").unwrap_or("");
-    ts.push(Json::obj().with("name", Json::Str(j.get_str("name").unwrap_or(""))).with("path", Json::Str(j.get_str("path").unwrap_or("")))
+    ts.push(Json::obj().with("name", Json::Str(j.get_str("name").unwrap_or(""))).with("url", Json::Str(j.get_str("url").unwrap_or("")))
       .with("state", Json::Str(state)).with("since", Json::Str(j.get_str("since").unwrap_or("")))
       .with("uptime", Json::Str(up)).with("last_error", Json::Str(err)));
   }

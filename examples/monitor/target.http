@@ -1,5 +1,6 @@
-# Fake target for tests.kio (kio test --grants tests.grants). The n-th entry for a path answers
-# the n-th request to it; the last repeats.
+# Fake target for tests.kio (kio test --grants tests.grants). It stands in for the two origins
+# its URL entries name: a URL on either is answered by its own entries, else by its path's; any
+# other origin is denied. The n-th entry for a path answers the n-th request to it; the last repeats.
 GET /ok
 200
 content-type: application/json
@@ -57,3 +58,15 @@ GET /recover
 200
 
 {"status":"ok"}
+---
+GET https://a.example/ok
+200
+content-type: application/json
+
+{"status":"ok"}
+---
+GET https://b.example/ok
+200
+content-type: application/json
+
+{"status":"degraded"}

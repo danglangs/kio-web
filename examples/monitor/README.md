@@ -4,7 +4,7 @@ An uptime monitor built from kiolang's libraries (LIB31), written from kio's pub
 
 ```
 conf/monitor.toml ──┐
-                    ├─ checker.kio  (every minute)  GET target paths ──> checks, target_state ─┐
+                    ├─ checker.kio  (every minute)  GET target URLs  ──> checks, target_state ─┐
                     │                               state change ─────> alerts queue ─────────┤ monitor.db
                     ├─ notifier.kio (after checker) alerts queue ──> POST webhook, x-monitor-token (HS256)
                     └─ server.kio   (--listen)      GET /  /api/targets[/:name]  /api/alerts <── monitor.db :ro
@@ -20,13 +20,13 @@ migrate.kio (at deploy): the schema, the only CREATE
 
 ## Design
 
-- **A target is down** after `alert_after` failed checks in a row (default 2) and up again on the first success; each change is one alert, `{"target","path","event":"down"|"up","at","status","error","fails","seq"}`. A check is a `GET` through libs/httpjson, retried by libs/retry (3 tries, 250 ms full-jitter backoff, 8 s deadline) on what `httpjson::retryable` names (no answer, 408, 429, 5xx); a 418 is one try. A 2xx is up, unless the target sets `expect`, which the JSON reply's `status` field must equal; a 2xx that is not JSON is up when nothing is expected ([FRICTION.md](FRICTION.md) 4).
+- **A target is down** after `alert_after` failed checks in a row (default 2) and up again on the first success; each change is one alert, `{"target","url","event":"down"|"up","at","status","error","fails","seq"}`. A check is a `GET` through libs/httpjson, retried by libs/retry (3 tries, 250 ms full-jitter backoff, 8 s deadline) on what `httpjson::retryable` names (no answer, 408, 429, 5xx); a 418 is one try. A 2xx is up, unless the target sets `expect`, which the JSON reply's `status` field must equal; a 2xx that is not JSON is up when nothing is expected ([FRICTION.md](FRICTION.md) 4).
 - **Due** is `cron::prev(schedule, now + 1) > last check`: a missed minute is caught once, not replayed. The checker has no loop or sleep; the operator runs it every minute, one pass at a time.
 - **No lost or doubled alert.** The check row and the target's state are one `transaction`. The alert is enqueued just before it under the id `<target>:<transitions>`, so a crash between the two re-detects the same change and `jobqueue::enqueue` finds the id ([FRICTION.md](FRICTION.md) 1: jobqueue cannot join the transaction).
 - **Delivery** is at least once: the job id is the `idempotency-key`, and the token's `jti`. The token (`x-monitor-token`, libs/jwt `issue`, `ttl_s` from the config) carries `iss: kio-monitor`, the config's `aud`, `sub` (the target) and `body_sha256` of the exact bytes posted, so a receiver that verifies it knows the body is the monitor's. The key is `--hmac key=env:MONITOR_KEY`: no program holds it. A failed POST is retried with jobqueue's backoff (5 s doubling to 10 min), dead after 8 attempts.
 - **The server only reads.** Every `Db` call it can make is `query`, so it runs on `--db db=monitor.db:ro`. Rate limits (libs/ratelimit, state in a `:memory:` `Kv`): an `x-api-key` whose sha256 is listed in `[api] keys_sha256` gets its own bucket (60, then 10/s); every other caller shares one (20, then 2/s), since `Incoming` has no client address ([FRICTION.md](FRICTION.md) 10). The page is conf/status.html through libs/template, escaped by default, with the config's `intro` through libs/markdown (raw HTML shown as text, only http/https/mailto linked), under `content-security-policy: default-src 'none'; style-src 'unsafe-inline'`. One logfmt line per request through libs/log, with the client's `x-request-id` or a random one.
 - **Every program but migrate.kio refuses** a database whose schema is not its own (`sqlmigrate::is_current`, per run and per request): 503 or `run migrate.kio first`.
-- **One host.** An `Http` grant is one host, so targets are paths on the host granted as `target` ([FRICTION.md](FRICTION.md) 9).
+- **Targets on any granted host.** A target is a URL (`url = "https://api.example/health"`); checker.grants grants every target's origin in one `Http` grant, `--http target=api.example,search.example` (kio's origin set, up to 256). A target whose origin the grant lacks is `denied` without a request: its check fails with `denied`, and the audit log names the URL ([FRICTION.md](FRICTION.md) 9).
 
 ## Authority
 
@@ -40,11 +40,11 @@ sqlmigrate::migrate : db query transaction
 sqlmigrate::plan    : db query
 sqlmigrate::status  : db query
 
-7 more use no capability, 128 are unreached (15 use a capability); --all lists every function
+7 more use no capability, 146 are unreached (15 use a capability); --all lists every function
 ```
 
 ```
-$ kio check checker.kio
+$ kio check checker.kio --grants checker.grants
 main                   : conf read, db exec query transaction, target send GET, clock now_ms sleep_ms, rng int, out write
 check::pass            : db exec query transaction, target send GET, clock now_ms sleep_ms, rng int, out write
 check::probe           : target send GET, clock now_ms sleep_ms, rng int
@@ -64,7 +64,8 @@ retry::start           : clock now_ms
 retry::timeout_ms      : clock now_ms
 sqlmigrate::is_current : db query
 
-131 more use no capability, 76 are unreached (26 use a capability); --all lists every function
+137 more use no capability, 89 are unreached (27 use a capability); --all lists every function
+target: Http https://api.example:443, https://search.example:443 (GET)
 ```
 
 ```
@@ -84,7 +85,7 @@ monitor::load          : conf read
 monitor::ready         : db query
 sqlmigrate::is_current : db query
 
-95 more use no capability, 70 are unreached (20 use a capability); --all lists every function
+101 more use no capability, 82 are unreached (20 use a capability); --all lists every function
 ```
 
 ```
@@ -94,6 +95,7 @@ main                   : req body header_names header_values method target, res 
 jobqueue::counts       : db query
 jobqueue::list         : db query
 log::request_id        : req header_names header_values, rng bytes
+log::request_id_of     : rng bytes
 monitor::load          : conf read
 monitor::ready         : db query
 monitor::recent        : db query
@@ -112,10 +114,10 @@ site::summary          : db query
 site::targets          : db query
 sqlmigrate::is_current : db query
 
-223 more use no capability, 79 are unreached (18 use a capability); --all lists every function
+229 more use no capability, 91 are unreached (18 use a capability); --all lists every function
 ```
 
-Read together: only migrate.kio and the checker hold `transaction`; only the checker reaches the targets (GET only) and only the notifier the webhook (POST only) and the key (`sign`); the server holds `db query` alone, so the host refuses it any writable use of the database; none of them can write `conf`, and the server reads it only in `init`, once at startup. test.sh holds the split: the checker on a `:ro` database and the notifier on a `:verify` key are refused at startup.
+Read together: only migrate.kio and the checker hold `transaction`; only the checker reaches the targets (GET only, on the origins its grants file lists: the last line, which `kio check --grants` adds for an origin set) and only the notifier the webhook (POST only) and the key (`sign`); the server holds `db query` alone, so the host refuses it any writable use of the database; none of them can write `conf`, and the server reads it only in `init`, once at startup. test.sh holds the split: the checker on a `:ro` database and the notifier on a `:verify` key are refused at startup.
 
 ## Run
 
@@ -131,7 +133,7 @@ kio run server.kio --grants server.grants                     # http://127.0.0.1
 | Route | Answer |
 |---|---|
 | `GET /` | the status page: a banner, the intro, per target its state, since, uptime over the last `history` checks and a strip of them |
-| `GET /api/targets` | `{"title", "targets": [{name, path, schedule, state, since, fails, uptime_pct, last}]}` |
+| `GET /api/targets` | `{"title", "targets": [{name, url, schedule, state, since, fails, uptime_pct, last}]}` |
 | `GET /api/targets/:name?limit=1..100` | the same object for one target, plus `checks`, newest first |
 | `GET /api/alerts?state=&after=&limit=` | the alert queue in arrival order, with `counts` and `next` |
 | anything else | 404, 405 with `allow`, 400 for a bad query, 429 with `retry-after`, 503 before migrate.kio |
@@ -140,15 +142,15 @@ kio run server.kio --grants server.grants                     # http://127.0.0.1
 
 `kio test suite.kio --grants tests.grants`: 16 tests, one a property (100 cases). suite.kio declares the modules; the tests are tests.kio ([FRICTION.md](FRICTION.md) 12). [target.http](target.http) and [hook.http](hook.http) are fakes; `--http-record hook=sent` keeps each webhook request byte for byte.
 
-- settings: the shipped file; thirteen bad files, each error naming its key (`targets[1]: \`name\` \`a\` is used twice`, a cron error with its byte, `monitor.toml: line 2, column 9: ..`)
+- settings: the shipped file; seventeen bad files, each error naming its key (`targets[1]: \`name\` \`a\` is used twice`, a cron error with its byte, `monitor.toml: line 2, column 9: ..`)
 - schedules: due at a fire, not before it, a missed fire caught once
 - state changes: the sequence `up up up up down!down down up!up up`; property: over any results and `alert_after` 1-4, alerts alternate down/up starting with down, a down fires only after that many failures in a row and an up only on a success, and `transitions` counts them
-- checker pass against the fake target: a retried 503 then 200 (2 tries), unreachable (3 tries, `out of tries`), `degraded` against `expect`, a 418 not retried, a text `OK`, nothing due in the same minute, two alerts a minute later; recovery alerts once; a change re-detected after a crash is queued once
+- checker pass against the fake target: a retried 503 then 200 (2 tries), unreachable (3 tries, `out of tries`), `degraded` against `expect`, a 418 not retried, a text `OK`, two origins told apart (b.example's `/ok` answers `degraded`) and a third `denied` without a retry, nothing due in the same minute, two alerts a minute later; recovery alerts once; a change re-detected after a crash is queued once
 - delivery against the fake webhook: the recorded request's method, path, `idempotency-key` and body; its token verified with `jwt::verify_at` (issuer, audience, `exp` = now + 300 s, `body_sha256` equal to the sha256 of the recorded body), expired past `ttl_s` and the leeway; a 500 retried after the 5 s backoff with the same key
 - API and page: states, uptime, since, a limited check list, the queue; 404, 405 with `allow`, 400s, 503 before migrating; the page's markdown, links and an error holding `<script>` escaped in the cell and the strip; the CSP and nosniff headers; rate limits per bucket and the refill
 - the access log line; the migration list valid and idempotent
 
-`KIO=path/to/kio ./test.sh` runs the checks and the tests, then the programs against [target.py](target.py) (a service whose answers the script sets) and [hook.py](hook.py) (a receiver that verifies each token with Python's `hmac`, independently of kio, and dedups by `idempotency-key`): 49 checks. The checker runs on fixed clocks a minute apart, so retries and schedules take no wall time; the notifier on the system clock, since the receiver checks `exp` against its own. It covers migrate and its rerun; the refusals before migrating; schedules (search every 5 minutes is not hit at 10:01); retries in the target's own log; down, delivered, verified; a hook 500 then the retry after the backoff, applied once; a token under the wrong key refused by the receiver, then delivered; the server on the read-only database: the API, 404, 405, the page, CSP, request ids in headers and the log, a check written while it runs seen at once, and anonymous callers limited while a listed key is not.
+`KIO=path/to/kio ./test.sh` runs the checks and the tests, then the programs against [target.py](target.py) on two ports, one origin per target under one `Http` grant (a service whose answers the script sets) and [hook.py](hook.py) (a receiver that verifies each token with Python's `hmac`, independently of kio, and dedups by `idempotency-key`): 57 checks. The checker runs on fixed clocks a minute apart, so retries and schedules take no wall time; the notifier on the system clock, since the receiver checks `exp` against its own. It covers migrate and its rerun; the refusals before migrating; a target on a third port, outside the grant, denied with nothing sent and audited `denied`; each port hit by its own target; schedules (search every 5 minutes is not hit at 10:01); retries in the target's own log; down, delivered, verified; a hook 500 then the retry after the backoff, applied once; a token under the wrong key refused by the receiver, then delivered; the server on the read-only database: the API, 404, 405, the page, CSP, request ids in headers and the log, a check written while it runs seen at once, and anonymous callers limited while a listed key is not.
 
 ## Size
 
@@ -156,16 +158,16 @@ Code lines (no blanks or comments), from `grep -cvE '^\s*(//.*)?$'`:
 
 | | Lines |
 |---|---|
-| app: monitor.kio 136, check.kio 104, site.kio 139, alert.kio 35, four mains 60 | **474** |
-| app tests: tests.kio, suite.kio | 318 |
+| app: monitor.kio 142, check.kio 104, site.kio 139, alert.kio 35, four mains 60 | **480** |
+| app tests: tests.kio, suite.kio | 328 |
 | libraries vendored and loaded: config 568, cron 366, httpjson 190, retry 96, sqlmigrate 152, jobqueue 161, jwt 94, template 215, markdown 826, router 262, ratelimit 125, log 204 | **3,259** |
-| test.sh, target.py, hook.py (lines) | 292 |
+| test.sh, target.py, hook.py (lines) | 318 |
 
 So 1 line of app for 7 of library. The app is mostly settings validation (monitor.kio), the API's JSON (site.kio) and the check-and-record pass (check.kio).
 
 ## Cost
 
-A checker pass over the two shipped targets is about 1.0M fuel (both unreachable, 3 tries each). The server parses monitor.toml (libs/config, ~590K), status.html (libs/template, ~330K) and the intro (libs/markdown, ~90K) once, in `init` (~2.0M); a request then decodes that value (~360K, kio's cost for 7.8 KB) and serves: `/` 628,479 fuel and `/api/targets` 526,312 of `--listen`'s 10M (1,567,711 and 1,018,223 when every request parsed both files).
+A checker pass over the two shipped targets is about 1.0M fuel (both unreachable, 3 tries each). The server parses monitor.toml (libs/config, ~590K), status.html (libs/template, ~330K) and the intro (libs/markdown, ~90K) once, in `init` (~2.0M); a request then decodes that value (~360K, kio's cost for 7.8 KB) and serves, of `--listen`'s 10M: `/` 666,927 fuel and `/api/targets` 564,795 on an empty database, 948,231 and 645,527 on test.sh's at its end (kio 1387df2; 1,567,711 and 1,018,223 when every request parsed both files).
 
 ## Friction
 

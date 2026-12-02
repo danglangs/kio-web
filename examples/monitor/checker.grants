@@ -1,8 +1,8 @@
 # checker.kio, run every minute: kio run checker.kio --grants checker.grants
-# Reads the settings, writes checks, state and queued alerts, GETs paths on one host.
+# Reads the settings, writes checks, state and queued alerts, GETs each target's URL.
 --dir conf=conf:ro
 --db db=monitor.db
---http target=service.example
+--http target=api.example,search.example
 --clock clock
 --rng rng
 --log out=checker.log

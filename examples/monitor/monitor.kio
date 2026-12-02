@@ -2,7 +2,7 @@
 // reads the status page and API make. Every program that declares `mod monitor;` also declares
 // `mod config; mod cron; mod sqlmigrate; mod jobqueue;` (modules are flat).
 
-pub struct Target { name: Str, path: Str, schedule: Str, cron: cron::Cron, timeout_ms: Int, expect: Option<Str> }
+pub struct Target { name: Str, url: Str, schedule: Str, cron: cron::Cron, timeout_ms: Int, expect: Option<Str> }
 
 pub struct Settings {
   title: Str, intro: Str, alert_after: Int, history: Int,
@@ -40,18 +40,26 @@ fn valid_path(p: Str) -> Bool {
   p.starts_with("/") && !p.contains(" ") && !p.contains("..") && !p.contains("#")
 }
 
+// `http(s)://host[:port]/path`: the host is the checker's `--http target=` grant's to allow.
+fn valid_url(u: Str) -> Bool {
+  let Some(rest) = if u.starts_with("https://") { u.strip_prefix("https://") } else { u.strip_prefix("http://") } else { return false; };
+  let Some(i) = rest.find("/") else { return false; };
+  let host = rest.slice(0, i);
+  host.len() > 0 && !host.contains("@") && !host.contains(" ") && valid_path(rest.slice(i, rest.len()))
+}
+
 fn target(t: Json, i: Int) -> Result<Target, Str> {
   let at = "targets[" + i.to_str() + "]: ";
   let name = config::get_str(t, "name").map_err(|e| at + e)?;
-  let path = config::get_str(t, "path").map_err(|e| at + e)?;
+  let url = config::get_str(t, "url").map_err(|e| at + e)?;
   let schedule = config::get_str(t, "schedule").map_err(|e| at + e)?;
   let timeout_ms = opt_int(t, "timeout_ms", 2000).map_err(|e| at + e)?;
   let expect = opt_str(t, "expect").map_err(|e| at + e)?;
   if !valid_name(name) { return Err(at + "`name` must be 1-32 of a-z 0-9 - _, found `" + name + "`"); }
-  if !valid_path(path) { return Err(at + "`path` must start with / and hold no space, `..` or `#`, found `" + path + "`"); }
+  if !valid_url(url) { return Err(at + "`url` must be http(s)://host/path with no space, `@`, `..` or `#`, found `" + url + "`"); }
   if timeout_ms < 1 || timeout_ms > 10000 { return Err(at + "`timeout_ms` must be 1 to 10000"); }
   let c = cron::parse(schedule).map_err(|e| at + "`schedule`: " + cron::err_text(e))?;
-  Ok(Target { name: name, path: path, schedule: schedule, cron: c, timeout_ms: timeout_ms, expect: expect })
+  Ok(Target { name: name, url: url, schedule: schedule, cron: c, timeout_ms: timeout_ms, expect: expect })
 }
 
 // `api.keys_sha256`: optional, each 64 lowercase hex digits.
