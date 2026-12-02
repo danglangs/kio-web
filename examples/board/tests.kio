@@ -55,6 +55,14 @@ fn token_in(res: router::Response) -> Str {
   rest.slice(0, rest.find("\"").unwrap())
 }
 
+// The login form's token (the last hidden csrf_token field's value; the layout's logout form
+// comes first).
+fn login_token_in(res: router::Response) -> Str {
+  let parts = body(res).split("name=\"csrf_token\" value=\"");
+  let rest = parts[parts.len() - 1];
+  rest.slice(0, rest.find("\"").unwrap())
+}
+
 fn jwt_for(env: site::Env, who: Str) -> Str {
   let claims = Json::obj().with("iss", Json::Str("board")).with("aud", Json::Str("board-login")).with("sub", Json::Str(who));
   jwt::issue(env.login, env.clock, claims, 600).unwrap()
@@ -153,36 +161,46 @@ fn every_page_carries_security_headers(env: site::Env, conf: Dir) {
 }
 
 #[test]
-fn login_rotates_the_session(env: site::Env, conf: Dir) {
+fn login_makes_the_first_session(env: site::Env, conf: Dir) {
   migrated(env);
   let st = startup(conf);
   // Anonymous: the index offers a login link and no form.
   let anon = get(env, st, "", "/");
   assert(body(anon).contains("<a class=\"login\" href=\"/login\">Log in</a>") && !body(anon).contains("csrf_token"), body(anon));
   assert_eq(router::res_header(anon, "set-cookie"), None);
-  // GET /login makes an anonymous session for the form's token.
+  // GET /login stores nothing: its form token is bound to a nonce in a short-lived cookie.
   let f = get(env, st, "", "/login");
   let c0 = jar(f);
-  assert_eq(router::res_header(f, "set-cookie").unwrap(), c0 + "; Path=/; Secure; HttpOnly; SameSite=Lax");
+  assert(c0.starts_with("__Host-csrf="), c0);
+  assert_eq(router::res_header(f, "set-cookie").unwrap(), c0 + "; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Strict");
+  assert_eq(env.sessions.keys("").unwrap().len(), 0);
   let t0 = token_in(f);
+  // Without the cookie, or with another visitor's: refused, no session made.
+  let other = jar(get(env, st, "", "/login"));
+  let bare = post(env, st, "", "/login", "csrf_token=" + t0 + "&login_token=" + jwt_for(env, "alice"));
+  assert(bare.status == 403 && body(bare).contains("csrf: the form&#39;s cookie was not sent"), body(bare));
+  assert_eq(post(env, st, other, "/login", "csrf_token=" + t0 + "&login_token=" + jwt_for(env, "alice")).status, 403);
+  assert_eq(env.sessions.keys("").unwrap().len(), 0);
   let res = post(env, st, c0, "/login", "csrf_token=" + t0 + "&login_token=" + jwt_for(env, "alice"));
   assert_eq([res.status.to_str(), router::res_header(res, "location").unwrap()], ["303", "/"]);
-  // A new id (rotated): the one from before login is refused, so a planted id is worthless.
   let c1 = jar(res);
-  assert(c1 != c0, "rotated");
+  assert(c1.starts_with("__Host-session="), c1);
   assert_eq(env.sessions.keys("").unwrap().len(), 1);
   let page = body(get(env, st, c1, "/"));
   assert(page.contains("<span>alice</span> <button>Log out</button>") && page.contains("<form method=\"post\" action=\"/t\">"), page);
-  assert_eq(post(env, st, c0, "/login", "csrf_token=" + t0 + "&login_token=" + jwt_for(env, "mallory")).status, 403);
-  // The old form token was bound to the old id.
+  // The login form's token is not the session's.
   assert_eq(body(post(env, st, c1, "/t", "csrf_token=" + t0 + "&title=x&body=y")).contains("csrf: the token was not issued for this session"), true);
-  // Logging in over a user's session makes a new one for the new user.
+  // Logging in over a user's session makes a new one for the new user; the page's logout form
+  // keeps the session's token, the login form gets a pre-session one.
   let f2 = get(env, st, c1, "/login");
-  assert_eq(router::res_header(f2, "set-cookie"), None);
+  assert(jar(f2).starts_with("__Host-csrf="), jar(f2));
   assert(body(f2).contains("You are logged in as alice"), body(f2));
-  let res2 = post(env, st, c1, "/login", "csrf_token=" + token_in(f2) + "&login_token=" + jwt_for(env, "bob"));
+  assert(token_in(f2) != login_token_in(f2), "two tokens");
+  let both = c1 + "; " + jar(f2);
+  let res2 = post(env, st, both, "/login", "csrf_token=" + login_token_in(f2) + "&login_token=" + jwt_for(env, "bob"));
   let c2 = jar(res2);
   assert(c2 != c1, "new session");
+  assert_eq(env.sessions.keys("").unwrap().len(), 1);
   assert(body(get(env, st, c2, "/")).contains("<span>bob</span>"), "bob");
   assert(!body(get(env, st, c1, "/")).contains("<span>alice</span>"), "alice's session gone");
 }
@@ -319,13 +337,13 @@ fn logout_ends_the_session(env: site::Env, conf: Dir) {
 }
 
 #[test]
-fn an_anonymous_session_cannot_post(env: site::Env, conf: Dir) {
+fn the_login_forms_token_cannot_post(env: site::Env, conf: Dir) {
   migrated(env);
   let st = startup(conf);
   let f = get(env, st, "", "/login");
   let res = post(env, st, jar(f), "/t", "csrf_token=" + token_in(f) + "&title=hi&body=there");
   assert_eq(res.status, 403);
-  assert(body(res).contains("log in to post"), body(res));
+  assert(body(res).contains("no session: load the form first"), body(res));
 }
 
 #[test]

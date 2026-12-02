@@ -5,9 +5,9 @@ A small message board built from kiolang's libraries (LIB51), written from kio's
 ```
 conf/ (board.toml, *.html, style.css) ──> init (once): settings, parsed templates
                                             v
-browser ── GET /login ──────────────> server.kio ──> sessions.kv: an anonymous session, its cookie
-        <── form + csrf token ───────   (--listen)        (the form's token is bound to its id)
-        ── POST /login (token.kio's) ─>   Origin, csrf ──> the session rotated to a new id, holding the user
+browser ── GET /login ──────────────> server.kio      nothing stored: a nonce in a __Host-csrf cookie
+        <── form + csrf token ───────   (--listen)        (the form's token is bound to the nonce)
+        ── POST /login (token.kio's) ─>   Origin, csrf ──> sessions.kv: a new session holding the user
         ── POST /t, /t/:id ──────────>   Origin, csrf ──> threads, posts (board.db) <── migrate.kio
         <── 303, then GET /t/:id ─────   posts' HTML as rendered when posted
 ```
@@ -24,8 +24,8 @@ browser ── GET /login ──────────────> server.kio
 |---|---|
 | `GET /` (`?page=`) | the threads, most recently active first, 30 a page; a new-thread form when logged in |
 | `GET /t/:id` (`?page=`) | the thread's posts, oldest first, 20 a page; a reply form when logged in |
-| `GET /login` | the login form; a new anonymous session (`set-cookie`) when the request has none, so the form's token is bound to one |
-| `POST /login` (`login_token`) | 303 to `/` with the session rotated to a new id holding the user; 401 naming why the token was refused |
+| `GET /login` | the login form, its token bound to a nonce in a `__Host-csrf` cookie (`set-cookie`; libs/csrf `pre_token`); no session is stored |
+| `POST /login` (`login_token`) | 303 to `/` with a new session holding the user (a session the browser had is destroyed first); 401 naming why the token was refused |
 | `POST /t` (`title`, `body`) | 303 to the new thread |
 | `POST /t/:id` (`body`) | 303 to the reply (`/t/1?page=2#p7`) |
 | `POST /logout` | 303 to `/`, the session deleted and the cookie cleared |
@@ -34,11 +34,11 @@ browser ── GET /login ──────────────> server.kio
 
 ## Rules
 
-- **Form posts.** Every `POST` (login and logout included) must come from an origin in `site.origins` (`csrf::same_origin`: the `Origin` header, else the `Referer`'s; neither is a 403), or, with `site.origins` left out, from the request's own `Host` at `site.scheme` (`csrf::same_origin_host`; `http` by default; safe where the `Host` is the site's name: a loopback `--listen` takes only `localhost` names and `--host`'s), carry a live session's cookie, and send that session's `csrf_token`, issued within `session.csrf_max_age_s` (an hour). The token is `<issued ms>.<HMAC-SHA256 of the issue time and session id>` under the `csrf` key, compared in the host in constant time. So a page on another site posting with the user's cookie is refused by its `Origin`, and, where a privacy proxy strips both headers, it is refused for having neither; a token from the attacker's own session is `Mismatch`. Nothing changes on a `GET` except `/login` making an anonymous session.
-- **Sessions and login.** libs/session in the `sessions` `Kv` (a file, so sessions outlive a restart). The `__Host-session` cookie (`Secure; HttpOnly; SameSite=Lax`, no `Max-Age`) is a random 128-bit id; the store key is its SHA-256, so the audit log never holds one. A login rotates an anonymous session to a new id (the id from before login, which an attacker could have planted, is refused afterwards, and so is every form token bound to it: login CSRF needs the victim's own fresh session) and destroys and recreates a session that already had a user. The login token is HS256, checked by `jwt::verify` with the settings' `iss` and `aud` and `exp` required; the server's `login` grant is `:verify`, so it cannot mint one. Sessions end 30 minutes idle or 12 hours after they began, and at logout. A cookie naming no live session shows pages anonymously and is cleared; a post with it is a 403.
+- **Form posts.** Every `POST` (login and logout included) must come from an origin in `site.origins` (`csrf::same_origin`: the `Origin` header, else the `Referer`'s; neither is a 403), or, with `site.origins` left out, from the request's own `Host` at `site.scheme` (`csrf::same_origin_host`; `http` by default; safe where the `Host` is the site's name: a loopback `--listen` takes only `localhost` names and `--host`'s), carry a live session's cookie, and send that session's `csrf_token`, issued within `session.csrf_max_age_s` (an hour); `POST /login` instead sends the login form's token with the `__Host-csrf` cookie it was issued with (`csrf::check_pre`), and needs no session. The token is `<issued ms>.<HMAC-SHA256 of the issue time and session id>` under the `csrf` key, compared in the host in constant time. So a page on another site posting with the user's cookie is refused by its `Origin`, and, where a privacy proxy strips both headers, it is refused for having neither; a token from the attacker's own session is `Mismatch`. Nothing changes on a `GET`: `site::login_form`'s authority line has no `sessions`.
+- **Sessions and login.** libs/session in the `sessions` `Kv` (a file, so sessions outlive a restart). The `__Host-session` cookie (`Secure; HttpOnly; SameSite=Lax`, no `Max-Age`) is a random 128-bit id; the store key is its SHA-256, so the audit log never holds one. A login creates a new session, its id never seen before login (so an id an attacker planted is worthless), and destroys one the browser already had. Login CSRF (a forged post logging the victim in as the attacker) is refused by `Origin` and by the login form's token: it is bound to a nonce in a `__Host-csrf` cookie (`Secure; HttpOnly; SameSite=Strict; Max-Age=3600`), which only this origin can set and a cross-site post does not carry, so an attacker's own form token fails in the victim's browser. The login token is HS256, checked by `jwt::verify` with the settings' `iss` and `aud` and `exp` required; the server's `login` grant is `:verify`, so it cannot mint one. Sessions end 30 minutes idle or 12 hours after they began, and at logout. A cookie naming no live session shows pages anonymously and is cleared; a post with it is a 403.
 - **Rendering.** Templates escape every value (`&<>"'`); a thread's title is text, never Markdown. A post is stored as written and as the HTML libs/markdown renders, once, when it is posted; pages insert that HTML unescaped (`{{{html}}}`), so libs/markdown is the one renderer of user markup. No page has a script: `content-security-policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`, with `x-content-type-options: nosniff`, `x-frame-options: DENY`, `referrer-policy: same-origin` and `cache-control: no-store` on every response.
 - **Posts.** A title is 1 to 120 bytes, one line; a post 1 to 4,000 bytes of Markdown, CR LF read as LF. A thread and its first post are one `transaction_rows`, a reply and the thread's count and time another.
-- **Limits.** Each client address (`ratelimit::peer_key(req.peer())`; an IPv6 client by its /64): 60, then 10 a second, every route. Each user's posts: 5, then one every 10 seconds. State in a `:memory:` `Kv`. Each `GET /login` without a session stores one, so the address limit also bounds how fast anonymous sessions fill the store (`--kv-mb`); an abandoned one stays until a load finds it expired. Behind a proxy `req.peer()` is the proxy's address.
+- **Limits.** Each client address (`ratelimit::peer_key(req.peer())`; an IPv6 client by its /64): 60, then 10 a second, every route. Each user's posts: 5, then one every 10 seconds. State in a `:memory:` `Kv`. Only a login stores a session (`GET /login` stores nothing), so the store grows with logins, not visitors. Behind a proxy `req.peer()` is the proxy's address.
 - **Access lines**: `level=info msg=request request_id=.. client=alice method=GET path=/t/1 status=200`, warn for a 4xx, error for a 5xx; the path without its query.
 
 ## Authority
@@ -58,6 +58,8 @@ board::start           : db transaction_rows
 board::thread_count    : db query
 board::threads         : db query
 csrf::check            : key verify
+csrf::check_pre        : key verify
+csrf::pre_token        : key sign, rng bytes
 csrf::token            : key sign
 jwt::verify            : key verify, clock now_ms
 jwt::verify_at         : key verify
@@ -70,12 +72,12 @@ session::create        : kv swap, clock now_ms, rng bytes
 session::destroy       : kv delete
 session::load          : kv delete get swap, clock now_ms
 session::put_new       : kv swap, clock now_ms, rng bytes
-session::rotate        : kv swap, clock now_ms, rng bytes
 site::guard            : key verify, clock now_ms
 site::handle           : env.db query transaction_rows, env.sessions delete get swap, env.hits get swap, env.clock now_ms, env.login verify, env.csrf sign verify, env.rng bytes
 site::index            : db query
 site::login            : sessions delete swap, clock now_ms, rng bytes, key verify
-site::login_form       : sessions swap, clock now_ms, rng bytes, key sign
+site::login_form       : clock now_ms, rng bytes, key sign
+site::login_guard      : key verify, clock now_ms
 site::logout           : sessions delete
 site::page_file        : conf read
 site::per_address      : hits get swap, clock now_ms
@@ -90,7 +92,7 @@ site::thread           : db query
 site::viewer           : key sign, clock now_ms
 sqlmigrate::is_current : db query
 
-320 more use no capability, 123 are unreached (17 use a capability); --all lists every function
+341 more use no capability, 126 are unreached (18 use a capability); --all lists every function
 ```
 
 ```
@@ -122,13 +124,13 @@ BOARD_LOGIN_KEY=... kio run token.kio --grants token.grants --value sub=alice   
 
 ## Tests
 
-`kio test suite.kio --grants tests.grants`: 20 tests, 2 of them properties (100 cases each). Settings and their errors at line and column; titles and posts; every page's security headers and no script or inline style; login through the form (an anonymous session, its token, rotated to a new id; the old id and its tokens refused afterwards; a login over a user's session making a new one); refused login tokens (none, a changed signature, the wrong audience, a form token); a thread and a reply, Markdown rendered, the title escaped, the index ordered by activity; pages of posts and threads; CSRF refusals (another `Origin`, a cross-site `Referer`, neither, `Origin: null`, no token, another session's token, no session) with nothing written, a same-site `Referer` taken; without `site.origins`, the request's `Host` deciding (another port, scheme or site refused); a form left open past the token's hour; logout (the copied cookie shown pages anonymously and cleared, its posts refused; logout itself needs the token); an anonymous session cannot post; bad forms (an empty or long title, a line break, a long post, bad percent-encoding, a JSON body, a body over 32 KB); error pages (503 before migrating, 404, 405 with `allow`, 400, the message escaped); both rate limits; access lines; 13 XSS payloads (script, img, svg, `javascript:` in any case and with a tab, an HTML link, a closing `</div>` inside a code block) rendered inert. Properties: any post text, with `~`, `^` and `|` made a script tag, an image and a `javascript:` link, renders so that every `<` in the post's HTML begins a tag libs/markdown writes and no `javascript:` link, and any title shows as escaped text; any form token other than the session's own (whatever was sent, the good one with a character changed or one appended, none) is a 403 on each of the four POST routes, and nothing is written.
+`kio test suite.kio --grants tests.grants`: 20 tests, 2 of them properties (100 cases each). Settings and their errors at line and column; titles and posts; every page's security headers and no script or inline style; login through the form (`GET /login` storing nothing, its `__Host-csrf` cookie's attributes; refused without the cookie or with another visitor's, nothing stored; a new session after; the form's token not a session's; a login over a user's session making a new one, the page's logout form keeping the session's token); refused login tokens (none, a changed signature, the wrong audience, a form token); a thread and a reply, Markdown rendered, the title escaped, the index ordered by activity; pages of posts and threads; CSRF refusals (another `Origin`, a cross-site `Referer`, neither, `Origin: null`, no token, another session's token, no session) with nothing written, a same-site `Referer` taken; without `site.origins`, the request's `Host` deciding (another port, scheme or site refused); a form left open past the token's hour; logout (the copied cookie shown pages anonymously and cleared, its posts refused; logout itself needs the token); the login form's token cannot post (no session); bad forms (an empty or long title, a line break, a long post, bad percent-encoding, a JSON body, a body over 32 KB); error pages (503 before migrating, 404, 405 with `allow`, 400, the message escaped); both rate limits; access lines; 13 XSS payloads (script, img, svg, `javascript:` in any case and with a tab, an HTML link, a closing `</div>` inside a code block) rendered inert. Properties: any post text, with `~`, `^` and `|` made a script tag, an image and a `javascript:` link, renders so that every `<` in the post's HTML begins a tag libs/markdown writes and no `javascript:` link, and any title shows as escaped text; any form token other than the session's own (whatever was sent, the good one with a character changed or one appended, none) is a 403 on each of the four POST routes, and nothing is written.
 
-`KIO=path/to/kio ./test.sh`: the checks, the tests, the authority lines and two refusals (token.kio on a `:verify` `login`, the server on a `:verify` `csrf`), then the server under `--listen` (on port 0, `site.origins` left out so the `Host` decides; the 503 before migrating, then migrate.kio while it runs): security headers; the login form's token checked by `openssl dgst -hmac` against the session id in its cookie (independently of kio), token.kio's token too; login refused without an `Origin`, from another origin, without a form token, with a token signed by another key; then taken (303, a new id; the old one refused); the store's key in the audit log is openssl's SHA-256 of the id, and no id appears there; a thread whose title and post are XSS payloads and a reply (an `<svg onload>`, a mixed-case `javascript:` link, a `</div><script>` in a code block): escaped text, no `<script`, `<img`, `<svg` or `javascript:` link, no tag with an event handler; the largest post (4,000 bytes of `- - *_` lines, the costliest Markdown found) within `--fuel`, a longer one 400; CSRF from another origin, a cross-site `Referer`, `Origin: null`, another port, no token, another session's token, a token MAC'd by another key, a JSON body with the token in a header (415), each refused and nothing posted, and a same-site `Referer` taken; access lines with the id and user and never the query; logout refused without its token, then the session deleted, the copied cookie shown pages anonymously and cleared, and its post refused; the per-address limit's 429 with `retry-after`. 71 checks.
+`KIO=path/to/kio ./test.sh`: the checks, the tests, the authority lines and two refusals (token.kio on a `:verify` `login`, the server on a `:verify` `csrf`), then the server under `--listen` (on port 0, `site.origins` left out so the `Host` decides; the 503 before migrating, then migrate.kio while it runs): security headers; the login form's token checked by `openssl dgst -hmac` against the nonce in its `__Host-csrf` cookie (independently of kio), and the audit log showing no `sessions` write for `GET /login`, token.kio's token too; login refused without an `Origin`, from another origin, without a form token, without the cookie, with another visitor's cookie (no `sessions` write yet), with a login token signed by another key; then taken (303, a session written); the store's key in the audit log is openssl's SHA-256 of the id, and no id appears there; a thread whose title and post are XSS payloads and a reply (an `<svg onload>`, a mixed-case `javascript:` link, a `</div><script>` in a code block): escaped text, no `<script`, `<img`, `<svg` or `javascript:` link, no tag with an event handler; the largest post (4,000 bytes of `- - *_` lines, the costliest Markdown found) within `--fuel`, a longer one 400; CSRF from another origin, a cross-site `Referer`, `Origin: null`, another port, no token, a token not this session's (a fresh `/login`'s), a token MAC'd by another key, a JSON body with the token in a header (415), each refused and nothing posted, and a same-site `Referer` taken; access lines with the id and user and never the query; logout refused without its token, then the session deleted, the copied cookie shown pages anonymously and cleared, and its post refused; the per-address limit's 429 with `retry-after`. 76 checks.
 
 ## Size and cost
 
-Code lines (no blanks or comments): board.kio 130, site.kio 258, the three mains 24, so **412** of app, and 59 lines of templates; tests.kio 428; the thirteen libraries loaded, 3,900 (config 665, sqlmigrate 152, router 309, url 383, jwt 94, session 119, cookie 178, datetime 455, csrf 95, template 265, markdown 822, ratelimit 154, log 209); test.sh 180 lines.
+Code lines (no blanks or comments): board.kio 130, site.kio 259, the three mains 24, so **413** of app, and 59 lines of templates; tests.kio 442; the thirteen libraries loaded, 3,936 (config 665, sqlmigrate 152, router 309, url 383, jwt 94, session 119, cookie 178, datetime 455, csrf 131, template 265, markdown 822, ratelimit 154, log 209); test.sh 190 lines.
 
 Fuel per request (the audit log's `fuel_used`), at kiolang 94dc727 (the 3.9 KB post is generated Markdown, about 1,000 fuel a byte):
 
@@ -138,8 +140,8 @@ Fuel per request (the audit log's `fuel_used`), at kiolang 94dc727 (the 3.9 KB p
 | `GET /`, no threads, anonymous / logged in | 538 K / 605 K |
 | `GET /`, 30 threads, anonymous / logged in | 1.36 M / 1.43 M |
 | `GET /t/1`, 20 posts (19 of 862 bytes of prose, 1 of 3.9 KB of dense Markdown), anonymous / logged in | 1.30 M / 1.36 M |
-| `GET /login`, a new session | 577 K |
-| `POST /login` (rotate) | 702 K |
+| `GET /login`, nothing stored (LIB54, after P24) | 450 K |
+| `POST /login`, a new session (LIB54, after P24) | 577 K |
 | `POST /t`, 862 bytes of prose | 729 K |
 | `POST /t/1`, a one-line reply | 629 K |
 | `POST /t/1`, 3.9 KB of dense Markdown (headings, emphasis, code, links, lists) | 4.55 M |

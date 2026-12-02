@@ -27,7 +27,7 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | diff.kio | kiolang `libs/diff/diff.kio` (LIB30), used by examples/etl |
 | cookie.kio | kiolang `libs/cookie/cookie.kio` (LIB43, copied at LIB45, kiolang cb60a66), used by examples/filedrop (declared by session since LIB48); declares `mod datetime;`; re-copied at LIB46 (`sign_until`, `verify_at`, kiolang 6ad9930) |
 | session.kio | kiolang `libs/session/session.kio` (LIB48, kiolang 21fbaae), used by examples/filedrop and examples/board; declares `mod cookie;`; re-copied at LIB49 (`load` returns `Loaded`, `ends_at`, kiolang c2d0b7c) |
-| csrf.kio | kiolang `libs/csrf/csrf.kio` (LIB50, copied at LIB51, kiolang 5ae8f23), used by examples/board; declares `mod router;` and `mod url;`; re-copied at LIB52 (`same_origin_host`; `submitted(r, form)` takes the parsed fields) |
+| csrf.kio | kiolang `libs/csrf/csrf.kio` (LIB50, copied at LIB51, kiolang 5ae8f23), used by examples/board; declares `mod router;` and `mod url;`; re-copied at LIB52 (`same_origin_host`; `submitted(r, form)` takes the parsed fields); re-copied at LIB54 (`pre_token`, `check_pre`: a login form without a session; declares `mod cookie;` too) |
 | multipart.kio | kiolang `libs/multipart/multipart.kio` (LIB44 with P21, copied at LIB45, kiolang cb60a66), used by examples/filedrop |
 
 Every file copied at kiolang 65dcd5a (LIB32-LIB34, L37-L39), every `kio.deps` re-pinned. What

@@ -79,20 +79,31 @@ has "no-store" "$heads" "cache-control: no-store"
 has "anonymous index" "$(cat "$store/index.html")" '<a href="/login">Log in</a> to post.'
 want "style" "$(curl -s -o /dev/null -w '%{content_type}' $base/style.css)" "text/css; charset=utf-8"
 
-# Login: GET /login gives an anonymous session and a form token for it, the MAC openssl's.
+# Login: GET /login writes no session (the audit log's sessions lines, before and after): its form
+# token is bound to a nonce in a short-lived `__Host-csrf` cookie, the MAC openssl's.
+writes() { grep '"cap":"sessions"' "$store/audit.log" | grep -c -e '"method":"swap"' -e '"method":"delete"' || true; }
+w0=$(writes)
 heads=$(curl -s -D - -o "$store/login.html" $base/login | tr -d '\r')
 c0=$(echo "$heads" | set_cookie)
-id0=${c0#__Host-session=}
+has "pre-session cookie" "$heads" "set-cookie: $c0; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Strict"
+nonce=${c0#__Host-csrf=}
 t0=$(csrf_of <"$store/login.html")
-want "form token mac" "${t0#*.}" "$(mac "$store/csrf.key" "csrf\\n${t0%%.*}\\n$id0")"
+want "form token mac" "${t0#*.}" "$(mac "$store/csrf.key" "csrf-pre\\n${t0%%.*}\\n$nonce")"
+want "no session for the form" "$(writes)" "$w0"
 tok=$("$KIO" run token.kio --grants "$store/token.grants" --dir conf="$store/conf:ro" --value sub=alice 2>>"$store/stderr")
 IFS=. read -r th tp ts <<<"$tok"
 want "login token mac" "$(mac "$store/login.key" "$th.$tp")" "$ts"
 form() { curl -s -D - -o "$store/post.html" -H "cookie: $1" -H "origin: $2" "${@:4}" "$base$3" | tr -d '\r'; }
-# Refused: no Origin or Referer, another origin, no form token; then taken, with a new session id.
+# Refused: no Origin or Referer, another origin, no form token, no cookie, another visitor's
+# cookie; then taken, with a new session.
 want "login without origin" "$(code -H "cookie: $c0" --data-urlencode "csrf_token=$t0" --data-urlencode "login_token=$tok" $base/login)" 403
 want "login cross-origin" "$(code -H "cookie: $c0" -H 'origin: https://evil.example' --data-urlencode "csrf_token=$t0" --data-urlencode "login_token=$tok" $base/login)" 403
 want "login without token" "$(code -H "cookie: $c0" -H "origin: $base" --data-urlencode "login_token=$tok" $base/login)" 403
+has "login without cookie" "$(form "" "$base" /login --data-urlencode "csrf_token=$t0" --data-urlencode "login_token=$tok")" "HTTP/1.1 403"
+has "login without cookie why" "$(cat "$store/post.html")" "csrf: the form&#39;s cookie was not sent"
+c9=$(curl -s -D - -o /dev/null $base/login | set_cookie)
+has "another visitor's cookie" "$(form "$c9" "$base" /login --data-urlencode "csrf_token=$t0" --data-urlencode "login_token=$tok")" "HTTP/1.1 403"
+want "no session yet" "$(writes)" "$w0"
 forged=$th.$tp.$(mac "$store/other.key" "$th.$tp")
 heads=$(form "$c0" "$base" /login --data-urlencode "csrf_token=$t0" --data-urlencode "login_token=$forged")
 has "forged login" "$heads" "HTTP/1.1 401"
@@ -102,11 +113,10 @@ has "login 303" "$heads" "HTTP/1.1 303"
 has "login to /" "$heads" "location: /"
 c=$(echo "$heads" | set_cookie)
 has "host cookie" "$heads" "set-cookie: $c; Path=/; Secure; HttpOnly; SameSite=Lax"
-[ "$c" != "$c0" ] || { echo "FAIL login kept the session id"; exit 1; }; n=$((n + 1))
-want "old id refused" "$(code -H "cookie: $c0" -H "origin: $base" --data-urlencode "csrf_token=$t0" --data-urlencode "login_token=$tok" $base/login)" 403
+[ "$(writes)" -gt "$w0" ] || { echo "FAIL login wrote no session"; exit 1; }; n=$((n + 1))
 # The audit log keys sessions by the id's SHA-256 and never holds an id.
 has "key is the hash" "$(cat "$store/audit.log")" "\"session:$(printf '%s' "${c#__Host-session=}" | openssl dgst -sha256 -r | cut -c1-64)\""
-want "no id in audit" "$(grep -c -e "${c#__Host-session=}" -e "$id0" "$store/audit.log" || true)" 0
+want "no id in audit" "$(grep -c -e "${c#__Host-session=}" -e "$nonce" "$store/audit.log" || true)" 0
 
 # A thread whose title and post are XSS payloads, then a reply.
 page=$(curl -s -H "cookie: $c" $base/)
@@ -134,7 +144,7 @@ want "largest post" "$(code -H "cookie: $c" -H "origin: $base" --data-urlencode 
 want "over max_body" "$(code -H "cookie: $c" -H "origin: $base" --data-urlencode "csrf_token=$t" --data-urlencode "body=$(head -c 4001 /dev/zero | tr '\0' x)" $base/t/1)" 400
 
 # CSRF: the user's cookie from another site, by Origin or Referer, `Origin: null`, without the
-# token, with a token from another session (a fresh /login's): each 403, nothing posted.
+# token, with a token not this session's (a fresh /login's): each 403, nothing posted.
 attempt() { form "$c" "$1" /t "${@:2}" --data-urlencode "title=forged" --data-urlencode "body=forged"; }
 has "cross-origin" "$(attempt https://evil.example --data-urlencode "csrf_token=$t")" "HTTP/1.1 403"
 has "cross-origin why" "$(cat "$store/post.html")" "csrf: the request comes from \`https://evil.example\`, not an allowed origin"
