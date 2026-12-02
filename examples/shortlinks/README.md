@@ -31,7 +31,7 @@ client ── POST /api/links ──────────> server.kio ──>
 - **URLs** (`shortlinks::link_url`: `url::parse_http`, then `url::normalize`): an absolute `http` or `https` URL with a host. Refused, with why and the byte: any other scheme (`javascript:`, `data:`, `ftp:`, in any case), no host (`http:path`, `http:///x`), user info (`https://bank.example@evil.example/` hides where it goes), what `url::parse` refuses (text with no scheme, a space, non-ASCII: write IDNs as `xn--`), and a link to the shortener's own origin (a loop). Stored normalized (RFC 3986 section 6.2.2): scheme and host lowercase, `%xx` uppercased and unreserved ones decoded, dot segments removed, the scheme's default port dropped, an empty path `/`. Storing a stored URL again changes nothing (a property).
 - **Slugs**: 3-64 of `A-Z a-z 0-9 - _`, not `api`. A generated one is `slug_bytes` (6) random bytes as unpadded base64url, 8 characters, whose alphabet is a slug's; a collision draws again, three times at most. The grant is `--rng rng` (the OS): a seeded `Rng` makes every slug predictable.
 - **Tokens**: HS256, verified by `jwt::verify` with `iss` and `aud` from the settings and `exp` required; a token that fails is a 401 naming why (body and `www-authenticate`'s `error_description`, `router::unauthorized_because`), never read as anonymous. `role: admin` may delete. The server's grant is `--hmac key=env:SHORTLINKS_KEY:verify`, so it cannot mint a token; token.kio holds `sign` and is run by whoever administers the server.
-- **Limits**: the API (create, stats, delete) per token `sub` (60, then 10/s) and one shared bucket for every caller without a token (10, then 1/s), state in a `:memory:` `Kv`. `Incoming` has no client address, so anonymous callers cannot be told apart (kiolang libs/FRICTION.md 107, 128). Redirects are not limited.
+- **Limits**: the API (create, stats, delete) per token `sub` (60, then 10/s) and one per client address for callers without a token (10, then 1/s), `ratelimit::peer_key(req.peer())` (an IPv6 client by its /64; kiolang H64 closed libs/FRICTION.md 107, 128 here), state in a `:memory:` `Kv`. Behind a proxy `req.peer()` is the proxy's, and every anonymous caller shares its bucket. Redirects are not limited.
 - **Access lines**: `level=info msg=request request_id=.. client=app method=GET path=/api/links/x status=200`, warn for a 4xx, error for a 5xx; the path without its query; the client's `x-request-id` if it is a plain token, else a random one, on the response too.
 
 ## Authority
@@ -41,7 +41,7 @@ client ── POST /api/links ──────────> server.kio ──>
 ```
 $ kio check server.kio --grants server.grants
 init                    : conf read
-main                    : req body header_names header_values method target, res send, db exec exec_rows query, hits get swap, clock now_ms, key verify, rng bytes, out write
+main                    : req body header_names header_values method peer target, res send, db exec exec_rows query, hits get swap, clock now_ms, key verify, rng bytes, out write
 jwt::verify             : key verify, clock now_ms
 jwt::verify_at          : key verify
 log::request_id         : rng bytes
@@ -69,7 +69,7 @@ site::startup           : conf read
 site::stats             : db query
 sqlmigrate::is_current  : db query
 
-237 more use no capability, 104 are unreached (12 use a capability); --all lists every function
+253 more use no capability, 104 are unreached (12 use a capability); --all lists every function
 ```
 
 ```
@@ -107,13 +107,13 @@ $ curl -s -X POST -H 'content-type: application/json' -d '{"url":"https://exampl
 
 ## Tests
 
-`kio test suite.kio --grants tests.grants`: 18 tests, 5 of them properties (100 cases each). Settings and their errors at line and column; URLs normalized and refused (each message), a link to itself; slugs; the API through `site::handle` over a fresh database with tokens signed by test.key: create, redirect and count, a chosen and a taken slug, each refused body (schema, scheme, user info, 413, 404, 405), admin-only delete (401, 403, 204, then 404), bad tokens (wrong audience, a changed signature, no `exp`, expired, `Basic`), rate limits per bucket and the refill, access lines, 503 before migrating. Properties: whatever `link_url` stores is http(s) with a host and no user info and stores as itself; URLs built from a scheme, host, port and path lose exactly the default port; any other scheme is refused; `valid_slug` agrees with link.schema.json's `pattern` (but for `api`) on any string; a generated slug is valid, needs no escaping and routes to the redirect.
+`kio test suite.kio --grants tests.grants`: 18 tests, 5 of them properties (100 cases each). Settings and their errors at line and column; URLs normalized and refused (each message), a link to itself; slugs; the API through `site::handle` over a fresh database with tokens signed by test.key: create, redirect and count, a chosen and a taken slug, each refused body (schema, scheme, user info, 413, 404, 405), admin-only delete (401, 403, 204, then 404), bad tokens (wrong audience, a changed signature, no `exp`, expired, `Basic`), rate limits per bucket (an anonymous one per address, an IPv6 client by its /64) and the refill, access lines, 503 before migrating. Properties: whatever `link_url` stores is http(s) with a host and no user info and stores as itself; URLs built from a scheme, host, port and path lose exactly the default port; any other scheme is refused; `valid_slug` agrees with link.schema.json's `pattern` (but for `api`) on any string; a generated slug is valid, needs no escaping and routes to the redirect.
 
-`KIO=path/to/kio ./test.sh`: the checks, the tests, the authority lines and the two refusals (token.kio on `:verify`, the server on a `:ro` database), then the server under `--listen`: 503 before migrating, migrate and its rerun, create (normalized, generated and chosen slugs, 409), redirects with `location` and `no-store` counted, 404, a bad URL, `javascript:`, user info and a self link refused, a schema error, delete without a token (401), with a client's (403), a forged one (401) and an admin's (204, then 404); token.kio's token verified by Python's `hmac` (independently of kio) and a Python-signed token accepted; the anonymous bucket's 429 with `retry-after` while a token holder and redirects are not limited; access lines with the id and client and never the query; a restart that keeps the links and their counts. 44 checks.
+`KIO=path/to/kio ./test.sh`: the checks, the tests, the authority lines and the two refusals (token.kio on `:verify`, the server on a `:ro` database), then the server under `--listen` on `[::]` (dual-stack, reached from `127.0.0.1` and `::1`): 503 before migrating, migrate and its rerun, create (normalized, generated and chosen slugs, 409), redirects with `location` and `no-store` counted, 404, a bad URL, `javascript:`, user info and a self link refused, a schema error, delete without a token (401), with a client's (403), a forged one (401) and an admin's (204, then 404); token.kio's token verified by Python's `hmac` (independently of kio) and a Python-signed token accepted; the anonymous bucket's 429 with `retry-after` for `127.0.0.1` while `::1` has its own and a token holder and redirects are not limited; access lines with the id and client and never the query; a restart that keeps the links and their counts. 45 checks.
 
 ## Size and cost
 
-Code lines (no blanks or comments): shortlinks.kio 105, site.kio 128, the three mains 26, so **259** of app; tests.kio 261; the nine libraries loaded, 3,274 (config 654, sqlmigrate 152, url 387, encoding 186, jsonschema 1,187, router 280, jwt 94, ratelimit 125, log 209); test.sh 147 lines.
+Code lines (no blanks or comments): shortlinks.kio 105, site.kio 129, the three mains 26, so **260** of app; tests.kio 265; the nine libraries loaded, 3,299 (config 665, sqlmigrate 152, url 379, encoding 179, jsonschema 1,187, router 280, jwt 94, ratelimit 154, log 209); test.sh 151 lines.
 
 Fuel per request (the audit log's `fuel_used`, kio 0.1.20, of `--listen`'s 10M), with `init` keeping the schema's JSON (as shipped) and with it keeping the compiled `Schema` (kiolang P20 packed a pattern's states: link.schema.json's is 4.4 KB encoded, was 29 KB):
 

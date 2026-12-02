@@ -163,7 +163,7 @@ fn generated_slugs_are_valid(b: Bytes) {
 // What a request reaches, as server.kio grants it.
 struct Env { db: Db, hits: Kv, clock: Clock, key: Hmac, rng: Rng }
 
-fn call(e: Env, st: site::Startup, r: router::Request) -> router::Response { site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, r).res }
+fn call(e: Env, st: site::Startup, r: router::Request) -> router::Response { site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, r, "192.0.2.1").res }
 
 fn migrated(db: Db) { assert_eq(sqlmigrate::migrate(db, shortlinks::migrations()).unwrap(), [1]); }
 
@@ -278,6 +278,11 @@ fn callers_are_rate_limited(e: Env, conf: Dir) {
   let limited = call(e, st, req("GET", "/api/links/x", ""));
   assert_eq(err_of(limited), "429 too many requests; retry in 1 s");
   assert_eq(router::res_header(limited, "retry-after"), Some("1"));
+  // Another address has its own bucket; an IPv6 client is keyed by its /64.
+  let six = site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, req("GET", "/api/links/x", ""), "2001:db8::1").res;
+  assert_eq([six.status.to_str(), router::res_header(six, "x-ratelimit-remaining").unwrap_or("")], ["404", "9"]);
+  let same64 = site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, req("GET", "/api/links/x", ""), "2001:DB8:0:0:1::").res;
+  assert_eq(router::res_header(same64, "x-ratelimit-remaining"), Some("8"));
   // Redirects are not limited; a token holder has its own bucket.
   assert_eq(call(e, st, req("GET", "/x-y", "")).status, 404);
   let app = token(e.key, e.clock, s, "app", "client");
@@ -293,10 +298,10 @@ fn requests_are_logged_with_their_client(e: Env, conf: Dir) {
   migrated(e.db);
   let st = site::startup(conf).unwrap();
   let r = router::parse("GET", "/api/links/x?token=secret", ["x-request-id", "authorization"], ["t-1", "Bearer " + token(e.key, e.clock, st.s, "app", "client")], "".to_bytes());
-  let sv = site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, r);
+  let sv = site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, r, "192.0.2.1");
   assert_eq(site::access(r, sv), Some("level=warn msg=request request_id=t-1 client=app method=GET path=/api/links/x status=404"));
   let r2 = req("GET", "/nope", "");
-  let sv2 = site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, r2);
+  let sv2 = site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, r2, "192.0.2.1");
   assert_eq(router::res_header(sv2.res, "x-request-id").unwrap_or("").len(), 16);
   assert_eq(router::res_header(sv2.res, "x-content-type-options"), Some("nosniff"));
 }
@@ -304,7 +309,7 @@ fn requests_are_logged_with_their_client(e: Env, conf: Dir) {
 #[test]
 fn nothing_is_served_before_migrating(e: Env, conf: Dir) {
   let st = site::startup(conf).unwrap();
-  let r = site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, req("GET", "/abc", "")).res;
+  let r = site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, req("GET", "/abc", ""), "192.0.2.1").res;
   assert_eq(err_of(r), "503 the database schema is not this program's; run migrate.kio first");
   migrated(e.db);
   assert_eq(sqlmigrate::migrate(e.db, shortlinks::migrations()).unwrap(), []);

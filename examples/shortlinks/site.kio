@@ -49,7 +49,7 @@ fn caller(key: Hmac, clock: Clock, s: shortlinks::Settings, r: router::Request) 
   Ok(Some(Caller { sub: sub, admin: claims.get_str("role") == Some("admin") }))
 }
 
-// A token holder gets its own bucket; everyone without one shares one (Incoming has no client address).
+// A token holder gets its own bucket; everyone without one, one per client address.
 pub fn limit_for(s: shortlinks::Settings, c: Option<Caller>) -> ratelimit::Limit {
   match c {
     Some(_) => ratelimit::with_prefix(ratelimit::token_bucket(s.client_burst, s.client_per_s, 1000), "client:"),
@@ -57,10 +57,13 @@ pub fn limit_for(s: shortlinks::Settings, c: Option<Caller>) -> ratelimit::Limit
   }
 }
 
-fn bucket(c: Option<Caller>) -> Str { match c { Some(x) => x.sub, None => "-" } }
+fn who(c: Option<Caller>) -> Str { match c { Some(x) => x.sub, None => "-" } }
 
-fn limited(hits: Kv, clock: Clock, s: shortlinks::Settings, c: Option<Caller>) -> Result<Int, router::Response> {
-  match ratelimit::allow(hits, clock, limit_for(s, c), bucket(c)) {
+// The bucket's key: the token's `sub`, else `peer` (`req.peer()`; an IPv6 client by its /64).
+fn bucket(c: Option<Caller>, peer: Str) -> Str { match c { Some(x) => x.sub, None => ratelimit::peer_key(peer) } }
+
+fn limited(hits: Kv, clock: Clock, s: shortlinks::Settings, c: Option<Caller>, peer: Str) -> Result<Int, router::Response> {
+  match ratelimit::allow(hits, clock, limit_for(s, c), bucket(c, peer)) {
     Ok(d) => if d.ok { Ok(d.remaining) } else {
       let secs = ratelimit::retry_after_secs(d).to_str();
       Err(router::with_header(router::error(429, "too many requests; retry in " + secs + " s"), "retry-after", secs))
@@ -74,7 +77,8 @@ fn dberr(e: DbErr) -> router::Response { router::error(500, "database: " + e.to_
 // The response to `r`, with its request id and the caller it was served for (`-`: anonymous).
 pub struct Served { res: router::Response, client: Str }
 
-pub fn handle(db: Db, st: Startup, hits: Kv, clock: Clock, key: Hmac, rng: Rng, r: router::Request) -> Served {
+// `peer` is the client's address, `req.peer()`.
+pub fn handle(db: Db, st: Startup, hits: Kv, clock: Clock, key: Hmac, rng: Rng, r: router::Request, peer: Str) -> Served {
   let mw = router::after(router::before(router::stack(), router::max_body(MAX_BODY)), router::nosniff);
   let mut client = "-";
   let out = match router::run_before(mw, r) {
@@ -82,8 +86,8 @@ pub fn handle(db: Db, st: Startup, hits: Kv, clock: Clock, key: Hmac, rng: Rng, 
     Ok(r2) => match caller(key, clock, st.s, r2) {
       Err(x) => x,
       Ok(c) => {
-        client = bucket(c);
-        match serve(db, st, hits, clock, rng, c, r2) { Ok(x) => x, Err(x) => x }
+        client = who(c);
+        match serve(db, st, hits, clock, rng, c, r2, peer) { Ok(x) => x, Err(x) => x }
       }
     },
   };
@@ -91,14 +95,14 @@ pub fn handle(db: Db, st: Startup, hits: Kv, clock: Clock, key: Hmac, rng: Rng, 
   Served { res: router::with_header(router::run_after(mw, r, out), "x-request-id", id), client: client }
 }
 
-fn serve(db: Db, st: Startup, hits: Kv, clock: Clock, rng: Rng, c: Option<Caller>, r: router::Request) -> Result<router::Response, router::Response> {
+fn serve(db: Db, st: Startup, hits: Kv, clock: Clock, rng: Rng, c: Option<Caller>, r: router::Request, peer: Str) -> Result<router::Response, router::Response> {
   let m = router::route(routes(), r)?;
   if !shortlinks::ready(db) { return Err(router::error(503, "the database schema is not this program's; run migrate.kio first")); }
   let s = st.s;
   match m.action {
     Act::Go => go(db, clock, router::param(m, "slug")),
     _ => {
-      let remaining = limited(hits, clock, s, c)?;
+      let remaining = limited(hits, clock, s, c, peer)?;
       let out = match m.action {
         Act::Create => create(db, st, clock, rng, c, r),
         Act::Stats => stats(db, s, router::param(m, "slug")),
@@ -126,7 +130,7 @@ pub fn create(db: Db, st: Startup, clock: Clock, rng: Rng, c: Option<Caller>, r:
   let errs = jsonschema::validate(jsonschema::Schema { root: st.schema, nodes: [] }, body);
   if errs.len() > 0 { return Err(router::error(400, jsonschema::errors_text(errs))); }
   let target = shortlinks::link_url(s, body.get_str("url").unwrap_or("")).map_err(|e| router::error(400, e))?;
-  let base = shortlinks::Link { slug: "", url: target, hits: 0, created_ms: clock.now_ms(), created_by: bucket(c), last_hit_ms: 0 };
+  let base = shortlinks::Link { slug: "", url: target, hits: 0, created_ms: clock.now_ms(), created_by: who(c), last_hit_ms: 0 };
   let l = match body.get_str("slug") {
     Some(slug) => {
       if !shortlinks::valid_slug(slug) { return Err(router::error(400, "`slug` `" + slug + "` is reserved")); }

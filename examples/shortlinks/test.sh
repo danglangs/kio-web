@@ -1,8 +1,8 @@
 #!/bin/bash
 # shortlinks end to end: kio's checks and tests, the split of authority, then the server under
-# --listen: create, redirect, 404, bad and javascript: URLs refused, the anonymous rate limit,
-# admin delete with and without a token (tokens from token.kio, one also from Python's hmac), and a
-# restart that keeps the links. KIO=path/to/kio.
+# --listen: create, redirect, 404, bad and javascript: URLs refused, the anonymous rate limit per
+# address (from 127.0.0.1 and ::1), admin delete with and without a token (tokens from token.kio,
+# one also from Python's hmac), and a restart that keeps the links. KIO=path/to/kio.
 set -euo pipefail
 status=1
 KIO=${KIO:-kio}
@@ -23,7 +23,7 @@ jv='import json,sys; d=json.load(sys.stdin); print(d["value"] if d["ok"] else "E
 "$KIO" test suite.kio --grants tests.grants >/dev/null || { "$KIO" test suite.kio --grants tests.grants; exit 1; }
 # What each program may do: the server verifies tokens and never creates tables; token.kio signs.
 want "server authority" "$("$KIO" check server.kio --grants server.grants | grep '^main ' | sed 's/^main *: //')" \
-    "req body header_names header_values method target, res send, db exec exec_rows query, hits get swap, clock now_ms, key verify, rng bytes, out write"
+    "req body header_names header_values method peer target, res send, db exec exec_rows query, hits get swap, clock now_ms, key verify, rng bytes, out write"
 want "server init" "$("$KIO" check server.kio --grants server.grants | grep '^init ' | sed 's/^init *: //')" "conf read"
 want "token authority" "$("$KIO" check token.kio --grants token.grants --value sub=x --value role=admin | grep '^main ' | sed 's/^main *: //')" \
     "conf read, key sign, clock now_ms, sub get, role get"
@@ -35,7 +35,9 @@ want "server on :ro" "$("$KIO" check server.kio --grants server.grants --db db=x
 
 # ---- the server
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+# The server listens on [::] (dual-stack): reached from 127.0.0.1 and from ::1, two client addresses.
 base=http://127.0.0.1:$port
+base6=http://[::1]:$port
 mkdir "$store/conf"
 cp conf/link.schema.json "$store/conf/"
 sed -e "s|^base_url = .*|base_url = \"$base\"|" -e 's|^anon_burst = .*|anon_burst = 20|' conf/shortlinks.toml >"$store/conf/shortlinks.toml"
@@ -46,7 +48,7 @@ grep -v -e '^--dir ' -e '^--db ' -e '^--log ' -e '^--listen ' server.grants >"$s
 grep -v -e '^--dir ' token.grants >"$store/token.grants"
 start() {
     "$KIO" run server.kio --grants "$store/server.grants" --dir conf="$store/conf:ro" --db db="$db" --log out="$store/server.log" \
-        --audit "$store/audit.log" --listen 127.0.0.1:$port >/dev/null 2>>"$store/stderr" & server=$!
+        --audit "$store/audit.log" --listen "[::]:$port" >/dev/null 2>>"$store/stderr" & server=$!
     for i in $(seq 50); do curl -s -o /dev/null "$base/api/links/x" -H 'authorization: Bearer x' && return; sleep 0.2; done
     echo "server did not start"; cat "$store/stderr"; exit 1
 }
@@ -124,10 +126,12 @@ EOF
 )
 want "python token" "$(post '{"url": "http://py.example/"}' -H "authorization: Bearer $pytok" | js 'd["created_by"]')" py
 
-# The anonymous bucket (20 here) runs out: 429 with retry-after; a token holder is unaffected.
+# 127.0.0.1's anonymous bucket (20 here) runs out: 429 with retry-after; ::1 has its own, and a
+# token holder is unaffected.
 codes=$(for i in $(seq 22); do curl -s -o /dev/null -w '%{http_code} ' $base/api/links/$slug; done)
 has "anon 429" "$codes" "429"
 has "retry-after" "$(curl -s -o /dev/null -D - $base/api/links/$slug | tr -d '\r')" "retry-after: "
+want "other peer" "$(curl -s -o /dev/null -w '%{http_code}' $base6/api/links/$slug)" 200
 want "client unaffected" "$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $client" $base/api/links/$slug)" 200
 want "redirects unaffected" "$(curl -s -o /dev/null -w '%{http_code}' $base/$slug)" 301
 
