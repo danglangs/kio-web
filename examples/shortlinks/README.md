@@ -115,4 +115,16 @@ $ curl -s -X POST -H 'content-type: application/json' -d '{"url":"https://exampl
 
 Code lines (no blanks or comments): shortlinks.kio 105, site.kio 128, the three mains 26, so **259** of app; tests.kio 261; the nine libraries loaded, 3,274 (config 654, sqlmigrate 152, url 387, encoding 186, jsonschema 1,187, router 280, jwt 94, ratelimit 125, log 209); test.sh 147 lines.
 
-Fuel per request (the audit log's `fuel_used`, kio 0.1.20, of `--listen`'s 10M): redirect 254 K, stats 275 K (326 K with a token: `verify` about 50 K), 404 249 K, delete with an admin's token 309 K, create 295 K (generated slug) to 322 K (chosen), a refused `javascript:` 268 K. `init` (TOML, the schema's `compile`) 1.4 M once. `init` keeps the compiled `Schema` since kiolang P20 packed a pattern's states (link.schema.json's is 4.4 KB encoded, was 29 KB): every request decodes it, about 74 K, and a create no longer rebuilds the `pattern`'s NFA in `validate`, about 250 K. Keeping the schema's JSON instead, as before P20: redirect 180 K, 404 175 K, stats 202 K, create 548 K to 574 K (510 K to 538 K with the jsonschema before P20). kiolang libs/FRICTION.md 168.
+Fuel per request (the audit log's `fuel_used`, kio 0.1.20, of `--listen`'s 10M), with `init` keeping the schema's JSON (as shipped) and with it keeping the compiled `Schema` (kiolang P20 packed a pattern's states: link.schema.json's is 4.4 KB encoded, was 29 KB):
+
+| request | JSON in `init` (shipped) | compiled `Schema` in `init` |
+|---|---|---|
+| redirect | 180 K | 254 K |
+| 404 | 175 K | 249 K |
+| stats (with a token: `verify` about 50 K) | 202 K (252 K) | 275 K (326 K) |
+| delete, an admin's token | 235 K | 309 K |
+| create, generated slug to chosen | 548 K to 574 K | 295 K to 322 K |
+| a refused `javascript:` | 521 K | 268 K |
+| `init` (TOML, the schema's `compile`), once | 1.1 M | 1.4 M |
+
+Every request decodes `init`'s value, so the compiled `Schema` costs each one about 74 K and saves a create about 253 K (`validate` compiling the JSON, mostly the `pattern`'s NFA). A shortener serves far more redirects than creates, so it keeps the JSON; an app that validates on most requests would keep the compiled `Schema`. kiolang libs/FRICTION.md 168.

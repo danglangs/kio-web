@@ -18,11 +18,13 @@ pub fn routes() -> List<router::Route<Act>> {
 
 pub const MAX_BODY: Int = 4096;
 
-// What server.kio's `init` works out once: the settings and the body's compiled schema.
-pub struct Startup { s: shortlinks::Settings, schema: jsonschema::Schema }
+// What server.kio's `init` works out once: the settings and the body's schema, checked by
+// `compile` there. Only its JSON is kept: a compiled `Schema` as `init`'s value costs every request
+// about 74 K fuel to decode, and saves only a create the ~250 K of compiling it (README, Size and cost).
+pub struct Startup { s: shortlinks::Settings, schema: Json }
 
 pub fn startup(conf: Dir) -> Result<Startup, Str> {
-  Ok(Startup { s: shortlinks::load(conf)?, schema: shortlinks::load_schema(conf)? })
+  Ok(Startup { s: shortlinks::load(conf)?, schema: shortlinks::load_schema(conf)?.root })
 }
 
 // Who is calling: a verified token's `sub` and whether its `role` is `admin`; `None` without a token.
@@ -121,7 +123,7 @@ fn go(db: Db, clock: Clock, slug: Str) -> Result<router::Response, router::Respo
 pub fn create(db: Db, st: Startup, clock: Clock, rng: Rng, c: Option<Caller>, r: router::Request) -> Result<router::Response, router::Response> {
   let s = st.s;
   let body = router::json_body(r)?;
-  let errs = jsonschema::validate(st.schema, body);
+  let errs = jsonschema::validate(jsonschema::Schema { root: st.schema, nodes: [] }, body);
   if errs.len() > 0 { return Err(router::error(400, jsonschema::errors_text(errs))); }
   let target = shortlinks::link_url(s, body.get_str("url").unwrap_or("")).map_err(|e| router::error(400, e))?;
   let base = shortlinks::Link { slug: "", url: target, hits: 0, created_ms: clock.now_ms(), created_by: bucket(c), last_hit_ms: 0 };
