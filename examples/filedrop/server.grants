@@ -10,6 +10,6 @@
 --rng rng
 --log out=server.log
 --listen 127.0.0.1:8080
-# An upload is hashed (Bytes.sha256, about 130 fuel a byte): files.max_total (320 KB) needs about
-# 45 M; the default 10 M a request holds about 70 KB (kiolang libs/FRICTION.md, LIB45 rows).
---fuel 60000000
+# An upload is hashed (Bytes.sha256, about 82 fuel a byte since kiolang P22): files.max_total
+# (320 KB) needs 28.6 M, so 35 M leaves about 20%; the default 10 M a request holds about 110 KB.
+--fuel 35000000

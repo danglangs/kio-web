@@ -2,7 +2,7 @@
 [files]
 max_bytes = 262144        # one file at most 256 KB (a request body is at most 1 MB under --listen)
 max_files = 8             # files in one upload
-max_total = 327680        # bytes of all files in one upload: hashing costs about 130 fuel a byte (server.grants)
+max_total = 327680        # bytes of all files in one upload: hashing costs about 82 fuel a byte (server.grants)
 # Types a download is served as; any other is stored and served as application/octet-stream.
 types = ["text/plain", "text/csv", "application/json", "application/pdf", "image/png", "image/jpeg", "image/gif"]
 
@@ -14,7 +14,7 @@ issuer = "filedrop"
 audience = "filedrop-login"
 
 [limits]
-# Requests per logged-in owner, and for every caller without a session together (logins).
+# Requests per logged-in owner, and per client address without a session (logins).
 user_burst = 60
 user_per_s = 10
 anon_burst = 10

@@ -21,15 +21,11 @@ fn int_in(d: config::Doc, path: Str, default: Int, lo: Int, hi: Int) -> Result<I
 
 // A list of `type/subtype` strings, lowercase, without parameters.
 fn types(d: config::Doc, path: Str) -> Result<List<Str>, config::ConfigErr> {
-  let Some(j) = config::get(d.json, path) else { return Ok([]); };
-  let Some(xs) = j.as_list() else { return Err(bad(d, path, "must be an array of strings")); };
-  let mut out: List<Str> = [];
-  for x in xs {
-    let Some(t) = x.as_str() else { return Err(bad(d, path, "must be an array of strings")); };
+  let ts = config::doc_str_list_opt(d, path)?.unwrap_or([]);
+  for t in ts {
     if !valid_type(t) { return Err(bad(d, path, "has `" + t + "`: write a lowercase `type/subtype` without parameters")); }
-    out.push(t);
   }
-  Ok(out)
+  Ok(ts)
 }
 
 fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {

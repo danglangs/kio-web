@@ -1,7 +1,7 @@
 // The HTTP side (server.kio under --listen): libs/router routes; a login token is checked by
 // libs/jwt against the `login` key (verify only) and turns into a `__Host-session` cookie signed
 // by libs/cookie with the `session` key; uploads are parsed by libs/multipart and stored under
-// their hash; libs/ratelimit limits each owner (and all callers without a session together); every
+// their hash; libs/ratelimit limits each owner (and callers without a session per address); every
 // response gets an access line through libs/log. Roots that declare `mod site;` also declare
 // `mod filedrop; mod router; mod jwt; mod cookie; mod multipart; mod ratelimit; mod log;`.
 mod filedrop;
@@ -29,25 +29,21 @@ pub struct Env { db: Db, files: Dir, hits: Kv, clock: Clock, session: Hmac, logi
 
 // ---- sessions ----
 
-// The Set-Cookie value of a session for `owner`: `owner~expiry_s`, signed, HttpOnly, Secure,
-// SameSite=Lax, expiring with it.
+// The Set-Cookie value of a session for `owner`: signed by `cookie::sign_until` with its expiry
+// inside, HttpOnly, Secure, SameSite=Lax, expiring with it.
 pub fn session_cookie(session: Hmac, now_ms: Int, s: filedrop::Settings, owner: Str) -> Result<Str, Str> {
-  let value = owner.url_encode() + "~" + (now_ms / 1000 + s.ttl_s).to_str();
-  let signed = cookie::sign(session, SESSION, value).map_err(cookie::err_text)?;
+  let signed = cookie::sign_until(session, SESSION, owner.url_encode(), now_ms + s.ttl_s * 1000).map_err(cookie::err_text)?;
   cookie::set(SESSION, signed, cookie::Attrs { max_age: Some(s.ttl_s), ..cookie::attrs() }).map_err(cookie::err_text)
 }
 
 fn refused(why: Str) -> router::Response { router::error(401, why) }
 
 // The owner of the request's session; `None` without a session cookie. A cookie that does not
-// verify, or has expired, is refused: never read as no session.
+// verify, or has expired, is refused: never read as no session. `verify_at` does not say which.
 pub fn session_owner(session: Hmac, now_ms: Int, r: router::Request) -> Result<Option<Str>, router::Response> {
   let Some(signed) = cookie::get(cookie::parse(router::header(r, "cookie").unwrap_or("")), SESSION) else { return Ok(None); };
-  let Some(value) = cookie::verify(session, SESSION, signed) else { return Err(refused("session refused: bad signature; log in again")); };
-  let Some(tilde) = value.rfind("~") else { return Err(refused("session refused: malformed")); };
-  let Some(owner) = value.slice(0, tilde).url_decode() else { return Err(refused("session refused: malformed")); };
-  let exp = value.slice(tilde + 1, value.len()).parse_int().unwrap_or(0);
-  if now_ms / 1000 >= exp { return Err(refused("session expired; log in again")); }
+  let Some(value) = cookie::verify_at(session, SESSION, signed, now_ms) else { return Err(refused("session refused: bad signature or expired; log in again")); };
+  let Some(owner) = value.url_decode() else { return Err(refused("session refused: malformed")); };
   Ok(Some(owner))
 }
 
@@ -83,8 +79,11 @@ pub fn limit_for(s: filedrop::Settings, owner: Option<Str>) -> ratelimit::Limit 
 
 fn who(owner: Option<Str>) -> Str { owner.unwrap_or("-") }
 
-fn limited(hits: Kv, clock: Clock, s: filedrop::Settings, owner: Option<Str>) -> Result<Int, router::Response> {
-  match ratelimit::allow(hits, clock, limit_for(s, owner), who(owner)) {
+// An owner's bucket is its own; callers without a session share one per address (`peer`, from
+// `req.peer()`; an IPv6 client by its /64).
+fn limited(hits: Kv, clock: Clock, s: filedrop::Settings, owner: Option<Str>, peer: Str) -> Result<Int, router::Response> {
+  let key = match owner { Some(o) => o, None => ratelimit::peer_key(peer) };
+  match ratelimit::allow(hits, clock, limit_for(s, owner), key) {
     Ok(d) => if d.ok { Ok(d.remaining) } else {
       let secs = ratelimit::retry_after_secs(d).to_str();
       Err(router::with_header(router::error(429, "too many requests; retry in " + secs + " s"), "retry-after", secs))
@@ -100,7 +99,8 @@ fn dberr(e: DbErr) -> router::Response { router::error(500, "database: " + e.to_
 // The response to `r` and the owner it was served for (`-`: no session).
 pub struct Served { res: router::Response, client: Str }
 
-pub fn handle(env: Env, s: filedrop::Settings, r: router::Request) -> Served {
+// `peer` is the client's address, `req.peer()`.
+pub fn handle(env: Env, s: filedrop::Settings, r: router::Request, peer: Str) -> Served {
   let mw = router::after(router::before(router::stack(), router::max_body(MAX_BODY)), router::nosniff);
   let mut client = "-";
   let out = match router::run_before(mw, r) {
@@ -108,7 +108,7 @@ pub fn handle(env: Env, s: filedrop::Settings, r: router::Request) -> Served {
     Ok(r2) => {
       let owner = session_owner(env.session, env.clock.now_ms(), r2);
       if let Ok(o) = owner { client = who(o); }
-      match serve(env, s, owner, r2) { Ok(x) => x, Err(x) => x }
+      match serve(env, s, owner, r2, peer) { Ok(x) => x, Err(x) => x }
     }
   };
   let id = log::request_id(r, env.rng);
@@ -117,12 +117,12 @@ pub fn handle(env: Env, s: filedrop::Settings, r: router::Request) -> Served {
 
 // `owner` is what the session cookie says. Logging in and out ignore a bad cookie (an expired session
 // must be able to log in again); every other route refuses it.
-fn serve(env: Env, s: filedrop::Settings, owner: Result<Option<Str>, router::Response>, r: router::Request) -> Result<router::Response, router::Response> {
+fn serve(env: Env, s: filedrop::Settings, owner: Result<Option<Str>, router::Response>, r: router::Request, peer: Str) -> Result<router::Response, router::Response> {
   let m = router::route(routes(), r)?;
   if !filedrop::ready(env.db) { return Err(router::error(503, "the database schema is not this program's; run migrate.kio first")); }
   let open = match m.action { Act::Login => true, Act::Logout => true, _ => false };
   let caller = if open { match owner { Ok(o) => o, Err(_) => None } } else { owner? };
-  let remaining = limited(env.hits, env.clock, s, caller)?;
+  let remaining = limited(env.hits, env.clock, s, caller, peer)?;
   let out = match m.action {
     Act::Login => login(env.login, env.session, env.clock, s, r),
     Act::Logout => logout(),

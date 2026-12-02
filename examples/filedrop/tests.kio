@@ -30,7 +30,8 @@ fn the_shipped_settings_load(conf: Dir) {
 fn bad_settings_name_the_key_and_line() {
   assert_eq(filedrop::settings(toml("")).unwrap().types, []);
   assert_eq(settings_err(toml("[files]\nmax_bytes = 0\n")), "filedrop.toml: line 5, column 13: `files.max_bytes` must be 1 to 1000000");
-  assert_eq(settings_err(toml("[files]\ntypes = \"text/plain\"\n")), "filedrop.toml: line 5, column 9: `files.types` must be an array of strings");
+  assert_eq(settings_err(toml("[files]\ntypes = \"text/plain\"\n")), "filedrop.toml: line 5, column 9: `files.types` must be an array of strings, found a string");
+  assert_eq(settings_err(toml("[files]\ntypes = [\"text/plain\", 3]\n")), "filedrop.toml: line 5, column 24: `files.types.1` must be a string, found an integer");
   assert_eq(settings_err(toml("[files]\ntypes = [\"Text/HTML; charset=utf-8\"]\n")),
     "filedrop.toml: line 5, column 9: `files.types` has `Text/HTML; charset=utf-8`: write a lowercase `type/subtype` without parameters");
   assert_eq(settings_err("[files]\nmax_files = 3\n"), "filedrop.toml: line 1, column 1: missing key `auth.issuer`");
@@ -126,7 +127,10 @@ fn req(method: Str, target: Str, names: List<Str>, values: List<Str>, body: Byte
   router::parse(method, target, names, values, body)
 }
 
-fn call(env: site::Env, r: router::Request) -> router::Response { site::handle(env, settings(), r).res }
+fn call(env: site::Env, r: router::Request) -> router::Response { call_from(env, r, "192.0.2.1") }
+
+// `r` from the client address `peer`.
+fn call_from(env: site::Env, r: router::Request, peer: Str) -> router::Response { site::handle(env, settings(), r, peer).res }
 
 fn body(res: router::Response) -> Str { res.body.to_str() }
 
@@ -159,7 +163,7 @@ fn login_sets_a_signed_host_cookie(env: site::Env) {
   assert_eq(res.status, 200);
   assert_eq(body(res), "{\"owner\":\"alice\",\"expires\":\"2026-01-01T08:00:00.000Z\"}");
   let set = router::res_header(res, "set-cookie").unwrap();
-  assert(set.starts_with("__Host-session=alice~1767254400."), set);
+  assert(set.starts_with("__Host-session=alice~1767254400000."), set);
   assert(set.ends_with("; Path=/; Max-Age=28800; Secure; HttpOnly; SameSite=Lax"), set);
   // The cookie names its owner on the next request.
   let c = set.split(";")[0];
@@ -190,11 +194,15 @@ fn files_need_a_good_session(env: site::Env) {
   assert_eq(get(env, c, "/files").status, 200);
   // Any one changed byte, another owner's name, or a value signed for another cookie is refused.
   let forged = c.replace("alice~", "bob~");
-  assert_eq(body(get(env, forged, "/files")), "{\"error\":\"session refused: bad signature; log in again\"}");
-  let other = "__Host-session=" + cookie::sign(env.session, "theme", "alice~9999999999").unwrap();
+  assert_eq(body(get(env, forged, "/files")), "{\"error\":\"session refused: bad signature or expired; log in again\"}");
+  let other = "__Host-session=" + cookie::sign_until(env.session, "theme", "alice", 9999999999000).unwrap();
   assert_eq(get(env, other, "/files").status, 401);
-  // Expired: at its expiry second.
-  assert_eq(site::session_owner(env.session, 1767254400000, req("GET", "/", ["cookie"], [c], "".to_bytes())), Err(router::error(401, "session expired; log in again")));
+  // A value from plain `sign` (the cookie before sign_until) does not verify.
+  let old = "__Host-session=" + cookie::sign(env.session, site::SESSION, "alice~9999999999").unwrap();
+  assert_eq(get(env, old, "/files").status, 401);
+  // Expired, at its expiry: the same refusal as a forged cookie (`verify_at` does not tell them apart).
+  assert_eq(site::session_owner(env.session, 1767254399999, req("GET", "/", ["cookie"], [c], "".to_bytes())), Ok(Some("alice")));
+  assert_eq(site::session_owner(env.session, 1767254400000, req("GET", "/", ["cookie"], [c], "".to_bytes())), Err(router::error(401, "session refused: bad signature or expired; log in again")));
   // An expired or forged cookie does not stop a login.
   let again = call(env, req("POST", "/login", ["cookie", "authorization"], [forged, "Bearer " + token(env, "alice")], "".to_bytes()));
   assert_eq(again.status, 200);
@@ -276,14 +284,19 @@ fn the_unmigrated_database_is_refused(env: site::Env) {
 #[test]
 fn callers_are_rate_limited(env: site::Env) {
   migrated(env);
-  // Without a session, everyone shares the anonymous bucket (10, then 1 a second).
+  // Without a session, callers share a bucket per address (10, then 1 a second).
   let mut codes: List<Int> = [];
   for _ in 0..11 { codes.push(call(env, req("POST", "/login", [], [], "".to_bytes())).status); }
   assert_eq(codes[9], 401);
   let last = call(env, req("POST", "/login", [], [], "".to_bytes()));
   assert_eq([last.status.to_str(), router::res_header(last, "retry-after").unwrap_or("")], ["429", "1"]);
+  // Another address has its own; an IPv6 client is keyed by its /64.
+  let six = call_from(env, req("POST", "/login", [], [], "".to_bytes()), "2001:db8::1");
+  assert_eq([six.status.to_str(), router::res_header(six, "x-ratelimit-remaining").unwrap_or("")], ["401", "9"]);
+  let same64 = call_from(env, req("POST", "/login", [], [], "".to_bytes()), "2001:db8:0:0:ffff::2");
+  assert_eq(router::res_header(same64, "x-ratelimit-remaining"), Some("8"));
   // An owner has a bucket of their own.
-  let c = "__Host-session=" + cookie::sign(env.session, site::SESSION, "alice~1767254400").unwrap();
+  let c = "__Host-session=" + cookie::sign_until(env.session, site::SESSION, "alice", 1767254400000).unwrap();
   let res = get(env, c, "/files");
   assert_eq([res.status.to_str(), router::res_header(res, "x-ratelimit-remaining").unwrap_or("")], ["200", "59"]);
 }
@@ -291,9 +304,9 @@ fn callers_are_rate_limited(env: site::Env) {
 #[test]
 fn access_lines_name_the_owner(env: site::Env) {
   migrated(env);
-  let c = "__Host-session=" + cookie::sign(env.session, site::SESSION, "alice~1767254400").unwrap();
+  let c = "__Host-session=" + cookie::sign_until(env.session, site::SESSION, "alice", 1767254400000).unwrap();
   let r = req("GET", "/files?secret=1", ["cookie", "x-request-id"], [c, "t-1"], "".to_bytes());
-  let line = site::access(r, site::handle(env, settings(), r)).unwrap();
+  let line = site::access(r, site::handle(env, settings(), r, "192.0.2.1")).unwrap();
   assert_eq(line, "level=info msg=request request_id=t-1 client=alice method=GET path=/files status=200");
 }
 
@@ -302,7 +315,7 @@ fn access_lines_name_the_owner(env: site::Env) {
 fn any_upload_downloads_exactly(env: site::Env, sent: Str, data: Bytes) {
   assume(data.find(("--" + B).to_bytes()).is_none());
   migrated(env);
-  let c = "__Host-session=" + cookie::sign(env.session, site::SESSION, "p~1767254400").unwrap();
+  let c = "__Host-session=" + cookie::sign_until(env.session, site::SESSION, "p", 1767254400000).unwrap();
   let name = sent.replace("\r", "").replace("\n", "").replace("\0", "");
   let up = post(env, c, [file(name, "text/plain", data)]);
   if data.len() == 0 && name == "" { assert_eq(up.status, 400); return; }
@@ -316,7 +329,7 @@ fn any_upload_downloads_exactly(env: site::Env, sent: Str, data: Bytes) {
 #[test]
 fn any_body_gets_an_answer(env: site::Env, junk: Bytes, at: Int, to: Int) {
   migrated(env);
-  let c = "__Host-session=" + cookie::sign(env.session, site::SESSION, "p~1767254400").unwrap();
+  let c = "__Host-session=" + cookie::sign_until(env.session, site::SESSION, "p", 1767254400000).unwrap();
   let ct = "multipart/form-data; boundary=\"" + B + "\"";
   let r = call(env, req("POST", "/files", ["cookie", "content-type"], [c, ct], junk));
   assert(r.status == 400 || r.status == 201, "status " + r.status.to_str());
