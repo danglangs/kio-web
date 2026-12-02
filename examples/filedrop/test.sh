@@ -1,9 +1,10 @@
 #!/bin/bash
 # filedrop end to end: kio's checks and tests, the split of authority, then the server under
-# --listen: login and the cookie round trip (its MAC checked by openssl, independently of kio),
-# upload text and binary, list, download byte-exact, delete, a forged cookie refused, a file over
-# the limit refused, a path-like filename stored under its hash, the anonymous rate limit per
-# address (from 127.0.0.1 and ::1), and a restart that keeps the files. No Python. KIO=path/to/kio.
+# --listen: login and the session cookie round trip (the cookie a random id, the store keyed by its
+# hash, checked by openssl independently of kio), upload text and binary, list, download byte-exact,
+# delete, unknown ids refused, a file over the limit refused, a path-like filename stored under its
+# hash, the anonymous rate limit per address (from 127.0.0.1 and ::1), a restart that keeps the
+# files and the session, and logout ending it (its copied cookie refused). No Python. KIO=path/to/kio.
 set -euo pipefail
 status=1
 KIO=${KIO:-kio}
@@ -23,15 +24,13 @@ mac() { printf '%s' "$2" | openssl dgst -sha256 -hmac "$(head -1 "$1")" -binary 
 "$KIO" check token.kio --grants token.grants --value sub=x >/dev/null
 "$KIO" check migrate.kio >/dev/null
 "$KIO" test suite.kio --grants tests.grants >/dev/null || { "$KIO" test suite.kio --grants tests.grants; exit 1; }
-# What each program may do: the server signs cookies but only verifies login tokens; token.kio signs them.
+# What each program may do: the server only verifies login tokens (token.kio signs them) and signs nothing.
 want "server authority" "$("$KIO" check server.kio --grants server.grants | grep '^main ' | sed 's/^main *: //')" \
-    "req body header_names header_values method peer target, res send, db exec_rows query, files read remove write, hits get swap, clock now_ms, session sign verify, login verify, rng bytes, out write"
+    "req body header_names header_values method peer target, res send, db exec_rows query, files read remove write, hits get swap, sessions delete get swap, clock now_ms, login verify, rng bytes, out write"
 want "server init" "$("$KIO" check server.kio --grants server.grants | grep '^init ' | sed 's/^init *: //')" "conf read"
 want "token authority" "$("$KIO" check token.kio --grants token.grants --value sub=x | grep '^main ' | sed 's/^main *: //')" \
     "conf read, login sign, clock now_ms, sub get"
 want "migrate authority" "$("$KIO" check migrate.kio | grep '^main ' | sed 's/^main *: //')" "db query transaction"
-want "server login on sign" "$("$KIO" check server.kio --grants server.grants --hmac session=env:S:verify 2>&1 | head -1)" \
-    'kio: `session` is granted `:verify` but the program can sign with it'
 want "token on :verify" "$("$KIO" check token.kio --grants token.grants --value sub=x --hmac login=env:K:verify 2>&1 | head -1)" \
     'kio: `login` is granted `:verify` but the program can sign with it'
 want "server on :ro files" "$("$KIO" check server.kio --grants server.grants --dir files=store:ro 2>&1 | head -1)" \
@@ -41,15 +40,15 @@ want "server on :ro files" "$("$KIO" check server.kio --grants server.grants --d
 mkdir "$store/conf" "$store/files"
 sed -e 's|^max_bytes = .*|max_bytes = 65536|' -e 's|^anon_burst = .*|anon_burst = 30|' conf/filedrop.toml >"$store/conf/filedrop.toml"
 db=$store/filedrop.db
-printf 'filedrop-e2e-session-%s\n' "$$" >"$store/session.key"
+printf 'filedrop-e2e-other-%s\n' "$$" >"$store/other.key"
 printf 'filedrop-e2e-login-%s\n' "$$" >"$store/login.key"
-export FILEDROP_SESSION_KEY=$(head -1 "$store/session.key") FILEDROP_LOGIN_KEY=$(head -1 "$store/login.key")
-grep -v -e '^--dir ' -e '^--db ' -e '^--log ' -e '^--listen ' server.grants >"$store/server.grants"
+export FILEDROP_LOGIN_KEY=$(head -1 "$store/login.key")
+grep -v -e '^--dir ' -e '^--db ' -e '^--kv sessions=' -e '^--log ' -e '^--listen ' server.grants >"$store/server.grants"
 grep -v -e '^--dir ' token.grants >"$store/token.grants"
 base=
 start() {
     "$KIO" run server.kio --grants "$store/server.grants" --dir conf="$store/conf:ro" --dir files="$store/files" --db db="$db" \
-        --log out="$store/server.log" --audit "$store/audit.log" --listen '[::]:0' >"$store/server.out" 2>&1 & server=$!
+        --kv sessions="$store/sessions.kv" --log out="$store/server.log" --audit "$store/audit.log" --listen '[::]:0' >"$store/server.out" 2>&1 & server=$!
     for i in $(seq 50); do
         port=$(sed -n 's/^listening on .*:\([0-9]*\)$/\1/p' "$store/server.out")
         # Dual-stack: the same server from 127.0.0.1 and from ::1, two client addresses.
@@ -67,39 +66,36 @@ want "unmigrated" "$(curl -s -w ' %{http_code}' -X POST $base/login)" '{"error":
 want "migrate" "$("$KIO" run migrate.kio --db db="$db" 2>>"$store/stderr")" 'applied 1'
 want "migrate again" "$("$KIO" run migrate.kio --db db="$db" 2>>"$store/stderr")" 'up to date'
 
-# Login: a token from token.kio (its MAC checked by openssl) becomes a signed __Host- cookie.
+# Login: a token from token.kio (its MAC checked by openssl) becomes a server-side session.
 tok=$(token alice)
 IFS=. read -r th tp ts <<<"$tok"
 want "token mac" "$(mac "$store/login.key" "$th.$tp")" "$ts"
 want "no token" "$(curl -s -w ' %{http_code}' -X POST $base/login)" '{"error":"log in with a bearer token from token.kio"} 401'
-want "forged token" "$(code -X POST -H "authorization: Bearer $th.$tp.$(mac "$store/session.key" "$th.$tp")" $base/login)" 401
+want "forged token" "$(code -X POST -H "authorization: Bearer $th.$tp.$(mac "$store/other.key" "$th.$tp")" $base/login)" 401
 heads=$(curl -s -D - -o "$store/login.json" -X POST -H "authorization: Bearer $tok" $base/login | tr -d '\r')
 has "login 200" "$heads" "HTTP/1.1 200"
 has "login body" "$(cat "$store/login.json")" '{"owner":"alice","expires":"'
 set_cookie=$(echo "$heads" | sed -n 's/^set-cookie: //p')
-has "host cookie" "$set_cookie" "; Path=/; Max-Age=28800; Secure; HttpOnly; SameSite=Lax"
 cookie=${set_cookie%%;*}
-value=${cookie#__Host-session=}
-# cookie::sign_until's format: `owner~expiry_ms.mac`, the MAC over `__Host-session@expiry_ms=owner`.
-expiry=${value%.*}; expiry=${expiry#alice~}
-want "cookie mac" "$(mac "$store/session.key" "__Host-session@$expiry=alice")" "${value##*.}"
+id=${cookie#__Host-session=}
+# The cookie is the session id alone: 22 characters of base64url (16 random bytes), no Max-Age.
+want "host cookie" "${set_cookie#*;}" " Path=/; Secure; HttpOnly; SameSite=Lax"
+want "cookie is an id" "$(printf '%s' "$id" | grep -cE '^[A-Za-z0-9_-]{22}$')" 1
 want "cookie round trip" "$(curl -s -H "cookie: theme=dark; $cookie" $base/files)" '{"files":[]}'
+# The store's key is the id's SHA-256 (openssl's), so the audit log, which records keys, holds no id.
+has "key is the hash" "$(cat "$store/audit.log")" "\"session:$(printf '%s' "$id" | openssl dgst -sha256 -r | cut -c1-64)\""
+want "no id in audit" "$(grep -c -- "$id" "$store/audit.log" || true)" 0
 
-# Forged cookies: another owner's name, a MAC under another key, none at all.
-bob="bob~$expiry"
-want "forged owner" "$(curl -s -w ' %{http_code}' -H "cookie: __Host-session=$bob.${value##*.}" $base/files)" \
-    '{"error":"session refused: bad signature or expired; log in again"} 401'
-want "forged key" "$(code -H "cookie: __Host-session=$bob.$(mac "$store/login.key" "__Host-session@$expiry=bob")" $base/files)" 401
-# Expired (signed by openssl with the session key, expiry 1970): the same message as forged.
-want "expired" "$(curl -s -w ' %{http_code}' -H "cookie: __Host-session=bob~1000.$(mac "$store/session.key" "__Host-session@1000=bob")" $base/files)" \
-    '{"error":"session refused: bad signature or expired; log in again"} 401'
-# A cookie in the format before sign_until (`owner~expiry_s`, plain `sign`) is refused.
-want "old format" "$(code -H "cookie: __Host-session=$bob.$(mac "$store/session.key" "__Host-session=$bob")" $base/files)" 401
+# Refused: an id the store does not hold (random, as kio makes one), a cookie that is not an id, and
+# the signed cookie before LIB48 (`owner~expiry_ms.mac`); one message.
+refused='{"error":"session refused: unknown or expired; log in again"} 401'
+unknown=$(openssl rand 16 | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+want "unknown id" "$(curl -s -w ' %{http_code}' -H "cookie: __Host-session=$unknown" $base/files)" "$refused"
+want "not an id" "$(curl -s -w ' %{http_code}' -H "cookie: __Host-session=${id}x" $base/files)" "$refused"
+want "old format" "$(curl -s -w ' %{http_code}' -H "cookie: __Host-session=alice~1796245200000.$(mac "$store/other.key" "__Host-session@1796245200000=alice")" $base/files)" "$refused"
 want "no cookie" "$(curl -s -w ' %{http_code}' $base/files)" '{"error":"no session; POST /login with a bearer token first"} 401'
-# A cookie signed with the session key by openssl is accepted: the format is the documented one.
-want "openssl cookie" "$(code -H "cookie: __Host-session=$bob.$(mac "$store/session.key" "__Host-session@$expiry=bob")" $base/files)" 200
-# A forged cookie does not stop a login.
-want "login over forged" "$(code -X POST -H "cookie: __Host-session=$bob.x" -H "authorization: Bearer $tok" $base/login)" 200
+# A refused cookie does not stop a login.
+want "login over unknown" "$(code -X POST -H "cookie: __Host-session=$unknown" -H "authorization: Bearer $tok" $base/login)" 200
 
 # Upload a text file and a binary one (NUL, CR LF and `--` inside, and random bytes).
 printf 'hello, filedrop\n' >"$store/notes.txt"
@@ -152,9 +148,6 @@ want "deleted" "$(code -H "cookie: $cookie" $base/files/2)" 404
 [ ! -e "$store/files/$png_hash.png" ]; n=$((n + 1))
 want "delete again" "$(code -X DELETE -H "cookie: $cookie" $base/files/2)" 404
 
-# Logout clears the cookie.
-has "logout" "$(curl -s -D - -o /dev/null -X POST $base/logout | tr -d '\r')" "set-cookie: __Host-session=; Path=/; Max-Age=0;"
-
 # Without a session callers share a bucket per address (30 here): 127.0.0.1's runs out, ::1's
 # does not (the audit log names each request's peer); an owner is unaffected.
 codes=$(for i in $(seq 32); do code $base/files; echo -n ' '; done)
@@ -171,10 +164,15 @@ has "access log" "$(cat "$store/server.log")" "level=info msg=request request_id
 has "access 401" "$(cat "$store/server.log")" "level=warn msg=request request_id="
 want "no query logged" "$(grep -c 'token=secret' "$store/server.log" || true)" 0
 
-# Restart: the entries and files stay; the session cookie still works (same key).
+# Restart: the entries, the files and the session (sessions.kv) stay.
 stop
 start
 want "restart keeps" "$(curl -s -H "cookie: $cookie" $base/files/1)" "hello, filedrop"
+
+# Logout deletes the session and clears the cookie; the old cookie, reused, is refused.
+has "logout" "$(curl -s -D - -o /dev/null -X POST -H "cookie: $cookie" $base/logout | tr -d '\r')" "set-cookie: __Host-session=; Path=/; Max-Age=0;"
+want "cookie after logout" "$(curl -s -w ' %{http_code}' -H "cookie: $cookie" $base/files/1)" "$refused"
+want "logout without a session" "$(code -X POST $base/logout)" 204
 stop
 echo "ok: $n checks"
 status=0

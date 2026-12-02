@@ -1,11 +1,12 @@
-# server.kio: FILEDROP_SESSION_KEY=... FILEDROP_LOGIN_KEY=... kio run server.kio --grants server.grants
-# `session` signs and checks cookies; `login` only checks tokens: the server cannot mint one (token.kio does).
+# server.kio: FILEDROP_LOGIN_KEY=... kio run server.kio --grants server.grants
+# `login` only checks tokens: the server cannot mint one (token.kio does). Sessions live in their own
+# store, kept across restarts; the rate limits' is per process.
 --dir conf=conf:ro
 --dir files=store
 --db db=filedrop.db
 --kv hits=:memory:
+--kv sessions=sessions.kv
 --clock clock
---hmac session=env:FILEDROP_SESSION_KEY
 --hmac login=env:FILEDROP_LOGIN_KEY:verify
 --rng rng
 --log out=server.log

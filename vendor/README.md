@@ -25,7 +25,8 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | datetime.kio | kiolang `libs/datetime/datetime.kio`, used by examples/etl and examples/filedrop (declared by cookie) |
 | encoding.kio | kiolang `libs/encoding/encoding.kio` (copied at LIB41, kiolang ab8234b), used by examples/shortlinks |
 | diff.kio | kiolang `libs/diff/diff.kio` (LIB30), used by examples/etl |
-| cookie.kio | kiolang `libs/cookie/cookie.kio` (LIB43, copied at LIB45, kiolang cb60a66), used by examples/filedrop; declares `mod datetime;`; re-copied at LIB46 (`sign_until`, `verify_at`, kiolang 6ad9930) |
+| cookie.kio | kiolang `libs/cookie/cookie.kio` (LIB43, copied at LIB45, kiolang cb60a66), used by examples/filedrop (declared by session since LIB48); declares `mod datetime;`; re-copied at LIB46 (`sign_until`, `verify_at`, kiolang 6ad9930) |
+| session.kio | kiolang `libs/session/session.kio` (LIB48, kiolang 21fbaae), used by examples/filedrop; declares `mod cookie;` |
 | multipart.kio | kiolang `libs/multipart/multipart.kio` (LIB44 with P21, copied at LIB45, kiolang cb60a66), used by examples/filedrop |
 
 Every file copied at kiolang 65dcd5a (LIB32-LIB34, L37-L39), every `kio.deps` re-pinned. What

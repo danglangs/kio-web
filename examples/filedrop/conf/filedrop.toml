@@ -7,7 +7,8 @@ max_total = 327680        # bytes of all files in one upload: hashing costs abou
 types = ["text/plain", "text/csv", "application/json", "application/pdf", "image/png", "image/jpeg", "image/gif"]
 
 [session]
-ttl_s = 28800             # a login lasts 8 hours
+idle_s = 1800             # a session ends after 30 minutes without a request
+absolute_s = 28800        # and 8 hours after login however busy (a later login keeps the start)
 
 [auth]
 issuer = "filedrop"

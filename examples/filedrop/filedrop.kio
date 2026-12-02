@@ -5,7 +5,7 @@ mod sqlmigrate;
 
 pub struct Settings {
   max_bytes: Int, max_files: Int, max_total: Int, types: List<Str>,
-  ttl_s: Int, issuer: Str, audience: Str,
+  idle_s: Int, absolute_s: Int, issuer: Str, audience: Str,
   user_burst: Int, user_per_s: Int, anon_burst: Int, anon_per_s: Int,
 }
 
@@ -29,12 +29,16 @@ fn types(d: config::Doc, path: Str) -> Result<List<Str>, config::ConfigErr> {
 }
 
 fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
+  // libs/session's bounds: idle 2 minutes to 365 days, absolute from idle to 365 days.
+  let idle_s = int_in(d, "session.idle_s", 1800, 120, 31536000)?;
+  let absolute_s = int_in(d, "session.absolute_s", 28800, idle_s, 31536000)?;
   Ok(Settings {
     max_bytes: int_in(d, "files.max_bytes", 262144, 1, 1000000)?,
     max_files: int_in(d, "files.max_files", 8, 1, 100)?,
     max_total: int_in(d, "files.max_total", 327680, 1, 1000000)?,
     types: types(d, "files.types")?,
-    ttl_s: int_in(d, "session.ttl_s", 28800, 60, 2592000)?,
+    idle_s: idle_s,
+    absolute_s: absolute_s,
     issuer: config::doc_str(d, "auth.issuer")?,
     audience: config::doc_str(d, "auth.audience")?,
     user_burst: int_in(d, "limits.user_burst", 60, 1, 100000)?,

@@ -1,12 +1,14 @@
 // The HTTP side (server.kio under --listen): libs/router routes; a login token is checked by
-// libs/jwt against the `login` key (verify only) and turns into a `__Host-session` cookie signed
-// by libs/cookie with the `session` key; uploads are parsed by libs/multipart and stored under
-// their hash; libs/ratelimit limits each owner (and callers without a session per address); every
-// response gets an access line through libs/log. Roots that declare `mod site;` also declare
-// `mod filedrop; mod router; mod jwt; mod cookie; mod multipart; mod ratelimit; mod log;`.
+// libs/jwt against the `login` key (verify only) and turns into a server-side session (libs/session
+// in the `sessions` Kv; the `__Host-session` cookie carries only its random id); uploads are parsed
+// by libs/multipart and stored under their hash; libs/ratelimit limits each owner (and callers
+// without a session per address); every response gets an access line through libs/log. Roots that
+// declare `mod site;` also declare `mod filedrop; mod router; mod jwt; mod session; mod cookie;
+// mod multipart; mod ratelimit; mod log;`.
 mod filedrop;
 mod router;
 mod jwt;
+mod session;
 mod cookie;
 mod multipart;
 mod ratelimit;
@@ -22,29 +24,33 @@ pub fn routes() -> List<router::Route<Act>> {
 
 // A request body is at most 1 MB under --listen; the per-file limit is the settings'.
 pub const MAX_BODY: Int = 1048576;
-pub const SESSION: Str = "__Host-session";
 
-// What one request may use. `session` signs and verifies cookies; `login` only verifies tokens.
-pub struct Env { db: Db, files: Dir, hits: Kv, clock: Clock, session: Hmac, login: Hmac, rng: Rng }
+// What one request may use. `sessions` holds the sessions; `login` only verifies tokens; `rng`
+// draws session ids and request ids.
+pub struct Env { db: Db, files: Dir, hits: Kv, sessions: Kv, clock: Clock, login: Hmac, rng: Rng }
 
 // ---- sessions ----
 
-// The Set-Cookie value of a session for `owner`: signed by `cookie::sign_until` with its expiry
-// inside, HttpOnly, Secure, SameSite=Lax, expiring with it.
-pub fn session_cookie(session: Hmac, now_ms: Int, s: filedrop::Settings, owner: Str) -> Result<Str, Str> {
-  let signed = cookie::sign_until(session, SESSION, owner.url_encode(), now_ms + s.ttl_s * 1000).map_err(cookie::err_text)?;
-  cookie::set(SESSION, signed, cookie::Attrs { max_age: Some(s.ttl_s), ..cookie::attrs() }).map_err(cookie::err_text)
+// libs/session's store (`__Host-session`, keys under `session:`) with the settings' timeouts.
+pub fn store(s: filedrop::Settings) -> session::Store {
+  session::Store { idle_ms: s.idle_s * 1000, absolute_ms: s.absolute_s * 1000, ..session::store() }
 }
 
 fn refused(why: Str) -> router::Response { router::error(401, why) }
 
-// The owner of the request's session; `None` without a session cookie. A cookie that does not
-// verify, or has expired, is refused: never read as no session. `verify_at` does not say which.
-pub fn session_owner(session: Hmac, now_ms: Int, r: router::Request) -> Result<Option<Str>, router::Response> {
-  let Some(signed) = cookie::get(cookie::parse(router::header(r, "cookie").unwrap_or("")), SESSION) else { return Ok(None); };
-  let Some(value) = cookie::verify_at(session, SESSION, signed, now_ms) else { return Err(refused("session refused: bad signature or expired; log in again")); };
-  let Some(owner) = value.url_decode() else { return Err(refused("session refused: malformed")); };
-  Ok(Some(owner))
+fn store_err(e: session::SessionErr) -> router::Response { router::error(503, session::err_to_str(e)) }
+
+// The request's session and its owner; `None` without a session cookie. A cookie naming no live
+// session (unknown, expired, logged out, not an id) is refused: never read as no session.
+pub struct Caller { session: session::Session, owner: Str }
+
+pub fn caller(sessions: Kv, clock: Clock, s: filedrop::Settings, r: router::Request) -> Result<Option<Caller>, router::Response> {
+  let st = store(s);
+  let header = router::header(r, "cookie").unwrap_or("");
+  let Some(_) = cookie::get(cookie::parse(header), st.name) else { return Ok(None); };
+  let Some(x) = session::load(sessions, st, clock, header).map_err(store_err)? else { return Err(refused("session refused: unknown or expired; log in again")); };
+  let Some(owner) = x.data.get_str("owner") else { return Err(refused("session refused: no owner; log in again")); };
+  Ok(Some(Caller { session: x, owner: owner }))
 }
 
 pub fn rules(s: filedrop::Settings) -> jwt::Rules {
@@ -52,19 +58,30 @@ pub fn rules(s: filedrop::Settings) -> jwt::Rules {
 }
 
 // POST /login with `authorization: Bearer <token>` (token.kio mints one): 200 and a session cookie.
-fn login(login: Hmac, session: Hmac, clock: Clock, s: filedrop::Settings, r: router::Request) -> Result<router::Response, router::Response> {
+// A session the request already has moves to a new id holding the new owner (libs/session's
+// login flow): its old id is worthless afterwards.
+fn login(env: Env, s: filedrop::Settings, held: Option<session::Session>, r: router::Request) -> Result<router::Response, router::Response> {
   let Some(t) = router::bearer(r) else { return Err(router::unauthorized_because("Bearer", "filedrop", "log in with a bearer token from token.kio")); };
-  let claims = jwt::verify(login, clock, t, rules(s)).map_err(|e| router::unauthorized_because("Bearer", "filedrop", "token refused: " + jwt::err_text(e)))?;
+  let claims = jwt::verify(env.login, env.clock, t, rules(s)).map_err(|e| router::unauthorized_because("Bearer", "filedrop", "token refused: " + jwt::err_text(e)))?;
   let sub = claims.get_str("sub").unwrap_or("");
   if sub == "" { return Err(router::unauthorized_because("Bearer", "filedrop", "token refused: no `sub`")); }
-  let now = clock.now_ms();
-  let set = session_cookie(session, now, s, sub).map_err(|e| router::error(500, "session: " + e))?;
-  let body = Json::obj().with("owner", Json::Str(sub)).with("expires", Json::Str((now + s.ttl_s * 1000).iso_utc()));
-  Ok(router::with_header(router::json(200, body), "set-cookie", set))
+  let st = store(s);
+  let data = Json::obj().with("owner", Json::Str(sub));
+  let c = match held {
+    Some(x) => session::rotate(env.sessions, st, env.clock, env.rng, x, data),
+    None => session::create(env.sessions, st, env.clock, env.rng, data),
+  }.map_err(store_err)?;
+  let ends = c.session.created_ms + st.absolute_ms;
+  let body = Json::obj().with("owner", Json::Str(sub)).with("expires", Json::Str(ends.iso_utc()));
+  Ok(router::with_header(router::json(200, body), "set-cookie", c.set_cookie))
 }
 
-fn logout() -> Result<router::Response, router::Response> {
-  let set = cookie::clear(SESSION, cookie::attrs()).map_err(|e| router::error(500, cookie::err_text(e)))?;
+// POST /logout: the session is deleted, so its cookie, wherever copied, is refused from now on.
+fn logout(sessions: Kv, s: filedrop::Settings, held: Option<session::Session>) -> Result<router::Response, router::Response> {
+  let set = match held {
+    Some(x) => session::destroy(sessions, store(s), x),
+    None => session::clear_cookie(store(s)),
+  }.map_err(store_err)?;
   Ok(router::with_header(router::no_content(), "set-cookie", set))
 }
 
@@ -76,8 +93,6 @@ pub fn limit_for(s: filedrop::Settings, owner: Option<Str>) -> ratelimit::Limit 
     None => ratelimit::with_prefix(ratelimit::token_bucket(s.anon_burst, s.anon_per_s, 1000), "anon:"),
   }
 }
-
-fn who(owner: Option<Str>) -> Str { owner.unwrap_or("-") }
 
 // An owner's bucket is its own; callers without a session share one per address (`peer`, from
 // `req.peer()`; an IPv6 client by its /64).
@@ -106,27 +121,29 @@ pub fn handle(env: Env, s: filedrop::Settings, r: router::Request, peer: Str) ->
   let out = match router::run_before(mw, r) {
     Err(early) => early,
     Ok(r2) => {
-      let owner = session_owner(env.session, env.clock.now_ms(), r2);
-      if let Ok(o) = owner { client = who(o); }
-      match serve(env, s, owner, r2, peer) { Ok(x) => x, Err(x) => x }
+      let c = caller(env.sessions, env.clock, s, r2);
+      if let Ok(Some(x)) = c { client = x.owner; }
+      match serve(env, s, c, r2, peer) { Ok(x) => x, Err(x) => x }
     }
   };
   let id = log::request_id(r, env.rng);
   Served { res: router::with_header(router::run_after(mw, r, out), "x-request-id", id), client: client }
 }
 
-// `owner` is what the session cookie says. Logging in and out ignore a bad cookie (an expired session
-// must be able to log in again); every other route refuses it.
-fn serve(env: Env, s: filedrop::Settings, owner: Result<Option<Str>, router::Response>, r: router::Request, peer: Str) -> Result<router::Response, router::Response> {
+// `c` is the request's session. Logging in and out ignore a refused one (an expired session must
+// be able to log in again); every other route refuses it.
+fn serve(env: Env, s: filedrop::Settings, c: Result<Option<Caller>, router::Response>, r: router::Request, peer: Str) -> Result<router::Response, router::Response> {
   let m = router::route(routes(), r)?;
   if !filedrop::ready(env.db) { return Err(router::error(503, "the database schema is not this program's; run migrate.kio first")); }
   let open = match m.action { Act::Login => true, Act::Logout => true, _ => false };
-  let caller = if open { match owner { Ok(o) => o, Err(_) => None } } else { owner? };
-  let remaining = limited(env.hits, env.clock, s, caller, peer)?;
+  let who = if open { match c { Ok(o) => o, Err(_) => None } } else { c? };
+  let owner = match who { Some(x) => Some(x.owner), None => None };
+  let held = match who { Some(x) => Some(x.session), None => None };
+  let remaining = limited(env.hits, env.clock, s, owner, peer)?;
   let out = match m.action {
-    Act::Login => login(env.login, env.session, env.clock, s, r),
-    Act::Logout => logout(),
-    _ => match caller {
+    Act::Login => login(env, s, held, r),
+    Act::Logout => logout(env.sessions, s, held),
+    _ => match owner {
       None => Err(router::error(401, "no session; POST /login with a bearer token first")),
       Some(o) => match m.action {
         Act::Upload => upload(env.db, env.files, env.clock, s, o, r),
