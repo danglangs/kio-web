@@ -1,6 +1,6 @@
 # kiolang libs/, vendored unchanged (../../vendor/README.md). One file serves every program here;
 # a name a program does not declare is ignored.
-config      ../../vendor/config.kio  sha256:9cd08367b4db84ee80e0265651e3a396d46964022aeeeccbb709034e460d2248
+config      ../../vendor/config.kio  sha256:00e366523d58867753ae78b15f2d086bd31bc0f20ae991d9a4e2367241afad22
 cron        ../../vendor/cron.kio  sha256:637d872c266fd8218ff2eb650b87f586f34c5c65729441d216fc75323e741c86
 httpjson    ../../vendor/httpjson.kio  sha256:f300235f3acf26cc95cc7a43ff628f10e0efc4880f18f9360b89b4be26ec4f11
 retry       ../../vendor/retry.kio  sha256:9ac1168ba61aebfa311ef59d8b86bfc80a37a5298a2ed0e27c9c58f911d2e7ad
