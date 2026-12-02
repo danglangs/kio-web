@@ -34,6 +34,9 @@ fn keyed(target: Str, key: Str) -> router::Request { router::parse("GET", target
 
 fn body(r: router::Response) -> Str { r.body.to_str() }
 
+// `r` from the client address 192.0.2.1.
+fn handle(db: Db, st: site::Startup, hits: Kv, clock: Clock, rng: Rng, r: router::Request) -> router::Response { site::handle(db, st, hits, clock, rng, r, "192.0.2.1") }
+
 fn st(db: Db, name: Str) -> Str {
   match monitor::status(db, name).unwrap() {
     Some(s) => s.state + " " + s.fails.to_str() + " " + s.transitions.to_str(),
@@ -296,7 +299,7 @@ fn seed(db: Db) {
 fn the_api_reports_state_and_checks(db: Db, conf: Dir, hits: Kv, clock: Clock, rng: Rng) {
   let start = site::startup(conf).unwrap();
   seed(db);
-  let r = site::handle(db, start, hits, clock, rng, req("GET", "/api/targets"));
+  let r = handle(db, start, hits, clock, rng, req("GET", "/api/targets"));
   assert_eq(r.status, 200);
   assert_eq(router::res_header(r, "x-content-type-options"), Some("nosniff"));
   let j = body(r).parse_json().unwrap();
@@ -305,19 +308,19 @@ fn the_api_reports_state_and_checks(db: Db, conf: Dir, hits: Kv, clock: Clock, r
   assert_eq(ts[0].get_int("uptime_pct"), Some(100));
   assert_eq(ts[1].get_int("fails"), Some(2));
   assert_eq(ts[1].get_str("since"), Some("2026-01-01T00:05:00.000Z"));
-  let one = body(site::handle(db, start, hits, clock, rng, req("GET", "/api/targets/search?limit=1"))).parse_json().unwrap();
+  let one = body(handle(db, start, hits, clock, rng, req("GET", "/api/targets/search?limit=1"))).parse_json().unwrap();
   assert_eq(one.get_list("checks").unwrap().len(), 1);
   assert_eq(one.get_list("checks").unwrap()[0].get_str("at"), Some("2026-01-01T00:05:00.000Z"));
-  let a = body(site::handle(db, start, hits, clock, rng, req("GET", "/api/alerts"))).parse_json().unwrap();
+  let a = body(handle(db, start, hits, clock, rng, req("GET", "/api/alerts"))).parse_json().unwrap();
   assert_eq(a.get("counts").unwrap().get_int("pending"), Some(1));
   assert_eq(a.get_list("alerts").unwrap()[0].get("body").unwrap().get_str("target"), Some("search"));
   // Newest first, a page at a time: `next` is the next page's `before`.
   for id in ["api:1", "search:2"] { let _ = jobqueue::enqueue(db, monitor::queue(), id, "{}", T0).unwrap(); }
   let ids = |j: Json| j.get_list("alerts").unwrap().map(|x| x.get_str("id").unwrap_or(""));
-  let p1 = body(site::handle(db, start, hits, clock, rng, req("GET", "/api/alerts?limit=2"))).parse_json().unwrap();
+  let p1 = body(handle(db, start, hits, clock, rng, req("GET", "/api/alerts?limit=2"))).parse_json().unwrap();
   assert_eq(ids(p1), ["search:2", "api:1"]);
   let next = p1.get_int("next").unwrap();
-  let p2 = body(site::handle(db, start, hits, clock, rng, req("GET", "/api/alerts?limit=2&before=" + next.to_str()))).parse_json().unwrap();
+  let p2 = body(handle(db, start, hits, clock, rng, req("GET", "/api/alerts?limit=2&before=" + next.to_str()))).parse_json().unwrap();
   assert_eq([ids(p2).join(","), p2.get("next").unwrap().to_json()], ["search:1", "null"]);
 }
 
@@ -325,7 +328,7 @@ fn the_api_reports_state_and_checks(db: Db, conf: Dir, hits: Kv, clock: Clock, r
 fn the_api_refuses_what_it_does_not_serve(db: Db, conf: Dir, hits: Kv, clock: Clock, rng: Rng) {
   let start = site::startup(conf).unwrap();
   // Before migrate.kio has run: 503 naming it.
-  let pre = site::handle(db, start, hits, clock, rng, req("GET", "/api/targets"));
+  let pre = handle(db, start, hits, clock, rng, req("GET", "/api/targets"));
   assert_eq([pre.status], [503]);
   assert(body(pre).contains("run migrate.kio first"), body(pre));
   seed(db);
@@ -337,17 +340,17 @@ fn the_api_refuses_what_it_does_not_serve(db: Db, conf: Dir, hits: Kv, clock: Cl
     ["GET", "/api/alerts?state=lost", "400", "{\"error\":\"query parameter `state` must be one of: pending, claimed, retry, done, dead\"}"],
   ];
   for c in cases {
-    let r = site::handle(db, start, hits, clock, rng, req(c[0], c[1]));
+    let r = handle(db, start, hits, clock, rng, req(c[0], c[1]));
     assert_eq([c[0], c[1], r.status.to_str(), body(r)], c);
   }
-  assert_eq(router::res_header(site::handle(db, start, hits, clock, rng, req("POST", "/api/targets")), "allow"), Some("GET, HEAD"));
+  assert_eq(router::res_header(handle(db, start, hits, clock, rng, req("POST", "/api/targets")), "allow"), Some("GET, HEAD"));
 }
 
 #[test]
 fn the_page_renders_escaped(db: Db, conf: Dir, hits: Kv, clock: Clock, rng: Rng) {
   let start = site::startup(conf).unwrap();
   seed(db);
-  let r = site::handle(db, start, hits, clock, rng, req("GET", "/"));
+  let r = handle(db, start, hits, clock, rng, req("GET", "/"));
   assert_eq(r.status, 200);
   assert_eq(router::res_header(r, "content-type"), Some("text/html; charset=utf-8"));
   assert_eq(router::res_header(r, "content-security-policy"), Some(site::CSP));
@@ -368,18 +371,23 @@ fn callers_are_rate_limited(db: Db, conf: Dir, hits: Kv, clock: Clock, rng: Rng)
   let start = site::startup(conf).unwrap();
   seed(db);
   let mut codes: List<Int> = [];
-  for _ in 0..21 { codes.push(site::handle(db, start, hits, clock, rng, req("GET", "/api/targets")).status); }
+  for _ in 0..21 { codes.push(handle(db, start, hits, clock, rng, req("GET", "/api/targets")).status); }
   assert_eq(codes.filter(|c| c == 200).len(), 20);
-  let r = site::handle(db, start, hits, clock, rng, req("GET", "/api/targets"));
+  let r = handle(db, start, hits, clock, rng, req("GET", "/api/targets"));
   assert_eq([r.status], [429]);
   assert_eq(router::res_header(r, "retry-after"), Some("1"));
-  // An unlisted key shares the anonymous bucket; a listed one has its own.
-  assert_eq(site::handle(db, start, hits, clock, rng, keyed("/api/targets", "made-up")).status, 429);
-  let k = site::handle(db, start, hits, clock, rng, keyed("/api/targets", "demo-key"));
+  // An unlisted key shares its address's bucket; a listed one has its own.
+  assert_eq(handle(db, start, hits, clock, rng, keyed("/api/targets", "made-up")).status, 429);
+  // Another address has its own bucket; an IPv6 client is keyed by its /64.
+  let six = site::handle(db, start, hits, clock, rng, req("GET", "/api/targets"), "2001:db8::1");
+  assert_eq([six.status.to_str(), router::res_header(six, "x-ratelimit-remaining").unwrap_or("")], ["200", "19"]);
+  let same64 = site::handle(db, start, hits, clock, rng, keyed("/api/targets", "made-up"), "2001:db8::ffff:2");
+  assert_eq(router::res_header(same64, "x-ratelimit-remaining"), Some("18"));
+  let k = handle(db, start, hits, clock, rng, keyed("/api/targets", "demo-key"));
   assert_eq([k.status], [200]);
   assert_eq(router::res_header(k, "x-ratelimit-remaining"), Some("59"));
   clock.sleep_ms(1000);
-  assert_eq(site::handle(db, start, hits, clock, rng, req("GET", "/api/targets")).status, 200);
+  assert_eq(handle(db, start, hits, clock, rng, req("GET", "/api/targets")).status, 200);
 }
 
 // The client's plain `x-request-id` is kept; a missing or unsafe one is replaced by 16 random hex
@@ -389,11 +397,11 @@ fn requests_carry_an_id(db: Db, conf: Dir, hits: Kv, clock: Clock, rng: Rng) {
   seed(db);
   let start = site::startup(conf).unwrap();
   let given = router::parse("GET", "/api/targets?x=1", ["x-request-id"], ["r1"], "".to_bytes());
-  let r = site::handle(db, start, hits, clock, rng, given);
+  let r = handle(db, start, hits, clock, rng, given);
   assert_eq(router::res_header(r, "x-request-id"), Some("r1"));
   assert_eq(site::access(given, r), Some("level=info msg=request request_id=r1 method=GET path=/api/targets status=200"));
-  let missing = site::handle(db, start, hits, clock, rng, req("GET", "/nope"));
-  let spaced = site::handle(db, start, hits, clock, rng, router::parse("GET", "/", ["x-request-id"], ["a b\"x"], "".to_bytes()));
+  let missing = handle(db, start, hits, clock, rng, req("GET", "/nope"));
+  let spaced = handle(db, start, hits, clock, rng, router::parse("GET", "/", ["x-request-id"], ["a b\"x"], "".to_bytes()));
   for res in [missing, spaced] {
     let id = router::res_header(res, "x-request-id").unwrap();
     assert(id.len() == 16 && id.from_hex().is_some(), id);

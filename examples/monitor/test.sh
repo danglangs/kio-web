@@ -138,8 +138,10 @@ echo "ok: $n checks (programs)"
 # ---- the server, on the same database read-only
 grep -v -e '^--dir ' -e '^--db ' -e '^--log ' -e '^--listen ' server.grants >"$store/server.grants"
 "$KIO" run server.kio --grants "$store/server.grants" --dir conf="$store/conf:ro" --db db="$db:ro" --log out="$store/server.log" \
-    --listen 127.0.0.1:$sport >/dev/null 2>>"$store/stderr" & pids="$pids $!"
+    --listen "[::]:$sport" >/dev/null 2>>"$store/stderr" & pids="$pids $!"
+# Dual-stack: the same server from 127.0.0.1 and from ::1, two client addresses.
 base=http://127.0.0.1:$sport
+base6=http://[::1]:$sport
 for i in $(seq 50); do curl -s -o /dev/null "$base/api/targets" -H 'x-api-key: demo-key' && break; sleep 0.2; done
 k=(-H 'x-api-key: demo-key')
 get() { curl -s -w ' %{http_code}' "${k[@]}" "$base$1"; }
@@ -166,10 +168,12 @@ has "access log 404" "$(cat "$store/server.log")" "level=warn msg=request reques
 # The checker writes while the server runs; the server sees it at once.
 want "16" "$(checker 2026-01-05T10:16:00Z)" "checked 1: api down; alerts 0"
 want "live" "$(get /api/targets/api | js 'd["last"]["at"]')" "2026-01-05T10:16:00.000Z"
-# Callers without a listed key share one bucket of 20: the 21st in a burst is 429 with retry-after.
+# Callers without a listed key share a bucket of 20 per address: 127.0.0.1's 21st in a burst is
+# 429 with retry-after; ::1 has its own.
 codes=$(for i in $(seq 22); do curl -s -o /dev/null -w '%{http_code} ' $base/api/targets; done)
 has "anon 429" "$codes" "429"
 has "retry-after" "$(curl -s -o /dev/null -D - $base/api/targets | tr -d '\r')" "retry-after: "
+want "other peer" "$(curl -s -o /dev/null -w '%{http_code}' $base6/api/targets)" 200
 want "listed key unaffected" "$(get /api/targets | sed 's/.* //')" 200
 echo "ok: $n checks (with server)"
 status=0

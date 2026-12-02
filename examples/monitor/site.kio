@@ -1,5 +1,5 @@
 // The status page and JSON API (server.kio under --listen): libs/router routes, libs/ratelimit
-// limits per API key, the page is conf/status.html through libs/template with monitor.toml's
+// limits per API key (callers without one per address), the page is conf/status.html through libs/template with monitor.toml's
 // intro through libs/markdown. Reads only: every Db call here is `query`, so the server's grant
 // is `:ro`. Roots that declare `mod site;` also declare monitor's modules and
 // `mod router; mod ratelimit; mod template; mod markdown; mod log;`.
@@ -20,7 +20,7 @@ pub fn routes() -> List<router::Route<Act>> {
 
 pub const CSP: Str = "default-src 'none'; style-src 'unsafe-inline'";
 
-// A listed key (by its sha256) gets its own bucket; everyone else shares one.
+// A listed key (by its sha256) gets its own bucket; everyone else one per address.
 pub fn limit_for(s: monitor::Settings, key: Option<Str>) -> ratelimit::Limit {
   match key {
     Some(k) => if s.api_keys.contains(k.sha256().to_hex()) { ratelimit::with_prefix(ratelimit::token_bucket(60, 10, 1000), "key:") }
@@ -31,16 +31,17 @@ pub fn limit_for(s: monitor::Settings, key: Option<Str>) -> ratelimit::Limit {
 
 fn anon() -> ratelimit::Limit { ratelimit::with_prefix(ratelimit::token_bucket(20, 2, 1000), "anon:") }
 
-fn bucket(s: monitor::Settings, key: Option<Str>) -> Str {
+// `peer` is the client's address (`req.peer()`); an IPv6 client is keyed by its /64.
+fn bucket(s: monitor::Settings, key: Option<Str>, peer: Str) -> Str {
   match key {
-    Some(k) => if s.api_keys.contains(k.sha256().to_hex()) { k.sha256().to_hex() } else { "-" },
-    None => "-",
+    Some(k) => if s.api_keys.contains(k.sha256().to_hex()) { k.sha256().to_hex() } else { ratelimit::peer_key(peer) },
+    None => ratelimit::peer_key(peer),
   }
 }
 
-fn limited(hits: Kv, clock: Clock, s: monitor::Settings, r: router::Request) -> Result<Int, router::Response> {
+fn limited(hits: Kv, clock: Clock, s: monitor::Settings, r: router::Request, peer: Str) -> Result<Int, router::Response> {
   let key = router::header(r, "x-api-key");
-  match ratelimit::allow(hits, clock, limit_for(s, key), bucket(s, key)) {
+  match ratelimit::allow(hits, clock, limit_for(s, key), bucket(s, key, peer)) {
     Ok(d) => if d.ok { Ok(d.remaining) } else {
       let secs = ratelimit::retry_after_secs(d).to_str();
       Err(router::with_header(router::error(429, "too many requests; retry in " + secs + " s"), "retry-after", secs))
@@ -62,16 +63,16 @@ pub fn startup(conf: Dir) -> Result<Startup, Str> {
 }
 
 // The response to `r`, carrying its request id: the client's `x-request-id` when it is a plain
-// token, else a random one.
-pub fn handle(db: Db, st: Startup, hits: Kv, clock: Clock, rng: Rng, r: router::Request) -> router::Response {
-  let out = match serve(db, st, hits, clock, r) { Ok(x) => x, Err(x) => x };
+// token, else a random one. `peer` is the client's address, `req.peer()`.
+pub fn handle(db: Db, st: Startup, hits: Kv, clock: Clock, rng: Rng, r: router::Request, peer: Str) -> router::Response {
+  let out = match serve(db, st, hits, clock, r, peer) { Ok(x) => x, Err(x) => x };
   let id = log::request_id(r, rng);
   router::with_header(router::run_after(router::after(router::stack(), router::nosniff), r, out), "x-request-id", id)
 }
 
-fn serve(db: Db, st: Startup, hits: Kv, clock: Clock, r: router::Request) -> Result<router::Response, router::Response> {
+fn serve(db: Db, st: Startup, hits: Kv, clock: Clock, r: router::Request, peer: Str) -> Result<router::Response, router::Response> {
   let s = st.s;
-  let remaining = limited(hits, clock, s, r)?;
+  let remaining = limited(hits, clock, s, r, peer)?;
   let m = router::route(routes(), r)?;
   monitor::ready(db).map_err(|e| router::error(503, e))?;
   let res = match m.action {
