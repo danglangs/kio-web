@@ -17,7 +17,7 @@ audience = "ops-webhook" # the token's `aud`; the receiver checks it
 ttl_s = 300
 
 [api]
-# sha256 hex of each API key that gets its own rate-limit bucket (x-api-key); others share one.
+# sha256 hex of each API key that gets its own rate-limit bucket (x-api-key); others get one per client address.
 keys_sha256 = ["c48a01f49fd0f2cc404bc3cbbc80e91457a3d41bb429a695243de4c61794155c"]
 
 [[targets]]
