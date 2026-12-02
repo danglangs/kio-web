@@ -157,6 +157,16 @@ want "other peer" "$(code $base6/files)" 401
 has "peer in audit" "$(cat "$store/audit.log")" '"peer":"::1"'
 has "v4 peer in audit" "$(cat "$store/audit.log")" '"peer":"127.0.0.1"'
 want "owner unaffected" "$(code -H "cookie: $cookie" $base/files)" 200
+# Forged ids spend their address's refused bucket (30 here) and then stop before the sessions
+# store: a burst from ::1 gets 429s, and the store is read once per id let through, not per request.
+reads=$(grep -c '"cap":"sessions","kind":"Kv","method":"get"' "$store/audit.log")
+codes=$(for i in $(seq 40); do code -H "cookie: __Host-session=$(openssl rand 16 | openssl base64 -A | tr '+/' '-_' | tr -d '=')" $base6/files; echo -n ' '; done)
+has "forged burst 429" "$codes" "429"
+# 30 and those the bucket refilled (1/s) while the burst ran: each 401 one read, each 429 none.
+let_through=$(echo "$codes" | tr ' ' '\n' | grep -c 401)
+[ "$let_through" -ge 30 ] && [ "$let_through" -lt 40 ] || { echo "FAIL forged burst: $codes"; exit 1; }; n=$((n + 1))
+want "store reads" "$(( $(grep -c '"cap":"sessions","kind":"Kv","method":"get"' "$store/audit.log") - reads ))" "$let_through"
+want "owner after burst" "$(code -H "cookie: $cookie" $base/files)" 200
 
 # Access lines: one per request, with its id and owner, never the query.
 curl -s -o /dev/null -H 'x-request-id: e2e-1' -H "cookie: $cookie" "$base/files/1?token=secret"

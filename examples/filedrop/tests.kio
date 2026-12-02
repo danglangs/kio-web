@@ -244,16 +244,49 @@ fn files_need_a_live_session(env: site::Env) {
 }
 
 #[test]
-fn login_over_a_session_moves_it_to_a_new_id(env: site::Env) {
+fn login_over_a_session_replaces_it(env: site::Env) {
   migrated(env);
   let c = session(env, "alice");
+  wait(env.clock, 100000);
   let res = call(env, req("POST", "/login", ["cookie", "authorization"], [c, "Bearer " + token(env, "bob")], "".to_bytes()));
+  // A new session: its absolute limit runs from this login (600 s after 00:01:40).
+  assert_eq(body(res), "{\"owner\":\"bob\",\"expires\":\"2026-01-01T00:11:40.000Z\"}");
   let b = router::res_header(res, "set-cookie").unwrap().split(";")[0];
   assert(b != c, "a new id");
   // The old id (one an attacker may have planted) is worthless; the new one is bob's.
   assert_eq(get(env, c, "/files").status, 401);
   assert_eq(site::caller(env.sessions, env.clock, settings(), req("GET", "/", ["cookie"], [b], "".to_bytes())).unwrap().unwrap().owner, "bob");
   assert_eq(env.sessions.keys(""), Ok([key_of(b)]));
+  // It lasts 600 s from the second login, past the first session's end.
+  for _ in 0..5 {
+    wait(env.clock, 100000);
+    assert_eq(get(env, b, "/files").status, 200);
+  }
+  wait(env.clock, 99999);
+  assert_eq(get(env, b, "/files").status, 200);
+  wait(env.clock, 1);
+  assert_eq(get(env, b, "/files").status, 401);
+}
+
+#[test]
+fn refused_cookies_spend_the_address_bucket(env: site::Env) {
+  migrated(env);
+  let c = held(env, "alice");
+  // Each refused cookie spends from its address's refused bucket (10 here, as the anonymous one), any route.
+  let mut codes: List<Int> = [];
+  for i in 0..9 { codes.push(get(env, "__Host-session=" + i.to_str().repeat(22), "/files").status); }
+  codes.push(get(env, "__Host-session=" + "Z".repeat(22), "/nope").status);
+  assert_eq(codes, [401, 401, 401, 401, 401, 401, 401, 401, 401, 404]);
+  // Then the address's session cookies stop before the store: forged or live, 429.
+  let next = get(env, "__Host-session=" + "Y".repeat(22), "/files");
+  assert_eq([next.status.to_str(), router::res_header(next, "retry-after").unwrap_or("")], ["429", "1"]);
+  assert_eq(get(env, c, "/files").status, 429);
+  // Anonymous calls from the address have their own bucket; another address, and the refused
+  // bucket a second later, let the owner in.
+  assert_eq(get(env, "", "/files").status, 401);
+  assert_eq(call_from(env, req("GET", "/files", ["cookie"], [c], "".to_bytes()), "192.0.2.9").status, 200);
+  env.clock.sleep_ms(1000);
+  assert_eq(get(env, c, "/files").status, 200);
 }
 
 #[test]

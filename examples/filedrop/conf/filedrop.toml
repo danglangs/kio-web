@@ -8,7 +8,7 @@ types = ["text/plain", "text/csv", "application/json", "application/pdf", "image
 
 [session]
 idle_s = 1800             # a session ends after 30 minutes without a request
-absolute_s = 28800        # and 8 hours after login however busy (a later login keeps the start)
+absolute_s = 28800        # and 8 hours after login, however busy
 
 [auth]
 issuer = "filedrop"

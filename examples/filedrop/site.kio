@@ -58,8 +58,8 @@ pub fn rules(s: filedrop::Settings) -> jwt::Rules {
 }
 
 // POST /login with `authorization: Bearer <token>` (token.kio mints one): 200 and a session cookie.
-// A session the request already has moves to a new id holding the new owner (libs/session's
-// login flow): its old id is worthless afterwards.
+// A session the request already has is destroyed and a new one made: a new id (the old one is
+// worthless afterwards) and a new absolute limit.
 fn login(env: Env, s: filedrop::Settings, held: Option<session::Session>, r: router::Request) -> Result<router::Response, router::Response> {
   let Some(t) = router::bearer(r) else { return Err(router::unauthorized_because("Bearer", "filedrop", "log in with a bearer token from token.kio")); };
   let claims = jwt::verify(env.login, env.clock, t, rules(s)).map_err(|e| router::unauthorized_because("Bearer", "filedrop", "token refused: " + jwt::err_text(e)))?;
@@ -67,10 +67,8 @@ fn login(env: Env, s: filedrop::Settings, held: Option<session::Session>, r: rou
   if sub == "" { return Err(router::unauthorized_because("Bearer", "filedrop", "token refused: no `sub`")); }
   let st = store(s);
   let data = Json::obj().with("owner", Json::Str(sub));
-  let c = match held {
-    Some(x) => session::rotate(env.sessions, st, env.clock, env.rng, x, data),
-    None => session::create(env.sessions, st, env.clock, env.rng, data),
-  }.map_err(store_err)?;
+  if let Some(x) = held { let _ = session::destroy(env.sessions, st, x).map_err(store_err)?; }
+  let c = session::create(env.sessions, st, env.clock, env.rng, data).map_err(store_err)?;
   let ends = c.session.created_ms + st.absolute_ms;
   let body = Json::obj().with("owner", Json::Str(sub)).with("expires", Json::Str(ends.iso_utc()));
   Ok(router::with_header(router::json(200, body), "set-cookie", c.set_cookie))
@@ -94,17 +92,41 @@ pub fn limit_for(s: filedrop::Settings, owner: Option<Str>) -> ratelimit::Limit 
   }
 }
 
+fn too_many(d: ratelimit::Decision) -> router::Response {
+  let secs = ratelimit::retry_after_secs(d).to_str();
+  router::with_header(router::error(429, "too many requests; retry in " + secs + " s"), "retry-after", secs)
+}
+
+fn rl_err(e: ratelimit::RlErr) -> router::Response { router::error(503, "rate limit store: " + ratelimit::err_to_str(e)) }
+
+// Refused session cookies, per address, at the anonymous rate: a bucket of their own, so anonymous
+// callers (logins) from an address do not hold up its owners.
+pub fn refused_limit(s: filedrop::Settings) -> ratelimit::Limit {
+  ratelimit::with_prefix(ratelimit::token_bucket(s.anon_burst, s.anon_per_s, 1000), "refused:")
+}
+
+fn spend(hits: Kv, clock: Clock, l: ratelimit::Limit, key: Str) -> Result<Int, router::Response> {
+  let d = ratelimit::allow(hits, clock, l, key).map_err(rl_err)?;
+  if d.ok { Ok(d.remaining) } else { Err(too_many(d)) }
+}
+
 // An owner's bucket is its own; callers without a session share one per address (`peer`, from
 // `req.peer()`; an IPv6 client by its /64).
 fn limited(hits: Kv, clock: Clock, s: filedrop::Settings, owner: Option<Str>, peer: Str) -> Result<Int, router::Response> {
   let key = match owner { Some(o) => o, None => ratelimit::peer_key(peer) };
-  match ratelimit::allow(hits, clock, limit_for(s, owner), key) {
-    Ok(d) => if d.ok { Ok(d.remaining) } else {
-      let secs = ratelimit::retry_after_secs(d).to_str();
-      Err(router::with_header(router::error(429, "too many requests; retry in " + secs + " s"), "retry-after", secs))
-    },
-    Err(e) => Err(router::error(503, "rate limit store: " + ratelimit::err_to_str(e))),
-  }
+  spend(hits, clock, limit_for(s, owner), key)
+}
+
+// A request with a session cookie reaches the sessions store only while its address's refused
+// bucket has room (looked at here, spent by a refused cookie in `serve`), so forged ids reach the
+// store no faster than `anon_per_s`. An owner on an address sending them waits too.
+fn gate(hits: Kv, clock: Clock, s: filedrop::Settings, r: router::Request, peer: Str) -> Result<(), router::Response> {
+  let Some(_) = cookie::get(cookie::parse(router::header(r, "cookie").unwrap_or("")), store(s).name) else { return Ok(()); };
+  let l = refused_limit(s);
+  let k = l.prefix + ratelimit::peer_key(peer);
+  let state = hits.get(k).map_err(|e| router::error(503, "rate limit store: " + e.to_str()))?;
+  let step = ratelimit::step(l, state, clock.now_ms()).map_err(rl_err)?;
+  if step.d.ok { Ok(()) } else { Err(too_many(step.d)) }
 }
 
 // ---- requests ----
@@ -120,26 +142,40 @@ pub fn handle(env: Env, s: filedrop::Settings, r: router::Request, peer: Str) ->
   let mut client = "-";
   let out = match router::run_before(mw, r) {
     Err(early) => early,
-    Ok(r2) => {
-      let c = caller(env.sessions, env.clock, s, r2);
-      if let Ok(Some(x)) = c { client = x.owner; }
-      match serve(env, s, c, r2, peer) { Ok(x) => x, Err(x) => x }
-    }
+    Ok(r2) => match gate(env.hits, env.clock, s, r2, peer) {
+      Err(x) => x,
+      Ok(_) => {
+        let c = caller(env.sessions, env.clock, s, r2);
+        if let Ok(Some(x)) = c { client = x.owner; }
+        match serve(env, s, c, r2, peer) { Ok(x) => x, Err(x) => x }
+      }
+    },
   };
   let id = log::request_id(r, env.rng);
   Served { res: router::with_header(router::run_after(mw, r, out), "x-request-id", id), client: client }
 }
 
-// `c` is the request's session. Logging in and out ignore a refused one (an expired session must
-// be able to log in again); every other route refuses it.
+// `c` is the request's session. A refused one spends from the address's refused bucket, whatever
+// the route, in place of its anonymous one; logging in and out then go on without it (an expired session must be able to log in
+// again), and every other route refuses it.
 fn serve(env: Env, s: filedrop::Settings, c: Result<Option<Caller>, router::Response>, r: router::Request, peer: Str) -> Result<router::Response, router::Response> {
+  let mut bad: Option<router::Response> = None;
+  let mut spent: Option<Int> = None;
+  let who = match c {
+    Ok(o) => o,
+    Err(e) => {
+      spent = Some(spend(env.hits, env.clock, refused_limit(s), ratelimit::peer_key(peer))?);
+      bad = Some(e);
+      None
+    }
+  };
   let m = router::route(routes(), r)?;
   if !filedrop::ready(env.db) { return Err(router::error(503, "the database schema is not this program's; run migrate.kio first")); }
   let open = match m.action { Act::Login => true, Act::Logout => true, _ => false };
-  let who = if open { match c { Ok(o) => o, Err(_) => None } } else { c? };
+  if !open { if let Some(e) = bad { return Err(e); } }
   let owner = match who { Some(x) => Some(x.owner), None => None };
   let held = match who { Some(x) => Some(x.session), None => None };
-  let remaining = limited(env.hits, env.clock, s, owner, peer)?;
+  let remaining = match spent { Some(n) => n, None => limited(env.hits, env.clock, s, owner, peer)? };
   let out = match m.action {
     Act::Login => login(env, s, held, r),
     Act::Logout => logout(env.sessions, s, held),
