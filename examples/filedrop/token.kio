@@ -1,0 +1,13 @@
+// Mints a login token for `sub` with the login key: HS256, the settings' issuer and audience,
+// expiring in `ttl_s` seconds (default 600). The server only verifies these, and trades one for a
+// session cookie at POST /login.
+//   FILEDROP_LOGIN_KEY=... kio run token.kio --grants token.grants --value sub=alice
+mod jwt;
+mod filedrop;
+
+fn main(conf: Dir, login: Hmac, clock: Clock, sub: Value) -> Result<Str, Str> {
+  let s = filedrop::load(conf)?;
+  if sub.get() == "" { return Err("`sub` is empty: name who the token is for"); }
+  let claims = Json::obj().with("iss", Json::Str(s.issuer)).with("aud", Json::Str(s.audience)).with("sub", Json::Str(sub.get()));
+  jwt::issue(login, clock, claims, 600).map_err(jwt::err_text)
+}

@@ -1,0 +1,188 @@
+// filedrop's shared parts: settings from conf/filedrop.toml, the database schema, and the rules
+// for names: what a file is stored under, what it is shown as, and how a download names it.
+mod config;
+mod sqlmigrate;
+
+pub struct Settings {
+  max_bytes: Int, max_files: Int, max_total: Int, types: List<Str>,
+  ttl_s: Int, issuer: Str, audience: Str,
+  user_burst: Int, user_per_s: Int, anon_burst: Int, anon_per_s: Int,
+}
+
+// ---- settings ----
+
+fn bad(d: config::Doc, path: Str, msg: Str) -> config::ConfigErr { config::err_at(d, path, "`" + path + "` " + msg) }
+
+fn int_in(d: config::Doc, path: Str, default: Int, lo: Int, hi: Int) -> Result<Int, config::ConfigErr> {
+  let n = config::doc_int_opt(d, path)?.unwrap_or(default);
+  if n < lo || n > hi { return Err(bad(d, path, "must be " + lo.to_str() + " to " + hi.to_str())); }
+  Ok(n)
+}
+
+// A list of `type/subtype` strings, lowercase, without parameters.
+fn types(d: config::Doc, path: Str) -> Result<List<Str>, config::ConfigErr> {
+  let Some(j) = config::get(d.json, path) else { return Ok([]); };
+  let Some(xs) = j.as_list() else { return Err(bad(d, path, "must be an array of strings")); };
+  let mut out: List<Str> = [];
+  for x in xs {
+    let Some(t) = x.as_str() else { return Err(bad(d, path, "must be an array of strings")); };
+    if !valid_type(t) { return Err(bad(d, path, "has `" + t + "`: write a lowercase `type/subtype` without parameters")); }
+    out.push(t);
+  }
+  Ok(out)
+}
+
+fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
+  Ok(Settings {
+    max_bytes: int_in(d, "files.max_bytes", 262144, 1, 1000000)?,
+    max_files: int_in(d, "files.max_files", 8, 1, 100)?,
+    max_total: int_in(d, "files.max_total", 327680, 1, 1000000)?,
+    types: types(d, "files.types")?,
+    ttl_s: int_in(d, "session.ttl_s", 28800, 60, 2592000)?,
+    issuer: config::doc_str(d, "auth.issuer")?,
+    audience: config::doc_str(d, "auth.audience")?,
+    user_burst: int_in(d, "limits.user_burst", 60, 1, 100000)?,
+    user_per_s: int_in(d, "limits.user_per_s", 10, 1, 100000)?,
+    anon_burst: int_in(d, "limits.anon_burst", 10, 1, 100000)?,
+    anon_per_s: int_in(d, "limits.anon_per_s", 1, 1, 100000)?,
+  })
+}
+
+// filedrop.toml's text to settings, or the first problem at its line and column.
+pub fn settings(text: Str) -> Result<Settings, Str> {
+  let d = config::parse_doc(text).map_err(|e| "filedrop.toml: " + config::err_text(e))?;
+  read(d).map_err(|e| "filedrop.toml: " + config::err_text(e))
+}
+
+pub fn load(conf: Dir) -> Result<Settings, Str> {
+  let bytes = conf.read("filedrop.toml").map_err(|e| "conf/filedrop.toml: " + e.to_str())?;
+  settings(bytes.try_to_str().ok_or("conf/filedrop.toml is not UTF-8")?)
+}
+
+// ---- names ----
+
+fn lower_alnum(b: Int) -> Bool { (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') }
+
+// `type/subtype` of lowercase letters, digits and `+-.`, each side not empty.
+pub fn valid_type(t: Str) -> Bool {
+  let Some(slash) = t.find("/") else { return false; };
+  if slash == 0 || slash == t.len() - 1 || t.len() > 100 { return false; }
+  let b = t.to_bytes();
+  for i in 0..b.len() {
+    let c = b[i];
+    if i != slash && !(lower_alnum(c) || c == b'+' || c == b'-' || c == b'.') { return false; }
+  }
+  true
+}
+
+// The type a file is served as: what the client sent (its parameters dropped, lowercased) when
+// the settings list it, else application/octet-stream.
+pub fn served_type(s: Settings, sent: Option<Str>) -> Str {
+  let t = sent.unwrap_or("").split(";")[0].trim().to_lowercase();
+  if s.types.contains(t) { t } else { "application/octet-stream" }
+}
+
+// The name a file is shown as: the client's filename after its last `/` or `\` (RFC 7578 4.2),
+// control characters as `_`, at most 255 bytes (whole characters), `file` when nothing is left.
+pub fn display_name(sent: Str) -> Str {
+  let mut start = 0;
+  let b = sent.to_bytes();
+  for i in 0..b.len() { if b[i] == b'/' || b[i] == b'\\' { start = i + 1; } }
+  let mut out = "";
+  for c in sent.slice(start, sent.len()).chars() {
+    let x = c.to_bytes()[0];
+    let ch = if c.len() == 1 && (x < 32 || x == 127) { "_" } else { c };
+    if out.len() + ch.len() > 255 { break; }
+    out = out + ch;
+  }
+  if out == "" || out == "." || out == ".." { "file" } else { out }
+}
+
+// The extension a stored file keeps: the display name's after its last `.`, lowercased, when it
+// is 1 to 8 letters and digits; else none.
+pub fn extension(name: Str) -> Option<Str> {
+  let Some(dot) = name.rfind(".") else { return None; };
+  let ext = name.slice(dot + 1, name.len()).to_lowercase();
+  if ext.len() < 1 || ext.len() > 8 { return None; }
+  for c in ext.to_bytes() { if !lower_alnum(c) { return None; } }
+  Some(ext)
+}
+
+// The name in the `files` directory: the data's SHA-256 in hex and the checked extension.
+// Never the client's name, so no filename reaches a path.
+pub fn stored_name(data: Bytes, name: Str) -> Str {
+  let h = data.sha256().to_hex();
+  match extension(name) { Some(e) => h + "." + e, None => h }
+}
+
+// `attachment` with the name per RFC 6266: `filename` in quotes, every byte outside printable
+// ASCII and every `"` and `\` as `_`; and `filename*` (RFC 8187, UTF-8, percent-encoded) when that
+// changed anything.
+pub fn disposition(name: Str) -> Str {
+  let mut ascii = "".to_bytes();
+  for c in name.to_bytes() { ascii.push(if c < 32 || c > 126 || c == b'"' || c == b'\\' { b'_' } else { c }); }
+  let plain = ascii.to_str();
+  let out = "attachment; filename=\"" + plain + "\"";
+  if plain == name { out } else { out + "; filename*=UTF-8''" + name.url_encode() }
+}
+
+// ---- database ----
+
+// Append only: sqlmigrate refuses an edited or removed step.
+pub fn migrations() -> List<sqlmigrate::Migration> {
+  [
+    sqlmigrate::Migration { version: 1, name: "files", sql: [
+      "CREATE TABLE files (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, stored TEXT NOT NULL, size INTEGER NOT NULL, type TEXT NOT NULL, created_ms INTEGER NOT NULL)",
+      "CREATE INDEX files_owner ON files (owner, id)",
+      "CREATE INDEX files_stored ON files (stored)",
+    ] },
+  ]
+}
+
+// Whether the database has exactly this program's migrations (two queries; per request).
+pub fn ready(db: Db) -> Bool { sqlmigrate::is_current(db, migrations()).unwrap_or(false) }
+
+pub struct Entry { id: Int, owner: Str, name: Str, stored: Str, size: Int, kind: Str, created_ms: Int }
+
+fn entry(r: List<SqlValue>) -> Entry {
+  Entry { id: r[0].as_int().unwrap_or(0), owner: r[1].as_str().unwrap_or(""), name: r[2].as_str().unwrap_or(""),
+    stored: r[3].as_str().unwrap_or(""), size: r[4].as_int().unwrap_or(0), kind: r[5].as_str().unwrap_or(""),
+    created_ms: r[6].as_int().unwrap_or(0) }
+}
+
+const COLS: Str = "id, owner, name, stored, size, type, created_ms";
+
+// The entry with its new id.
+pub fn insert(db: Db, e: Entry) -> Result<Entry, DbErr> {
+  let rows = db.exec_rows("INSERT INTO files (owner, name, stored, size, type, created_ms) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+    [SqlValue::Text(e.owner), SqlValue::Text(e.name), SqlValue::Text(e.stored), SqlValue::Int(e.size), SqlValue::Text(e.kind), SqlValue::Int(e.created_ms)])?;
+  Ok(Entry { id: rows[0][0].as_int().unwrap_or(0), ..e })
+}
+
+// The owner's entries, newest first.
+pub fn list(db: Db, owner: Str) -> Result<List<Entry>, DbErr> {
+  Ok(db.query("SELECT " + COLS + " FROM files WHERE owner = ? ORDER BY id DESC", [SqlValue::Text(owner)])?.map(entry))
+}
+
+// The owner's entry `id`; another owner's is `None`, as a missing one.
+pub fn find(db: Db, owner: Str, id: Int) -> Result<Option<Entry>, DbErr> {
+  let rows = db.query("SELECT " + COLS + " FROM files WHERE id = ? AND owner = ?", [SqlValue::Int(id), SqlValue::Text(owner)])?;
+  if rows.len() == 0 { return Ok(None); }
+  Ok(Some(entry(rows[0])))
+}
+
+// Removes the owner's entry `id`, giving its stored name and whether another entry still uses it.
+pub struct Removed { stored: Str, shared: Bool }
+
+pub fn remove(db: Db, owner: Str, id: Int) -> Result<Option<Removed>, DbErr> {
+  let rows = db.exec_rows("DELETE FROM files WHERE id = ? AND owner = ? RETURNING stored", [SqlValue::Int(id), SqlValue::Text(owner)])?;
+  if rows.len() == 0 { return Ok(None); }
+  let stored = rows[0][0].as_str().unwrap_or("");
+  let left = db.query("SELECT count(*) FROM files WHERE stored = ?", [SqlValue::Text(stored)])?;
+  Ok(Some(Removed { stored: stored, shared: left[0][0].as_int().unwrap_or(0) > 0 }))
+}
+
+pub fn entry_json(e: Entry) -> Json {
+  Json::obj().with("id", Json::Num(e.id)).with("name", Json::Str(e.name)).with("size", Json::Num(e.size))
+    .with("type", Json::Str(e.kind)).with("sha256", Json::Str(e.stored.split(".")[0])).with("created", Json::Str(e.created_ms.iso_utc()))
+}

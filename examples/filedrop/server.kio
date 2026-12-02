@@ -1,0 +1,15 @@
+// filedrop under --listen: log in, upload, list, download, delete; one access line per request.
+// conf/filedrop.toml is read once, at startup (`init`).
+//   FILEDROP_SESSION_KEY=... FILEDROP_LOGIN_KEY=... kio run server.kio --grants server.grants
+mod filedrop;
+mod router;
+mod site;
+
+fn init(conf: Dir) -> Result<filedrop::Settings, Str> { filedrop::load(conf) }
+
+fn main(req: Incoming, res: Outgoing, s: filedrop::Settings, db: Db, files: Dir, hits: Kv, clock: Clock, session: Hmac, login: Hmac, rng: Rng, out: Log) -> Result<(), WebErr> {
+  let r = router::request(req);
+  let sv = site::handle(site::Env { db: db, files: files, hits: hits, clock: clock, session: session, login: login, rng: rng }, s, r);
+  if let Some(line) = site::access(r, sv) { let _ = out.write(line); }
+  router::send(res, sv.res)
+}

@@ -1,0 +1,4 @@
+# token.kio: FILEDROP_LOGIN_KEY=... kio run token.kio --grants token.grants --value sub=NAME
+--dir conf=conf:ro
+--hmac login=env:FILEDROP_LOGIN_KEY
+--clock clock

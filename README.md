@@ -184,6 +184,7 @@ KIO=../kiolang/target/release/kio ./test.sh
 
 [examples/shortlinks](examples/shortlinks) is a link shortener built from nine kiolang libraries (url, jsonschema, encoding, jwt, ratelimit, log, router, sqlmigrate, config), all vendored: URLs normalized and refused by libs/url (http and https only, no user info), 301 redirects that count hits in SQLite, a JSON API whose deletes need an admin's token, and per-client rate limits. The server holds the key with `:verify` only; token.kio mints the tokens. It needs kio 0.1.18 or later.
 
+[examples/filedrop](examples/filedrop) is a file-drop service built from ten kiolang libraries (cookie, multipart, jwt, ratelimit, log, router, sqlmigrate, config, and url and datetime under them), all vendored. A login token, checked with a verify-only key, is traded for a signed `__Host-session` cookie made with a second key. Uploads are `multipart/form-data`, stored under their SHA-256 and never under the client's name, and served as sandboxed attachments with RFC 6266 names. Each owner sees only their own files and is rate limited. It needs kio 0.1.20 or later.
 ## License
 
 MIT or Apache-2.0, as kiolang.

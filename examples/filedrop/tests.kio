@@ -1,0 +1,329 @@
+// filedrop's tests (root: suite.kio): kio test suite.kio --grants tests.grants
+// Settings, the name rules (with properties over filenames), and the service through
+// site::handle over a fresh database and directory, with tokens minted by the test login key.
+mod sqlmigrate;
+mod router;
+mod jwt;
+mod cookie;
+mod multipart;
+mod filedrop;
+mod site;
+
+fn toml(extra: Str) -> Str { "[auth]\nissuer = \"i\"\naudience = \"a\"\n" + extra }
+
+fn settings() -> filedrop::Settings { filedrop::settings(toml("[files]\nmax_bytes = 1000\nmax_files = 2\nmax_total = 1500\ntypes = [\"text/plain\", \"image/png\"]\n")).unwrap() }
+
+fn settings_err(text: Str) -> Str { filedrop::settings(text).unwrap_err() }
+
+// ---- settings
+
+#[test]
+fn the_shipped_settings_load(conf: Dir) {
+  let s = filedrop::load(conf).unwrap();
+  assert_eq([s.max_bytes, s.max_files, s.max_total, s.ttl_s], [262144, 8, 327680, 28800]);
+  assert_eq([s.issuer, s.audience], ["filedrop", "filedrop-login"]);
+  assert(s.types.contains("image/png") && s.types.contains("text/plain"), "types");
+  assert_eq([s.user_burst, s.user_per_s, s.anon_burst, s.anon_per_s], [60, 10, 10, 1]);
+}
+
+#[test]
+fn bad_settings_name_the_key_and_line() {
+  assert_eq(filedrop::settings(toml("")).unwrap().types, []);
+  assert_eq(settings_err(toml("[files]\nmax_bytes = 0\n")), "filedrop.toml: line 5, column 13: `files.max_bytes` must be 1 to 1000000");
+  assert_eq(settings_err(toml("[files]\ntypes = \"text/plain\"\n")), "filedrop.toml: line 5, column 9: `files.types` must be an array of strings");
+  assert_eq(settings_err(toml("[files]\ntypes = [\"Text/HTML; charset=utf-8\"]\n")),
+    "filedrop.toml: line 5, column 9: `files.types` has `Text/HTML; charset=utf-8`: write a lowercase `type/subtype` without parameters");
+  assert_eq(settings_err("[files]\nmax_files = 3\n"), "filedrop.toml: line 1, column 1: missing key `auth.issuer`");
+}
+
+// ---- names
+
+#[test]
+fn names_are_checked() {
+  assert_eq(filedrop::display_name("../../etc/passwd"), "passwd");
+  assert_eq(filedrop::display_name("C:\\Users\\me\\report.PDF"), "report.PDF");
+  assert_eq(filedrop::display_name("dir/"), "file");
+  assert_eq(filedrop::display_name(".."), "file");
+  assert_eq(filedrop::display_name("a\tb\nc"), "a_b_c");
+  assert_eq(filedrop::display_name("x".repeat(300)).len(), 255);
+  assert_eq(filedrop::display_name("é".repeat(200)).len(), 254);
+  assert_eq(filedrop::extension("report.PDF"), Some("pdf"));
+  assert_eq(filedrop::extension("archive.tar.gz"), Some("gz"));
+  assert_eq(filedrop::extension("x.html "), None);
+  assert_eq(filedrop::extension("x.verylongext"), None);
+  assert_eq(filedrop::extension("noext"), None);
+  let h = "hi".to_bytes().sha256().to_hex();
+  assert_eq(filedrop::stored_name("hi".to_bytes(), "Greeting.TXT"), h + ".txt");
+  assert_eq(filedrop::stored_name("hi".to_bytes(), "x.ph p"), h);
+}
+
+#[test]
+fn downloads_are_named_per_rfc_6266() {
+  assert_eq(filedrop::disposition("report.pdf"), "attachment; filename=\"report.pdf\"");
+  assert_eq(filedrop::disposition("a \"b\" c.txt"), "attachment; filename=\"a _b_ c.txt\"; filename*=UTF-8''a%20%22b%22%20c.txt");
+  assert_eq(filedrop::disposition("naïve.txt"), "attachment; filename=\"na__ve.txt\"; filename*=UTF-8''na%C3%AFve.txt");
+  assert_eq(filedrop::disposition("back\\slash"), "attachment; filename=\"back_slash\"; filename*=UTF-8''back%5Cslash");
+}
+
+#[test]
+fn types_are_served_only_from_the_list() {
+  let s = settings();
+  assert_eq(filedrop::served_type(s, Some("text/plain; charset=utf-8")), "text/plain");
+  assert_eq(filedrop::served_type(s, Some("IMAGE/PNG")), "image/png");
+  assert_eq(filedrop::served_type(s, Some("text/html")), "application/octet-stream");
+  assert_eq(filedrop::served_type(s, None), "application/octet-stream");
+  assert(filedrop::valid_type("application/vnd.api+json") && !filedrop::valid_type("text/") && !filedrop::valid_type("a b/c"), "valid_type");
+}
+
+fn ascii_printable(s: Str) -> Bool {
+  for b in s.to_bytes() { if b < 32 || b > 126 { return false; } }
+  true
+}
+
+// Whatever a client calls a file, the stored name is its hash and a short lowercase extension,
+// and the shown name is one path segment without control characters.
+#[test]
+fn any_filename_is_stored_safely(sent: Str, data: Bytes) {
+  for name in [sent, "../" + sent, sent + "/..", "..\\" + sent + ".EXE"] {
+    let shown = filedrop::display_name(name);
+    assert(shown != "" && shown != "." && shown != ".." && shown.len() <= 255, "shown: " + shown);
+    assert(!shown.contains("/") && !shown.contains("\\"), "no separator: " + shown);
+    for b in shown.to_bytes() { assert(b >= 32 && b != 127, "no control byte: " + shown); }
+    let stored = filedrop::stored_name(data, shown);
+    assert_eq(stored.slice(0, 64), data.sha256().to_hex());
+    let ext = stored.slice(64, stored.len());
+    assert(ext == "" || (ext.starts_with(".") && ext.len() >= 2 && ext.len() <= 9), "ext: " + ext);
+    for b in ext.to_bytes() { assert(b == b'.' || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9'), "ext byte: " + ext); }
+  }
+}
+
+// The header is printable ASCII with one quoted string, and `filename*` decodes to the name.
+#[test]
+fn any_name_makes_one_safe_header(sent: Str) {
+  let name = filedrop::display_name(sent);
+  let d = filedrop::disposition(name);
+  assert(ascii_printable(d), "printable: " + d);
+  let quoted = d.strip_prefix("attachment; filename=\"").unwrap();
+  let close = quoted.find("\"").unwrap();
+  let rest = quoted.slice(close + 1, quoted.len());
+  if rest == "" {
+    assert_eq(quoted.slice(0, close), name);
+  } else {
+    assert_eq(rest.strip_prefix("; filename*=UTF-8''").unwrap().url_decode(), Some(name));
+  }
+}
+
+// ---- the service
+
+fn migrated(env: site::Env) { let _ = sqlmigrate::migrate(env.db, filedrop::migrations()).unwrap(); }
+
+fn token(env: site::Env, sub: Str) -> Str {
+  let claims = Json::obj().with("iss", Json::Str("i")).with("aud", Json::Str("a")).with("sub", Json::Str(sub));
+  jwt::issue(env.login, env.clock, claims, 600).unwrap()
+}
+
+fn req(method: Str, target: Str, names: List<Str>, values: List<Str>, body: Bytes) -> router::Request {
+  router::parse(method, target, names, values, body)
+}
+
+fn call(env: site::Env, r: router::Request) -> router::Response { site::handle(env, settings(), r).res }
+
+fn body(res: router::Response) -> Str { res.body.to_str() }
+
+// Logs `who` in, giving the `cookie` header that carries the session.
+fn session(env: site::Env, who: Str) -> Str {
+  let res = call(env, req("POST", "/login", ["authorization"], ["Bearer " + token(env, who)], "".to_bytes()));
+  assert_eq(res.status, 200);
+  let set = router::res_header(res, "set-cookie").unwrap();
+  set.split(";")[0]
+}
+
+const B: Str = "=_filedrop-test-boundary";
+
+fn form(parts: List<multipart::Part>) -> Bytes { multipart::build(parts, B).unwrap() }
+
+fn file(name: Str, ctype: Str, data: Bytes) -> multipart::Part {
+  multipart::Part { name: "file", filename: Some(name), content_type: Some(ctype), headers: [], data: data }
+}
+
+fn post(env: site::Env, c: Str, parts: List<multipart::Part>) -> router::Response {
+  call(env, req("POST", "/files", ["cookie", "content-type"], [c, "multipart/form-data; boundary=\"" + B + "\""], form(parts)))
+}
+
+fn get(env: site::Env, c: Str, target: Str) -> router::Response { call(env, req("GET", target, ["cookie"], [c], "".to_bytes())) }
+
+#[test]
+fn login_sets_a_signed_host_cookie(env: site::Env) {
+  migrated(env);
+  let res = call(env, req("POST", "/login", ["authorization"], ["Bearer " + token(env, "alice")], "".to_bytes()));
+  assert_eq(res.status, 200);
+  assert_eq(body(res), "{\"owner\":\"alice\",\"expires\":\"2026-01-01T08:00:00.000Z\"}");
+  let set = router::res_header(res, "set-cookie").unwrap();
+  assert(set.starts_with("__Host-session=alice~1767254400."), set);
+  assert(set.ends_with("; Path=/; Max-Age=28800; Secure; HttpOnly; SameSite=Lax"), set);
+  // The cookie names its owner on the next request.
+  let c = set.split(";")[0];
+  assert_eq(site::session_owner(env.session, 0, req("GET", "/files", ["cookie"], ["theme=dark; " + c], "".to_bytes())), Ok(Some("alice")));
+}
+
+#[test]
+fn logins_without_a_good_token_are_refused(env: site::Env) {
+  migrated(env);
+  let none = call(env, req("POST", "/login", [], [], "".to_bytes()));
+  assert_eq([none.status.to_str(), body(none)], ["401", "{\"error\":\"log in with a bearer token from token.kio\"}"]);
+  let t = token(env, "alice");
+  let forged = call(env, req("POST", "/login", ["authorization"], ["Bearer " + t.slice(0, t.len() - 2) + "AA"], "".to_bytes()));
+  assert_eq(body(forged), "{\"error\":\"token refused: bad signature\"}");
+  // A session cookie is not a login token.
+  let c = session(env, "alice");
+  let swapped = call(env, req("POST", "/login", ["authorization"], ["Bearer " + c.slice(15, c.len())], "".to_bytes()));
+  assert_eq(swapped.status, 401);
+  let wrong_aud = jwt::issue(env.login, env.clock, Json::obj().with("iss", Json::Str("i")).with("aud", Json::Str("b")).with("sub", Json::Str("x")), 600).unwrap();
+  assert_eq(body(call(env, req("POST", "/login", ["authorization"], ["Bearer " + wrong_aud], "".to_bytes()))), "{\"error\":\"token refused: claim: `aud` does not include `a`\"}");
+}
+
+#[test]
+fn files_need_a_good_session(env: site::Env) {
+  migrated(env);
+  assert_eq(body(get(env, "", "/files")), "{\"error\":\"no session; POST /login with a bearer token first\"}");
+  let c = session(env, "alice");
+  assert_eq(get(env, c, "/files").status, 200);
+  // Any one changed byte, another owner's name, or a value signed for another cookie is refused.
+  let forged = c.replace("alice~", "bob~");
+  assert_eq(body(get(env, forged, "/files")), "{\"error\":\"session refused: bad signature; log in again\"}");
+  let other = "__Host-session=" + cookie::sign(env.session, "theme", "alice~9999999999").unwrap();
+  assert_eq(get(env, other, "/files").status, 401);
+  // Expired: at its expiry second.
+  assert_eq(site::session_owner(env.session, 1767254400000, req("GET", "/", ["cookie"], [c], "".to_bytes())), Err(router::error(401, "session expired; log in again")));
+  // An expired or forged cookie does not stop a login.
+  let again = call(env, req("POST", "/login", ["cookie", "authorization"], [forged, "Bearer " + token(env, "alice")], "".to_bytes()));
+  assert_eq(again.status, 200);
+  // Logging out clears the cookie.
+  let out = call(env, req("POST", "/logout", ["cookie"], [c], "".to_bytes()));
+  assert_eq(out.status, 204);
+  assert_eq(router::res_header(out, "set-cookie"), Some("__Host-session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"));
+}
+
+#[test]
+fn upload_list_download_delete(env: site::Env) {
+  migrated(env);
+  let c = session(env, "alice");
+  let png = "89504e470d0a1a0a00ff0d0a2d2d".from_hex().unwrap();
+  let up = post(env, c, [file("notes.txt", "text/plain", "hello\n".to_bytes()), file("../../pixel.PNG", "image/png", png)]);
+  assert_eq(up.status, 201);
+  let h = png.sha256().to_hex();
+  let j = body(up).parse_json().unwrap().get_list("files").unwrap();
+  assert_eq(j[1].to_json(), "{\"id\":2,\"name\":\"pixel.PNG\",\"size\":14,\"type\":\"image/png\",\"sha256\":\"" + h + "\",\"created\":\"2026-01-01T00:00:00.000Z\"}");
+  // Stored under the hash, never the client's name.
+  let mut both = [h + ".png", "hello\n".to_bytes().sha256().to_hex() + ".txt"];
+  both.sort();
+  assert_eq(env.files.list(""), Ok(both));
+  let listed = body(get(env, c, "/files")).parse_json().unwrap().get_list("files").unwrap();
+  assert_eq(listed.map(|x: Json| x.get_str("name").unwrap_or("")), ["pixel.PNG", "notes.txt"]);
+  let d = get(env, c, "/files/2");
+  assert_eq(d.status, 200);
+  assert_eq(d.body, png);
+  assert_eq(router::res_header(d, "content-type"), Some("image/png"));
+  assert_eq(router::res_header(d, "content-disposition"), Some("attachment; filename=\"pixel.PNG\""));
+  assert_eq(router::res_header(d, "content-security-policy"), Some("sandbox"));
+  assert_eq(router::res_header(d, "x-content-type-options"), Some("nosniff"));
+  // Another owner sees none of it.
+  let b = session(env, "bob");
+  assert_eq(body(get(env, b, "/files")), "{\"files\":[]}");
+  assert_eq(get(env, b, "/files/2").status, 404);
+  assert_eq(call(env, req("DELETE", "/files/2", ["cookie"], [b], "".to_bytes())).status, 404);
+  // bob uploads the same bytes: one stored file, two entries; alice's delete keeps it for bob.
+  assert_eq(post(env, b, [file("same.png", "image/png", png)]).status, 201);
+  assert_eq(call(env, req("DELETE", "/files/2", ["cookie"], [c], "".to_bytes())).status, 204);
+  assert_eq(get(env, c, "/files/2").status, 404);
+  assert_eq(get(env, b, "/files/3").body, png);
+  assert_eq(call(env, req("DELETE", "/files/3", ["cookie"], [b], "".to_bytes())).status, 204);
+  assert_eq(env.files.list(""), Ok(["hello\n".to_bytes().sha256().to_hex() + ".txt"]));
+  assert_eq(body(call(env, req("DELETE", "/files/x", ["cookie"], [b], "".to_bytes()))), "{\"error\":\"path parameter `id` must be an integer\"}");
+}
+
+#[test]
+fn bad_uploads_say_why(env: site::Env) {
+  migrated(env);
+  let c = session(env, "alice");
+  let big = post(env, c, [file("big.bin", "application/octet-stream", "x".repeat(1001).to_bytes())]);
+  assert_eq([big.status.to_str(), body(big)], ["413", "{\"error\":\"`big.bin` is 1001 bytes; at most 1000\"}"]);
+  let three = [file("a", "text/plain", "a".to_bytes()), file("b", "text/plain", "b".to_bytes()), file("c", "text/plain", "c".to_bytes())];
+  assert_eq(body(post(env, c, three)), "{\"error\":\"3 files; at most 2 an upload\"}");
+  let two = [file("a", "text/plain", "a".repeat(800).to_bytes()), file("b", "text/plain", "b".repeat(800).to_bytes())];
+  assert_eq(body(post(env, c, two)), "{\"error\":\"1600 bytes of files; at most 1500 an upload\"}");
+  // Nothing of a refused upload is kept.
+  assert_eq(env.files.list(""), Ok([]));
+  let field = multipart::Part { name: "title", filename: None, content_type: None, headers: [], data: "t".to_bytes() };
+  assert_eq(body(post(env, c, [field])), "{\"error\":\"no file in the form: send each as a part with a filename\"}");
+  let json = call(env, req("POST", "/files", ["cookie", "content-type"], [c, "application/json"], "{}".to_bytes()));
+  assert_eq([json.status.to_str(), body(json)], ["415", "{\"error\":\"content type is `application/json`, not multipart/form-data\"}"]);
+  let cut = call(env, req("POST", "/files", ["cookie", "content-type"], [c, "multipart/form-data; boundary=x"], "--x\r\n".to_bytes()));
+  assert_eq(cut.status, 400);
+  // A type outside the list is served as bytes.
+  let html = post(env, c, [file("page.html", "text/html", "<script>alert(1)</script>".to_bytes())]);
+  assert_eq(body(html).parse_json().unwrap().get_list("files").unwrap()[0].get_str("type"), Some("application/octet-stream"));
+}
+
+#[test]
+fn the_unmigrated_database_is_refused(env: site::Env) {
+  let res = call(env, req("POST", "/login", [], [], "".to_bytes()));
+  assert_eq([res.status.to_str(), body(res)], ["503", "{\"error\":\"the database schema is not this program's; run migrate.kio first\"}"]);
+  assert_eq(call(env, req("GET", "/nope", [], [], "".to_bytes())).status, 404);
+  assert_eq(call(env, req("PUT", "/files", [], [], "".to_bytes())).status, 405);
+}
+
+#[test]
+fn callers_are_rate_limited(env: site::Env) {
+  migrated(env);
+  // Without a session, everyone shares the anonymous bucket (10, then 1 a second).
+  let mut codes: List<Int> = [];
+  for _ in 0..11 { codes.push(call(env, req("POST", "/login", [], [], "".to_bytes())).status); }
+  assert_eq(codes[9], 401);
+  let last = call(env, req("POST", "/login", [], [], "".to_bytes()));
+  assert_eq([last.status.to_str(), router::res_header(last, "retry-after").unwrap_or("")], ["429", "1"]);
+  // An owner has a bucket of their own.
+  let c = "__Host-session=" + cookie::sign(env.session, site::SESSION, "alice~1767254400").unwrap();
+  let res = get(env, c, "/files");
+  assert_eq([res.status.to_str(), router::res_header(res, "x-ratelimit-remaining").unwrap_or("")], ["200", "59"]);
+}
+
+#[test]
+fn access_lines_name_the_owner(env: site::Env) {
+  migrated(env);
+  let c = "__Host-session=" + cookie::sign(env.session, site::SESSION, "alice~1767254400").unwrap();
+  let r = req("GET", "/files?secret=1", ["cookie", "x-request-id"], [c, "t-1"], "".to_bytes());
+  let line = site::access(r, site::handle(env, settings(), r)).unwrap();
+  assert_eq(line, "level=info msg=request request_id=t-1 client=alice method=GET path=/files status=200");
+}
+
+// Any file a client sends comes back byte for byte, named as display_name says.
+#[test]
+fn any_upload_downloads_exactly(env: site::Env, sent: Str, data: Bytes) {
+  assume(data.find(("--" + B).to_bytes()).is_none());
+  migrated(env);
+  let c = "__Host-session=" + cookie::sign(env.session, site::SESSION, "p~1767254400").unwrap();
+  let name = sent.replace("\r", "").replace("\n", "").replace("\0", "");
+  let up = post(env, c, [file(name, "text/plain", data)]);
+  if data.len() == 0 && name == "" { assert_eq(up.status, 400); return; }
+  assert_eq(up.status, 201);
+  let d = get(env, c, "/files/1");
+  assert_eq(d.body, data);
+  assert_eq(router::res_header(d, "content-disposition"), Some(filedrop::disposition(filedrop::display_name(name))));
+}
+
+// Random bytes as a body, or a good body with one byte changed, never take the server down.
+#[test]
+fn any_body_gets_an_answer(env: site::Env, junk: Bytes, at: Int, to: Int) {
+  migrated(env);
+  let c = "__Host-session=" + cookie::sign(env.session, site::SESSION, "p~1767254400").unwrap();
+  let ct = "multipart/form-data; boundary=\"" + B + "\"";
+  let r = call(env, req("POST", "/files", ["cookie", "content-type"], [c, ct], junk));
+  assert(r.status == 400 || r.status == 201, "status " + r.status.to_str());
+  let good = form([file("a.txt", "text/plain", junk)]);
+  let mut bad = "".to_bytes();
+  let i = ((at % good.len()) + good.len()) % good.len();
+  for j in 0..good.len() { bad.push(if j == i { ((to % 256) + 256) % 256 } else { good[j] }); }
+  let s = call(env, req("POST", "/files", ["cookie", "content-type"], [c, ct], bad)).status;
+  assert(s == 400 || s == 201 || s == 413, "status " + s.to_str());
+}

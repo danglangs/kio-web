@@ -1,0 +1,169 @@
+#!/bin/bash
+# filedrop end to end: kio's checks and tests, the split of authority, then the server under
+# --listen: login and the cookie round trip (its MAC checked by openssl, independently of kio),
+# upload text and binary, list, download byte-exact, delete, a forged cookie refused, a file over
+# the limit refused, a path-like filename stored under its hash, the anonymous rate limit, and a
+# restart that keeps the files. No Python. KIO=path/to/kio.
+set -euo pipefail
+status=1
+KIO=${KIO:-kio}
+cd "$(dirname "$0")"
+store=$(mktemp -d)
+server=
+stop() { if [ -n "$server" ]; then kill $server 2>/dev/null; wait $server 2>/dev/null || true; server=; fi; }
+trap 'stop; rm -rf "$store"; exit $status' EXIT
+n=0
+want() { [ "$2" = "$3" ] || { echo "FAIL $1: want '$3', got '$2'"; exit 1; }; n=$((n + 1)); }
+has() { case "$2" in *"$3"*) n=$((n + 1)) ;; *) echo "FAIL $1: want '$3' in '$2'"; exit 1 ;; esac; }
+# unpadded base64url HMAC-SHA256 of $2 under the key in file $1
+mac() { printf '%s' "$2" | openssl dgst -sha256 -hmac "$(head -1 "$1")" -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+# ---- kio: each program checks against its grants; the tests pass.
+"$KIO" check server.kio --grants server.grants >/dev/null || { "$KIO" check server.kio --grants server.grants; exit 1; }
+"$KIO" check token.kio --grants token.grants --value sub=x >/dev/null
+"$KIO" check migrate.kio >/dev/null
+"$KIO" test suite.kio --grants tests.grants >/dev/null || { "$KIO" test suite.kio --grants tests.grants; exit 1; }
+# What each program may do: the server signs cookies but only verifies login tokens; token.kio signs them.
+want "server authority" "$("$KIO" check server.kio --grants server.grants | grep '^main ' | sed 's/^main *: //')" \
+    "req body header_names header_values method target, res send, db exec_rows query, files read remove write, hits get swap, clock now_ms, session sign verify, login verify, rng bytes, out write"
+want "server init" "$("$KIO" check server.kio --grants server.grants | grep '^init ' | sed 's/^init *: //')" "conf read"
+want "token authority" "$("$KIO" check token.kio --grants token.grants --value sub=x | grep '^main ' | sed 's/^main *: //')" \
+    "conf read, login sign, clock now_ms, sub get"
+want "migrate authority" "$("$KIO" check migrate.kio | grep '^main ' | sed 's/^main *: //')" "db query transaction"
+want "server login on sign" "$("$KIO" check server.kio --grants server.grants --hmac session=env:S:verify 2>&1 | head -1)" \
+    'kio: `session` is granted `:verify` but the program can sign with it'
+want "token on :verify" "$("$KIO" check token.kio --grants token.grants --value sub=x --hmac login=env:K:verify 2>&1 | head -1)" \
+    'kio: `login` is granted `:verify` but the program can sign with it'
+want "server on :ro files" "$("$KIO" check server.kio --grants server.grants --dir files=store:ro 2>&1 | head -1)" \
+    'kio: `files` is granted `:ro` but the program can write it (`files write`)'
+
+# ---- the server
+mkdir "$store/conf" "$store/files"
+sed -e 's|^max_bytes = .*|max_bytes = 65536|' -e 's|^anon_burst = .*|anon_burst = 30|' conf/filedrop.toml >"$store/conf/filedrop.toml"
+db=$store/filedrop.db
+printf 'filedrop-e2e-session-%s\n' "$$" >"$store/session.key"
+printf 'filedrop-e2e-login-%s\n' "$$" >"$store/login.key"
+export FILEDROP_SESSION_KEY=$(head -1 "$store/session.key") FILEDROP_LOGIN_KEY=$(head -1 "$store/login.key")
+grep -v -e '^--dir ' -e '^--db ' -e '^--log ' -e '^--listen ' server.grants >"$store/server.grants"
+grep -v -e '^--dir ' token.grants >"$store/token.grants"
+base=
+start() {
+    "$KIO" run server.kio --grants "$store/server.grants" --dir conf="$store/conf:ro" --dir files="$store/files" --db db="$db" \
+        --log out="$store/server.log" --audit "$store/audit.log" --listen 127.0.0.1:0 >"$store/server.out" 2>&1 & server=$!
+    for i in $(seq 50); do
+        base=$(sed -n "s/^listening on //p" "$store/server.out")
+        [ -n "$base" ] && return
+        sleep 0.2
+    done
+    echo "server did not start"; cat "$store/server.out"; exit 1
+}
+token() { "$KIO" run token.kio --grants "$store/token.grants" --dir conf="$store/conf:ro" --value sub=$1 2>>"$store/stderr"; }
+code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+
+# Before migrating, the server refuses to serve.
+start
+want "unmigrated" "$(curl -s -w ' %{http_code}' -X POST $base/login)" '{"error":"the database schema is not this program'"'"'s; run migrate.kio first"} 503'
+want "migrate" "$("$KIO" run migrate.kio --db db="$db" 2>>"$store/stderr")" 'applied 1'
+want "migrate again" "$("$KIO" run migrate.kio --db db="$db" 2>>"$store/stderr")" 'up to date'
+
+# Login: a token from token.kio (its MAC checked by openssl) becomes a signed __Host- cookie.
+tok=$(token alice)
+IFS=. read -r th tp ts <<<"$tok"
+want "token mac" "$(mac "$store/login.key" "$th.$tp")" "$ts"
+want "no token" "$(curl -s -w ' %{http_code}' -X POST $base/login)" '{"error":"log in with a bearer token from token.kio"} 401'
+want "forged token" "$(code -X POST -H "authorization: Bearer $th.$tp.$(mac "$store/session.key" "$th.$tp")" $base/login)" 401
+heads=$(curl -s -D - -o "$store/login.json" -X POST -H "authorization: Bearer $tok" $base/login | tr -d '\r')
+has "login 200" "$heads" "HTTP/1.1 200"
+has "login body" "$(cat "$store/login.json")" '{"owner":"alice","expires":"'
+set_cookie=$(echo "$heads" | sed -n 's/^set-cookie: //p')
+has "host cookie" "$set_cookie" "; Path=/; Max-Age=28800; Secure; HttpOnly; SameSite=Lax"
+cookie=${set_cookie%%;*}
+value=${cookie#__Host-session=}
+want "cookie mac" "$(mac "$store/session.key" "__Host-session=${value%.*}")" "${value##*.}"
+want "cookie round trip" "$(curl -s -H "cookie: theme=dark; $cookie" $base/files)" '{"files":[]}'
+
+# Forged cookies: another owner's name, a MAC under another key, none at all.
+expiry=${value%.*}; expiry=${expiry#alice~}
+bob="bob~$expiry"
+want "forged owner" "$(curl -s -w ' %{http_code}' -H "cookie: __Host-session=$bob.${value##*.}" $base/files)" \
+    '{"error":"session refused: bad signature; log in again"} 401'
+want "forged key" "$(code -H "cookie: __Host-session=$bob.$(mac "$store/login.key" "__Host-session=$bob")" $base/files)" 401
+want "no cookie" "$(curl -s -w ' %{http_code}' $base/files)" '{"error":"no session; POST /login with a bearer token first"} 401'
+# A cookie signed with the session key by openssl is accepted: the format is the documented one.
+want "openssl cookie" "$(code -H "cookie: __Host-session=$bob.$(mac "$store/session.key" "__Host-session=$bob")" $base/files)" 200
+# A forged cookie does not stop a login.
+want "login over forged" "$(code -X POST -H "cookie: __Host-session=$bob.x" -H "authorization: Bearer $tok" $base/login)" 200
+
+# Upload a text file and a binary one (NUL, CR LF and `--` inside, and random bytes).
+printf 'hello, filedrop\n' >"$store/notes.txt"
+{ printf '\x89PNG\r\n\x1a\n\0\0\r\n--\r\n'; head -c 20000 /dev/urandom; } >"$store/pixel.png"
+out=$(curl -s -w ' %{http_code}' -H "cookie: $cookie" -F "file=@$store/notes.txt;type=text/plain" -F "file=@$store/pixel.png;type=image/png" $base/files)
+want "upload" "${out##* }" 201
+has "upload text" "$out" '{"id":1,"name":"notes.txt","size":16,"type":"text/plain","sha256":"'"$(openssl dgst -sha256 -r "$store/notes.txt" | cut -c1-64)"'"'
+has "upload binary" "$out" '{"id":2,"name":"pixel.png","size":20016,"type":"image/png"'
+png_hash=$(openssl dgst -sha256 -r "$store/pixel.png" | cut -c1-64)
+want "stored by hash" "$(ls "$store/files" | sort | tr '\n' ' ')" "$(printf '%s\n' "$png_hash.png" "$(openssl dgst -sha256 -r "$store/notes.txt" | cut -c1-64).txt" | sort | tr '\n' ' ')"
+cmp -s "$store/pixel.png" "$store/files/$png_hash.png"; n=$((n + 1))
+
+# List, newest first; download byte-exact with the stored type and a quoted name.
+has "list" "$(curl -s -H "cookie: $cookie" $base/files)" '{"files":[{"id":2,"name":"pixel.png"'
+heads=$(curl -s -D - -o "$store/got.png" -H "cookie: $cookie" $base/files/2 | tr -d '\r')
+cmp "$store/pixel.png" "$store/got.png"; n=$((n + 1))
+has "download type" "$heads" "content-type: image/png"
+has "download name" "$heads" 'content-disposition: attachment; filename="pixel.png"'
+has "sandboxed" "$heads" "content-security-policy: sandbox"
+has "nosniff" "$heads" "x-content-type-options: nosniff"
+want "text back" "$(curl -s -H "cookie: $cookie" $base/files/1)" "hello, filedrop"
+
+# A path-like filename is stored under the hash and shown as its last segment; HTML is served as bytes.
+printf '<script>alert(1)</script>' >"$store/evil"
+out=$(curl -s -H "cookie: $cookie" -F "file=@$store/evil;filename=../../etc/cron.d/x.HTML;type=text/html" $base/files)
+has "path-like" "$out" '{"id":3,"name":"x.HTML","size":25,"type":"application/octet-stream"'
+evil_hash=$(openssl dgst -sha256 -r "$store/evil" | cut -c1-64)
+[ -f "$store/files/$evil_hash.html" ] && [ ! -e "$store/etc" ] && [ ! -e "$store/../etc/cron.d/x.HTML" ]; n=$((n + 1))
+has "served as bytes" "$(curl -s -D - -o /dev/null -H "cookie: $cookie" $base/files/3 | tr -d '\r')" "content-type: application/octet-stream"
+# A name with a quote (curl, as browsers, sends it as `%22`: kept as sent) and non-ASCII:
+# RFC 6266 quoted with `_` for each byte outside printable ASCII, and filename*.
+out=$(curl -s -H "cookie: $cookie" -F "file=@$store/notes.txt;filename=\"r\\\"é.txt\"" $base/files)
+has "quoted name" "$(curl -s -D - -o /dev/null -H "cookie: $cookie" $base/files/4 | tr -d '\r')" \
+    "content-disposition: attachment; filename=\"r%22__.txt\"; filename*=UTF-8''r%2522%C3%A9.txt"
+
+# Over the limit (64 KB here): 413, and nothing stored.
+head -c 70000 /dev/urandom >"$store/big.bin"
+want "too big" "$(curl -s -w ' %{http_code}' -H "cookie: $cookie" -F "file=@$store/big.bin" $base/files)" \
+    '{"error":"`big.bin` is 70000 bytes; at most 65536"} 413'
+want "not multipart" "$(code -H "cookie: $cookie" -H 'content-type: application/json' -d '{}' $base/files)" 415
+want "files kept" "$(ls "$store/files" | wc -l | tr -d ' ')" 3
+
+# Owners are apart; delete removes the entry and, when no other entry shares it, the file.
+bob_cookie=$(curl -s -D - -o /dev/null -X POST -H "authorization: Bearer $(token bob)" $base/login | tr -d '\r' | sed -n 's/^set-cookie: \([^;]*\).*/\1/p')
+want "bob sees none" "$(curl -s -H "cookie: $bob_cookie" $base/files)" '{"files":[]}'
+want "bob cannot read" "$(code -H "cookie: $bob_cookie" $base/files/2)" 404
+want "bob cannot delete" "$(code -X DELETE -H "cookie: $bob_cookie" $base/files/2)" 404
+want "delete" "$(code -X DELETE -H "cookie: $cookie" $base/files/2)" 204
+want "deleted" "$(code -H "cookie: $cookie" $base/files/2)" 404
+[ ! -e "$store/files/$png_hash.png" ]; n=$((n + 1))
+want "delete again" "$(code -X DELETE -H "cookie: $cookie" $base/files/2)" 404
+
+# Logout clears the cookie.
+has "logout" "$(curl -s -D - -o /dev/null -X POST $base/logout | tr -d '\r')" "set-cookie: __Host-session=; Path=/; Max-Age=0;"
+
+# Without a session everyone shares one bucket (30 here): it runs out; an owner is unaffected.
+codes=$(for i in $(seq 32); do code $base/files; echo -n ' '; done)
+has "anon 429" "$codes" "429"
+has "retry-after" "$(curl -s -D - -o /dev/null $base/files | tr -d '\r')" "retry-after: "
+want "owner unaffected" "$(code -H "cookie: $cookie" $base/files)" 200
+
+# Access lines: one per request, with its id and owner, never the query.
+curl -s -o /dev/null -H 'x-request-id: e2e-1' -H "cookie: $cookie" "$base/files/1?token=secret"
+has "access log" "$(cat "$store/server.log")" "level=info msg=request request_id=e2e-1 client=alice method=GET path=/files/1 status=200"
+has "access 401" "$(cat "$store/server.log")" "level=warn msg=request request_id="
+want "no query logged" "$(grep -c 'token=secret' "$store/server.log" || true)" 0
+
+# Restart: the entries and files stay; the session cookie still works (same key).
+stop
+start
+want "restart keeps" "$(curl -s -H "cookie: $cookie" $base/files/1)" "hello, filedrop"
+stop
+echo "ok: $n checks"
+status=0

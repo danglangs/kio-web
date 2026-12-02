@@ -1,0 +1,15 @@
+# server.kio: FILEDROP_SESSION_KEY=... FILEDROP_LOGIN_KEY=... kio run server.kio --grants server.grants
+# `session` signs and checks cookies; `login` only checks tokens: the server cannot mint one (token.kio does).
+--dir conf=conf:ro
+--dir files=store
+--db db=filedrop.db
+--kv hits=:memory:
+--clock clock
+--hmac session=env:FILEDROP_SESSION_KEY
+--hmac login=env:FILEDROP_LOGIN_KEY:verify
+--rng rng
+--log out=server.log
+--listen 127.0.0.1:8080
+# An upload is hashed (Bytes.sha256, about 130 fuel a byte): files.max_total (320 KB) needs about
+# 45 M; the default 10 M a request holds about 70 KB (kiolang libs/FRICTION.md, LIB45 rows).
+--fuel 60000000
