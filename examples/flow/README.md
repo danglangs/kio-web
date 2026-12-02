@@ -184,12 +184,12 @@ tests::take       : none
 `kio check worker.kio --base app.kio` (the worker against the F1.1 server; they are different programs, so this reads as the move from one to the other):
 
 ```
+authority added (exit 3); --detail lists each function
 ~ db: Db (+query)
 + dest: Http (send POST)
 - req: Incoming (body header_names header_values method target)
 - res: Outgoing (send)
 - key: Hmac (verify)
-authority added (exit 3); --detail lists each function
 ```
 
 ## Tests
@@ -299,9 +299,9 @@ router::send     : res send
 `kio check app.kio --base <F1.2>/app.kio` and the same for the worker (`--detail` for the per-function lines):
 
 ```
+authority added (exit 3); --detail lists each function
 ~ db: Db (+query)
 + tokens: Kv (get)
-authority added (exit 3); --detail lists each function
 
 dep api removed
 dep router added
@@ -309,8 +309,8 @@ dep web removed
 ```
 
 ```
-~ db: Db (+exec_rows)
 authority added (exit 3); --detail lists each function
+~ db: Db (+exec_rows)
 
 dep api removed
 dep router added
@@ -395,6 +395,7 @@ Files: [schema.kio](schema.kio) (the migrations, `ready`, `migrate`), [migrate.k
 `kio check app.kio --base <F1.3>/app.kio` (the same lines with `--detail`):
 
 ```
+grants unchanged; new functions reach: admin::ready, flow::ingest, flow::requeue, schema::ready, sqlmigrate::applied (exit 3: review these)
 - admin::find: db exec
 - admin::list: db exec
 + admin::ready: db query
@@ -404,7 +405,6 @@ Files: [schema.kio](schema.kio) (the migrations, `ready`, `migrate`), [migrate.k
 + flow::requeue: db query
 + schema::ready: db query
 + sqlmigrate::applied: db query
-authority added (exit 3)
 
 dep sqlmigrate added
 ```
@@ -412,15 +412,15 @@ dep sqlmigrate added
 `kio check worker.kio --base <F1.3>/worker.kio`:
 
 ```
+grants unchanged; new functions reach: schema::ready, sqlmigrate::applied (exit 3: review these)
 - flow::init: db exec
 + schema::ready: db query
 + sqlmigrate::applied: db query
-authority added (exit 3)
 
 dep sqlmigrate added
 ```
 
-`main`'s line is unchanged for both (`kio review` says `grants unchanged; new functions reach: ..`): the exit 3 is new functions that read. The read routes (`GET /jobs`, `GET /jobs/:id`) lost `db exec` (F1.3's `init` wrote on every request). Neither the server nor the worker can migrate: `transaction` is only in migrate.kio.
+`main`'s line is unchanged for both (the first line says so; before kiolang H60 it read `authority added (exit 3)`, FRICTION-F1.4.md 10): the exit 3 is new functions that read. The read routes (`GET /jobs`, `GET /jobs/:id`) lost `db exec` (F1.3's `init` wrote on every request). Neither the server nor the worker can migrate: `transaction` is only in migrate.kio.
 
 New programs (no base):
 
@@ -451,13 +451,16 @@ Not shown by kio: that `last_error` holds no secret (it is a status or an `HttpE
 
 F1.2-F1.4's queue moved to kiolang's [libs/jobqueue](https://github.com/danglangs/kiolang/tree/main/libs/jobqueue), vendored as [vendor/jobqueue.kio](../../vendor/jobqueue.kio) and pinned in [kio.deps](kio.deps). Its SQL, states, lease fencing, backoff and the F1.2 model property are the library's, tested there. flow.kio keeps `store`, `claim`, `try_claim`, `finish`, `requeue`, `requeue_dead`, `counts`, `jobs`, `rows`, `backoff_ms` and `Job` as thin wrappers with the same signatures, so tests.kio, cli.kio's tests and test.sh are unchanged; admin.kio reads through `jobqueue::list`/`get`, cli.kio's `dead` and `requeue` too. schema.kio's migrations are `jobqueue::migrations(queue(), 1)` for table `jobs` (since kiolang LIB39 `sqlmigrate::Migration`s; step 2 keeps F1.4's name `last_error`), byte for byte F1.4's (a new test, `the_migrations_are_f14s`, holds the two hashes), so a database migrated before reads as current.
 
-`kio check <prog>.kio --base <F1.4>/<prog>.kio`: every `main` line unchanged; the diff is only the library functions now reached (exit 3 for new lines, FRICTION-F1.4.md 10 again):
+`kio check <prog>.kio --base <F1.4>/<prog>.kio`: every `main` line unchanged; the diff is only the library functions now reached (first lines, then the function lines):
 
 ```
-app.kio:     + jobqueue::enqueue: db exec  + jobqueue::get: db query  + jobqueue::list: db query  + jobqueue::requeue: db exec
-worker.kio:  - flow::try_claim: db exec_rows  + jobqueue::claim: db exec exec_rows query  + jobqueue::done: db exec
+app.kio:     grants unchanged; new functions reach: jobqueue::enqueue, jobqueue::get, jobqueue::list, jobqueue::requeue (exit 3: review these)
+             + jobqueue::enqueue: db exec  + jobqueue::get: db query  + jobqueue::list: db query  + jobqueue::requeue: db exec
+worker.kio:  grants unchanged; new functions reach: jobqueue::claim, jobqueue::done, jobqueue::fail, jobqueue::try_claim (exit 3: review these)
+             - flow::try_claim: db exec_rows  + jobqueue::claim: db exec exec_rows query  + jobqueue::done: db exec
              + jobqueue::fail: db exec  + jobqueue::try_claim: db exec_rows
-cli.kio:     + jobqueue::counts: db query  + jobqueue::get: db query  + jobqueue::list: db query
+cli.kio:     grants unchanged; new functions reach: jobqueue::counts, jobqueue::get, jobqueue::list, jobqueue::requeue, jobqueue::requeue_dead (exit 3: review these)
+             + jobqueue::counts: db query  + jobqueue::get: db query  + jobqueue::list: db query
              + jobqueue::requeue: db exec  + jobqueue::requeue_dead: db exec
 migrate.kio, token.kio: no change in authority
 ```

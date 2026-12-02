@@ -1,2 +1,2 @@
-+ slack: Http (send_all)
 authority added (exit 3); --detail lists each function
++ slack: Http (send_all POST)

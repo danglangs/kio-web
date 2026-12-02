@@ -56,31 +56,31 @@ main              : req body header_names header_values method target, res send
 **Step 2, verify signatures** ([step2.diff](steps/step2.diff)): the program can verify, and read the clock.
 
 ```
+authority added (exit 3); --detail lists each function
 + stripe: Hmac (verify)
 + now: Clock (now_ms)
-authority added (exit 3); --detail lists each function
 ```
 
 **Step 3, store and dedupe** ([step3.diff](steps/step3.diff)): a database and a log.
 
 ```
+authority added (exit 3); --detail lists each function
 + db: Db (exec)
 + log: Log (write)
-authority added (exit 3); --detail lists each function
 ```
 
 **Step 4, notify chat** ([step4.diff](steps/step4.diff)): one outbound host, `send_all` of POSTs only.
 
 ```
-+ slack: Http (send_all POST)
 authority added (exit 3); --detail lists each function
++ slack: Http (send_all POST)
 ```
 
 **Step 5, retry pending** ([step5.diff](steps/step5.diff)): no new grant; `main` gains `db query`, and one helper does the retrying.
 
 ```
-~ db: Db (+query)
 authority added (exit 3); --detail lists each function
+~ db: Db (+query)
 ```
 
 The final report, less the `web::` helpers and the functions with no authority:
