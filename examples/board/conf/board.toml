@@ -18,7 +18,7 @@ csrf_max_age_s = 3600     # a form left open longer must be loaded again
 
 [posts]
 max_title = 120           # bytes
-max_body = 4000           # bytes of Markdown (at most 4000), rendered once when posted: up to 17.3 M fuel
+max_body = 4000           # bytes of Markdown (at most 4000), rendered once when posted: up to 15.5 M fuel
 threads_per_page = 30
 posts_per_page = 20
 

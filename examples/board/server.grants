@@ -11,6 +11,6 @@
 --rng rng
 --log out=server.log
 --listen 127.0.0.1:8080
-# A post's Markdown is rendered when it is posted: up to about 4,300 fuel a byte (a 4,000-byte list
-# of one-word items: 17.3 M, the whole request 19.0 M), over the default 10 M; 25 M leaves about 24%.
---fuel 25000000
+# A post's Markdown is rendered when it is posted: up to about 3,900 fuel a byte (4,000 bytes of
+# `- - *_` lines: 16.1 M for the whole request), over the default 10 M; 20 M leaves 25%.
+--fuel 20000000

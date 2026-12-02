@@ -17,7 +17,7 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | retry.kio | kiolang `libs/retry/retry.kio`, used by examples/monitor |
 | jwt.kio | kiolang `libs/jwt/jwt.kio` (LIB28), used by examples/monitor and examples/shortlinks; examples/filedrop |
 | template.kio | kiolang `libs/template/template.kio`, used by examples/monitor; examples/board; re-copied at LIB52 (`render_in`) |
-| markdown.kio | kiolang `libs/markdown/markdown.kio`, used by examples/monitor; examples/board |
+| markdown.kio | kiolang `libs/markdown/markdown.kio`, used by examples/monitor; examples/board; re-copied at P23 (worst case 4,306 -> 1,455 fuel a byte) and LIB53 (emphasis no longer crosses a link's bounds) |
 | ratelimit.kio | kiolang `libs/ratelimit/ratelimit.kio`, used by examples/monitor and examples/shortlinks; examples/filedrop; re-copied at H64 (`peer_key`, kiolang 6ad9930) |
 | log.kio | kiolang `libs/log/log.kio`, used by examples/monitor, examples/etl and examples/shortlinks; examples/filedrop |
 | csv.kio | kiolang `libs/csv/csv.kio`, used by examples/etl (LIB33) |

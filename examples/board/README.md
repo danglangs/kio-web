@@ -118,34 +118,35 @@ BOARD_LOGIN_KEY=... BOARD_CSRF_KEY=... kio run server.kio --grants server.grants
 BOARD_LOGIN_KEY=... kio run token.kio --grants token.grants --value sub=alice              # a token to paste at /login
 ```
 
-[server.grants](server.grants): `--dir conf=conf:ro --db db=board.db --kv sessions=sessions.kv --kv hits=:memory: --clock clock --hmac login=env:BOARD_LOGIN_KEY:verify --hmac csrf=env:BOARD_CSRF_KEY --rng rng --log out=server.log --listen 127.0.0.1:8080 --fuel 25000000`. List the origin browsers use in `site.origins` (`conf/board.toml`); behind TLS that is `https://board.example`, with `--host board.example`. Or leave it out (test.sh does, on port 0) and set `site.scheme`: posts are then compared with the request's `Host`, which a proxy must pass on as the browser sent it. A browser keeps a `__Host-` cookie only from a secure origin (`localhost` and `127.0.0.1` count in current browsers).
+[server.grants](server.grants): `--dir conf=conf:ro --db db=board.db --kv sessions=sessions.kv --kv hits=:memory: --clock clock --hmac login=env:BOARD_LOGIN_KEY:verify --hmac csrf=env:BOARD_CSRF_KEY --rng rng --log out=server.log --listen 127.0.0.1:8080 --fuel 20000000`. List the origin browsers use in `site.origins` (`conf/board.toml`); behind TLS that is `https://board.example`, with `--host board.example`. Or leave it out (test.sh does, on port 0) and set `site.scheme`: posts are then compared with the request's `Host`, which a proxy must pass on as the browser sent it. A browser keeps a `__Host-` cookie only from a secure origin (`localhost` and `127.0.0.1` count in current browsers).
 
 ## Tests
 
 `kio test suite.kio --grants tests.grants`: 20 tests, 2 of them properties (100 cases each). Settings and their errors at line and column; titles and posts; every page's security headers and no script or inline style; login through the form (an anonymous session, its token, rotated to a new id; the old id and its tokens refused afterwards; a login over a user's session making a new one); refused login tokens (none, a changed signature, the wrong audience, a form token); a thread and a reply, Markdown rendered, the title escaped, the index ordered by activity; pages of posts and threads; CSRF refusals (another `Origin`, a cross-site `Referer`, neither, `Origin: null`, no token, another session's token, no session) with nothing written, a same-site `Referer` taken; without `site.origins`, the request's `Host` deciding (another port, scheme or site refused); a form left open past the token's hour; logout (the copied cookie shown pages anonymously and cleared, its posts refused; logout itself needs the token); an anonymous session cannot post; bad forms (an empty or long title, a line break, a long post, bad percent-encoding, a JSON body, a body over 32 KB); error pages (503 before migrating, 404, 405 with `allow`, 400, the message escaped); both rate limits; access lines; 13 XSS payloads (script, img, svg, `javascript:` in any case and with a tab, an HTML link, a closing `</div>` inside a code block) rendered inert. Properties: any post text, with `~`, `^` and `|` made a script tag, an image and a `javascript:` link, renders so that every `<` in the post's HTML begins a tag libs/markdown writes and no `javascript:` link, and any title shows as escaped text; any form token other than the session's own (whatever was sent, the good one with a character changed or one appended, none) is a 403 on each of the four POST routes, and nothing is written.
 
-`KIO=path/to/kio ./test.sh`: the checks, the tests, the authority lines and two refusals (token.kio on a `:verify` `login`, the server on a `:verify` `csrf`), then the server under `--listen` (on port 0, `site.origins` left out so the `Host` decides; the 503 before migrating, then migrate.kio while it runs): security headers; the login form's token checked by `openssl dgst -hmac` against the session id in its cookie (independently of kio), token.kio's token too; login refused without an `Origin`, from another origin, without a form token, with a token signed by another key; then taken (303, a new id; the old one refused); the store's key in the audit log is openssl's SHA-256 of the id, and no id appears there; a thread whose title and post are XSS payloads and a reply (an `<svg onload>`, a mixed-case `javascript:` link, a `</div><script>` in a code block): escaped text, no `<script`, `<img`, `<svg` or `javascript:` link, no tag with an event handler; the largest post (a 4,000-byte list, the costliest Markdown found) within `--fuel`, a longer one 400; CSRF from another origin, a cross-site `Referer`, `Origin: null`, another port, no token, another session's token, a token MAC'd by another key, a JSON body with the token in a header (415), each refused and nothing posted, and a same-site `Referer` taken; access lines with the id and user and never the query; logout refused without its token, then the session deleted, the copied cookie shown pages anonymously and cleared, and its post refused; the per-address limit's 429 with `retry-after`. 71 checks.
+`KIO=path/to/kio ./test.sh`: the checks, the tests, the authority lines and two refusals (token.kio on a `:verify` `login`, the server on a `:verify` `csrf`), then the server under `--listen` (on port 0, `site.origins` left out so the `Host` decides; the 503 before migrating, then migrate.kio while it runs): security headers; the login form's token checked by `openssl dgst -hmac` against the session id in its cookie (independently of kio), token.kio's token too; login refused without an `Origin`, from another origin, without a form token, with a token signed by another key; then taken (303, a new id; the old one refused); the store's key in the audit log is openssl's SHA-256 of the id, and no id appears there; a thread whose title and post are XSS payloads and a reply (an `<svg onload>`, a mixed-case `javascript:` link, a `</div><script>` in a code block): escaped text, no `<script`, `<img`, `<svg` or `javascript:` link, no tag with an event handler; the largest post (4,000 bytes of `- - *_` lines, the costliest Markdown found) within `--fuel`, a longer one 400; CSRF from another origin, a cross-site `Referer`, `Origin: null`, another port, no token, another session's token, a token MAC'd by another key, a JSON body with the token in a header (415), each refused and nothing posted, and a same-site `Referer` taken; access lines with the id and user and never the query; logout refused without its token, then the session deleted, the copied cookie shown pages anonymously and cleared, and its post refused; the per-address limit's 429 with `retry-after`. 71 checks.
 
 ## Size and cost
 
 Code lines (no blanks or comments): board.kio 130, site.kio 258, the three mains 24, so **412** of app, and 59 lines of templates; tests.kio 428; the thirteen libraries loaded, 3,900 (config 665, sqlmigrate 152, router 309, url 383, jwt 94, session 119, cookie 178, datetime 455, csrf 95, template 265, markdown 822, ratelimit 154, log 209); test.sh 180 lines.
 
-Fuel per request (the audit log's `fuel_used`), at kiolang 5ae8f23:
+Fuel per request (the audit log's `fuel_used`), at kiolang 94dc727 (the 3.9 KB post is generated Markdown, about 1,000 fuel a byte):
 
 | Request | Fuel |
 |---|---|
-| `GET /style.css` | 454 K |
-| `GET /`, no threads, anonymous / logged in | 529 K / 599 K |
+| `GET /style.css` | 456 K |
+| `GET /`, no threads, anonymous / logged in | 538 K / 605 K |
 | `GET /`, 30 threads, anonymous / logged in | 1.36 M / 1.43 M |
-| `GET /t/1`, 20 posts (19 of 862 bytes of prose, 1 of 3.9 KB of dense Markdown), anonymous / logged in | 1.35 M / 1.41 M |
-| `GET /login`, a new session | 574 K |
-| `POST /login` (rotate) | 772 K |
-| `POST /t`, 862 bytes of prose | 1.28 M |
-| `POST /t/1`, a one-line reply | 693 K |
-| `POST /t/1`, 3.9 KB of dense Markdown (headings, emphasis, code, links, lists) | 9.69 M |
-| `POST /t/1`, a 4,000-byte list (`- a` 1,000 times) | 18.99 M |
-| 403 cross-origin / no token | 598 K / 609 K |
-| 404 | 521 K |
-| `POST /logout` | 619 K |
+| `GET /t/1`, 20 posts (19 of 862 bytes of prose, 1 of 3.9 KB of dense Markdown), anonymous / logged in | 1.30 M / 1.36 M |
+| `GET /login`, a new session | 577 K |
+| `POST /login` (rotate) | 702 K |
+| `POST /t`, 862 bytes of prose | 729 K |
+| `POST /t/1`, a one-line reply | 629 K |
+| `POST /t/1`, 3.9 KB of dense Markdown (headings, emphasis, code, links, lists) | 4.55 M |
+| `POST /t/1`, a 4,000-byte list (`- a` 1,000 times) | 6.99 M |
+| `POST /t/1`, 4,000 bytes of `- - *_` lines (the costliest found) | 16.12 M |
+| 403 cross-origin / no token | 597 K / 613 K |
+| 404 | 528 K |
+| `POST /logout` | 624 K |
 
-`init` 2.3 M once; its value (settings and five parsed templates) is 11.5 KB, which every request decodes: about 280 K of the 454 K a `/style.css` costs (173 K with empty templates). A post's cost is libs/markdown's: about 1,300 fuel a byte of dense Markdown, up to about 4,300 for a long list of short items or runs of `*_` (linear), so the largest post takes 19 M and server.grants raises `--fuel` from the default 10 M to 25 M. Rendering at post time keeps a thread page near 1.4 M whatever its posts hold (kiolang libs/FRICTION.md, LIB51 rows).
+`init` 2.3 M once; its value (settings and five parsed templates) is 11.5 KB, which every request decodes: about 280 K of the 456 K a `/style.css` costs (173 K with empty templates). A post's cost is libs/markdown's: about 1,000 fuel a byte of generated dense Markdown, 1,600 for a list of one-word items, and up to about 3,900 for lines of nested list markers or `*_` (linear; the worst of a dozen shapes tried, none proved the worst), so the costliest post found takes 16.1 M and server.grants raises `--fuel` from the default 10 M to 20 M. Since kiolang P23 the same 3.9 KB post costs 4.55 M (5.71 M before), the 4,000-byte list 7.0 M (18.4 M) and the costliest found 16.1 M (20.6 M). Rendering at post time keeps a thread page near 1.4 M whatever its posts hold (kiolang libs/FRICTION.md, LIB51 rows).
