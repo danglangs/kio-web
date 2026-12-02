@@ -23,7 +23,12 @@ then `kio deps pin` in each dependent example.
 | datetime.kio | kiolang `libs/datetime/datetime.kio`, used by examples/etl |
 | diff.kio | kiolang `libs/diff/diff.kio` (LIB30), used by examples/etl |
 
-Copied at kiolang 1d78023, except config.kio and log.kio (re-copied at b517bbc for LIB32's additions:
-config's `parse_doc` and lookups at a line, log's `request_id_of`; APIs only added, monitor re-pinned
-unchanged otherwise) and the four files added for examples/etl (b517bbc). router, sqlmigrate and
-jobqueue are also used by examples/monitor; config, sqlmigrate, template and log by examples/etl.
+Every file copied at kiolang 65dcd5a (LIB32-LIB34, L37-L39), every `kio.deps` re-pinned. What
+changed for callers: csv `parse_rows`, `record`, `write_lf`; datetime `parse_local`,
+`parse_date_time`, `parse_with`, `parse_date_order`, and `date_part` returns `Option` (L38 `priv`
+fields on `Date`); jsonschema `format` (date, date-time), `pattern`, `property_path`, and type
+errors that end in the value; template's `{{xs.0}}` indexes a list, and a dotted name through a
+list is a render error; config places array elements and inline-table keys; diff refuses an
+over-cap diff at once; jobqueue `enqueue_stmt` and `list_before`; httpjson `get_text`,
+`post_bytes`, `with_headers`. router, sqlmigrate and jobqueue are also used by examples/monitor;
+config, sqlmigrate, template and log by examples/etl.

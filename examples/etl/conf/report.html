@@ -22,10 +22,10 @@ table { border-collapse: collapse; } td, th { border-bottom: 1px solid #ddd; pad
 {{#prev_day}}<p>Since {{.}}: {{added}} added, {{removed}} removed, {{changed}} changed.</p>{{/prev_day}}
 {{#diff_note}}<p>{{.}}</p>{{/diff_note}}
 {{#diff}}<pre>{{.}}</pre>{{/diff}}
-{{#has_rejects}}<h3>Rejected rows</h3>
+{{#rejects.0}}<h3>Rejected rows</h3>
 <table><tr><th>Line</th><th>Why</th></tr>
 {{#rejects}}<tr><td>{{line}}</td><td>{{errors}}</td></tr>
-{{/rejects}}</table>{{/has_rejects}}
+{{/rejects}}</table>{{/rejects.0}}
 </section>
 {{/sources}}
 </body>

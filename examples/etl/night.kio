@@ -117,8 +117,8 @@ pub fn plan(inbox: Dir, db: Db, s: etl::Settings, t: etl::Table, day: Str) -> Re
   let ch = etl::changes(before, snap);
   let mut o = Outcome { name: t.src.name, file: file, ok: true, reason: "", read: p.read, loaded: p.rows.len(), rejects: p.rejects,
                         prev_day: prev_day, changes: ch, diff: "", diff_note: "" };
-  // Rows are in key order, so a changed row is a line deleted and one added. Past the cap, diff::unified
-  // would pay for diff_max_lines rounds of Myers before refusing: give the counts alone.
+  // Rows are in key order, so a changed row is a line deleted and one added. Past the cap, the counts
+  // alone: libs/diff would refuse too, but only after counting lines (14-27M fuel at 2,000 rows).
   let edits = ch.added + ch.removed + 2 * ch.changed;
   if edits > s.max_edits {
     o.diff_note = edits.to_str() + " lines differ, over diff_max_lines " + s.max_edits.to_str() + ": counts only";
@@ -150,7 +150,7 @@ pub fn report_data(s: etl::Settings, day: Str, at: Int, os: List<Outcome>) -> Js
       .with("name", Json::Str(o.name)).with("file", Json::Str(o.file))
       .with("ok", Json::Bool(o.ok)).with("reason", Json::Str(o.reason))
       .with("read", Json::Num(o.read)).with("loaded", Json::Num(o.loaded)).with("rejected", Json::Num(o.rejects.len()))
-      .with("rejects", Json::Arr(rejects)).with("has_rejects", Json::Bool(o.rejects.len() > 0))
+      .with("rejects", Json::Arr(rejects))
       .with("first", Json::Bool(o.ok && o.prev_day == "")).with("prev_day", Json::Str(o.prev_day))
       .with("added", Json::Num(o.changes.added)).with("removed", Json::Num(o.changes.removed)).with("changed", Json::Num(o.changes.changed))
       .with("diff", Json::Str(o.diff)).with("diff_note", Json::Str(o.diff_note)));

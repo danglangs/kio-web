@@ -3,7 +3,7 @@
 // (libs/datetime), validated rows, the canonical snapshot text and its changes against another
 // (libs/diff). Only `read_text`, `load` and `load_schema` take a capability (a `Dir` to read).
 
-// A column's kind: the schema's `type`, or `date`/`timestamp` when the source lists it.
+// A column's kind: the schema's `type`, or `date`/`timestamp` for its `format` `date`/`date-time`.
 pub struct Col { name: Str, kind: Str }
 
 pub struct Source {
@@ -12,9 +12,7 @@ pub struct Source {
   table: Str,
   schema_file: Str,       // in conf
   key: Str,
-  dates: List<Str>,
-  timestamps: List<Str>,
-  assume_offset: Option<Str>,
+  assume_offset: Option<Int>,  // minutes east of UTC, for timestamps written without an offset
   max_reject_pct: Int,
   at: Str,                // the config path, `sources.1`, for errors at its line
 }
@@ -68,19 +66,6 @@ fn is_ident(s: Str) -> Bool {
   true
 }
 
-fn strs(d: config::Doc, path: Str) -> Result<List<Str>, config::ConfigErr> {
-  let Some(v) = config::get(d.json, path) else { return Ok([]); };
-  let Some(items) = v.as_list() else { return Err(config::err_at(d, path, "`" + path + "` must be an array of strings")); };
-  let mut out: List<Str> = [];
-  for i in 0..items.len() {
-    let Some(s) = items[i].as_str() else {
-      return Err(config::err_at(d, path + "." + i.to_str(), "`" + path + "." + i.to_str() + "` must be a string"));
-    };
-    out.push(s);
-  }
-  Ok(out)
-}
-
 fn source(d: config::Doc, i: Int, names: List<Str>) -> Result<Source, config::ConfigErr> {
   let p = "sources." + i.to_str();
   let name = config::doc_str(d, p + ".name")?;
@@ -91,17 +76,17 @@ fn source(d: config::Doc, i: Int, names: List<Str>) -> Result<Source, config::Co
   let file = config::doc_str_opt(d, p + ".file")?.unwrap_or("{day}/" + name + ".csv");
   let pct = config::doc_int_opt(d, p + ".max_reject_pct")?.unwrap_or(10);
   if pct < 0 || pct > 100 { return Err(config::err_at(d, p + ".max_reject_pct", "`max_reject_pct` must be 0 to 100")); }
-  let offset = config::doc_str_opt(d, p + ".assume_offset")?;
-  if let Some(o) = offset {
-    if datetime::parse("2026-01-01T00:00:00" + o).is_err() {
+  let mut offset: Option<Int> = None;
+  if let Some(o) = config::doc_str_opt(d, p + ".assume_offset")? {
+    let Ok(z) = datetime::parse_zoned("2026-01-01T00:00:00" + o) else {
       return Err(config::err_at(d, p + ".assume_offset", "`" + o + "` is not an offset such as `+01:00` or `Z`"));
-    }
+    };
+    offset = Some(z.offset_min);
   }
   Ok(Source {
     name: name, file: file, table: table,
     schema_file: config::doc_str_opt(d, p + ".schema")?.unwrap_or(name + ".schema.json"),
     key: config::doc_str(d, p + ".key")?,
-    dates: strs(d, p + ".dates")?, timestamps: strs(d, p + ".timestamps")?,
     assume_offset: offset, max_reject_pct: pct, at: p,
   })
 }
@@ -144,7 +129,7 @@ pub fn load(conf: Dir) -> Result<Settings, Str> { settings(read_text(conf, "etl.
 
 // ---- each source's columns, from its schema
 
-fn kind_of(prop: Json) -> Str {
+fn type_of(prop: Json) -> Str {
   match prop.get("type") {
     Some(Json::Str(t)) => t,
     Some(Json::Arr(ts)) => {
@@ -155,6 +140,14 @@ fn kind_of(prop: Json) -> Str {
   }
 }
 
+// A string's `format` makes it a date or timestamp column (on another type, as in JSON Schema, it
+// says nothing).
+fn kind_of(prop: Json) -> Str {
+  let t = type_of(prop);
+  if t != "string" { return t; }
+  match prop.get_str("format") { Some("date") => "date", Some("date-time") => "timestamp", _ => t }
+}
+
 pub fn table(s: Settings, src: Source, schema_text: Str) -> Result<Table, Str> {
   let here = src.schema_file + ": ";
   let j = schema_text.parse_json().map_err(|e| here + e)?;
@@ -163,24 +156,17 @@ pub fn table(s: Settings, src: Source, schema_text: Str) -> Result<Table, Str> {
     return Err(here + "needs `properties`: one per CSV column");
   };
   let required = j.get_list("required").unwrap_or([]).map(|r| r.as_str().unwrap_or(""));
-  let bad = |path: Str, msg: Str| "etl.toml: " + config::err_text(config::err_at(s.doc, src.at + "." + path, msg));
   if props.get(src.key).is_none() || !required.contains(src.key) {
-    return Err(bad("key", "key `" + src.key + "` must be a required property of " + src.schema_file));
+    let msg = "key `" + src.key + "` must be a required property of " + src.schema_file;
+    return Err("etl.toml: " + config::err_text(config::err_at(s.doc, src.at + ".key", msg)));
   }
   let mut names = [src.key];
   for name in props.keys() { if name != src.key { names.push(name); } }
   let mut out: List<Col> = [];
   for name in names {
     if !is_ident(name) { return Err(here + "property `" + name + "` is not a column name: lowercase letters, digits and `_`"); }
-    let k = kind_of(props.get(name).unwrap_or(Json::Null));
-    let listed = if src.dates.contains(name) { "date" } else if src.timestamps.contains(name) { "timestamp" } else { "" };
-    if listed != "" && k != "string" {
-      return Err(bad(listed + "s", "`" + name + "` is a " + k + " in " + src.schema_file + "; a " + listed + " column must be a string"));
-    }
-    out.push(Col { name: name, kind: if listed != "" { listed } else { k } });
+    out.push(Col { name: name, kind: kind_of(props.get(name).unwrap_or(Json::Null)) });
   }
-  for name in src.dates { if props.get(name).is_none() { return Err(bad("dates", "`" + name + "` is not a property of " + src.schema_file)); } }
-  for name in src.timestamps { if props.get(name).is_none() { return Err(bad("timestamps", "`" + name + "` is not a property of " + src.schema_file)); } }
   Ok(Table { src: src, schema: schema, cols: out })
 }
 
@@ -190,44 +176,17 @@ pub fn load_schema(conf: Dir, s: Settings, src: Source) -> Result<Table, Str> {
 
 // ---- dates
 
-fn num(s: Str) -> Option<Int> {
-  if s.len() == 0 || s.len() > 4 { return None; }
-  for b in s.to_bytes() { if b < 48 || b > 57 { return None; } }
-  s.parse_int()
-}
-
 // `2026-01-05`, or `5/1/2026` read as `slash` says, to `2026-01-05`.
 pub fn norm_date(raw: Str, slash: Str) -> Result<Str, Str> {
-  let p = raw.split("/");
-  if p.len() == 1 {
-    return datetime::parse_date(raw).map(datetime::format_date).map_err(|e| "`" + raw + "` is not a date: " + datetime::err_text(e));
-  }
-  let bad = "`" + raw + "` is not a date (" + slash + ")";
-  if p.len() != 3 { return Err(bad); }
-  let a = num(p[0]).ok_or(bad)?;
-  let b = num(p[1]).ok_or(bad)?;
-  let c = num(p[2]).ok_or(bad)?;
-  let d = match slash {
-    "dmy" => datetime::date(c, b, a),
-    "mdy" => datetime::date(c, a, b),
-    _ => datetime::date(a, b, c),
-  };
-  if p[if slash == "ymd" { 0 } else { 2 }].len() != 4 { return Err(bad); }
-  d.map(datetime::format_date).ok_or(bad)
+  let d = if raw.contains("/") { datetime::parse_date_order(raw, slash) } else { datetime::parse_date(raw) };
+  d.map(datetime::format_date).map_err(|e| "`" + raw + "` is not a date: " + datetime::err_text(e))
 }
 
-// Any instant datetime::parse reads, to UTC with milliseconds; one with no offset takes the
-// source's `assume_offset` when it has one.
-pub fn norm_timestamp(raw: Str, assume: Option<Str>) -> Result<Str, Str> {
-  match datetime::parse(raw) {
-    Ok(ms) => Ok(datetime::format(ms)),
-    Err(e) => {
-      if let Some(o) = assume {
-        if let Ok(ms) = datetime::parse(raw + o) { return Ok(datetime::format(ms)); }
-      }
-      Err("`" + raw + "` is not a timestamp: " + datetime::err_text(e))
-    }
-  }
+// A date and time (a bare date is refused) to UTC with milliseconds; one with no offset is at
+// the source's `assume_offset` when it has one.
+pub fn norm_timestamp(raw: Str, assume: Option<Int>) -> Result<Str, Str> {
+  let o = datetime::ParseOpts { assume_offset_min: assume, time_required: true };
+  datetime::parse_with(raw, o).map(|z| datetime::format(z.ms)).map_err(|e| "`" + raw + "` is not a timestamp: " + datetime::err_text(e))
 }
 
 // ---- rows
@@ -245,18 +204,15 @@ fn coerce(kind: Str, raw: Str) -> Json {
 }
 
 // One record to a value: an empty field is left out (so `required` names it), dates normalised,
-// numbers and booleans typed, then validated. The errors, each `/column: message`.
-pub fn row(t: Table, slash: Str, header: List<Str>, fields: List<Str>) -> Result<Json, List<Str>> {
-  if fields.len() != header.len() {
-    return Err(["record has " + fields.len().to_str() + " fields; the header has " + header.len().to_str()]);
-  }
+// numbers and booleans typed, then validated. The errors, each `/column: message`; a date that
+// does not read is left out of the value, and only its own error names it.
+pub fn row(t: Table, slash: Str, fields: Map<Str, Str>) -> Result<Json, List<Str>> {
   let mut m: Map<Str, Json> = Map::new();
   let mut errs: List<Str> = [];
+  let mut unread: List<Str> = [];
   for c in t.cols {
-    let mut j = -1;
-    for i in 0..header.len() { if header[i] == c.name { j = i; } }
-    if j < 0 || fields[j] == "" { continue; }
-    let raw = fields[j];
+    let raw = fields.get(c.name).unwrap_or("");
+    if raw == "" { continue; }
     let v = match c.kind {
       "date" => norm_date(raw, slash),
       "timestamp" => norm_timestamp(raw, t.src.assume_offset),
@@ -264,11 +220,14 @@ pub fn row(t: Table, slash: Str, header: List<Str>, fields: List<Str>) -> Result
     };
     match v {
       Ok(s) => m.insert(c.name, coerce(c.kind, s)),
-      Err(e) => { errs.push("/" + c.name + ": " + e); m.insert(c.name, Json::Str(raw)); }
+      Err(e) => { errs.push("/" + c.name + ": " + e); unread.push("/" + c.name); }
     }
   }
   let value = Json::Obj(m);
-  for e in jsonschema::validate(t.schema, value) { errs.push(if e.path == "" { e.msg } else { e.path + ": " + e.msg }); }
+  for e in jsonschema::validate(t.schema, value) {
+    let at = jsonschema::property_path(e);
+    if !unread.contains(at) { errs.push(at + ": " + e.msg); }
+  }
   if errs.len() > 0 { return Err(errs); }
   Ok(value)
 }
@@ -281,23 +240,19 @@ fn key_less(a: Json, b: Json) -> Bool {
 }
 
 // An export's text to rows. `Err` refuses the whole file: CSV that does not parse, no header, a
-// column the schema does not have, a column named twice.
+// column named twice (libs/csv), a column the schema does not have.
 pub fn parse(t: Table, slash: Str, csv_text: Str) -> Result<Parsed, Str> {
-  let recs = csv::records(csv_text).map_err(csv::err_to_str)?;
-  if recs.len() == 0 { return Err("empty: no header row"); }
-  let header = recs[0].fields;
-  for i in 0..header.len() {
-    if !t.cols.any(|c| c.name == header[i]) {
-      return Err("column `" + header[i] + "` is not in " + t.src.schema_file);
-    }
-    if header.slice(0, i).contains(header[i]) { return Err("column `" + header[i] + "` is named twice"); }
+  let p = csv::parse_rows(csv_text).map_err(csv::err_to_str)?;
+  for h in p.header {
+    if !t.cols.any(|c| c.name == h) { return Err("column `" + h + "` is not in " + t.src.schema_file); }
   }
   let key = t.src.key;
   let mut rows: List<Json> = [];
   let mut rejects: List<Reject> = [];
   let mut first: HashMap<Str, Int> = HashMap::new();
-  for r in recs.slice(1, recs.len()) {
-    match row(t, slash, header, r.fields) {
+  for res in p.rows {
+    let r = match res { Ok(r) => r, Err(e) => { rejects.push(Reject { line: e.line, errors: [e.msg] }); continue; } };
+    match row(t, slash, r.fields) {
       Ok(v) => {
         let k = text(v.get(key).unwrap_or(Json::Null));
         if let Some(at) = first.get(k) {
@@ -311,7 +266,7 @@ pub fn parse(t: Table, slash: Str, csv_text: Str) -> Result<Parsed, Str> {
     }
   }
   rows.sort_by(|a, b| key_less(a.get(key).unwrap_or(Json::Null), b.get(key).unwrap_or(Json::Null)));
-  Ok(Parsed { read: recs.len() - 1, rows: rows, rejects: rejects })
+  Ok(Parsed { read: p.rows.len(), rows: rows, rejects: rejects })
 }
 
 // Why the night's rows must not replace the table, if they must not.
@@ -347,15 +302,12 @@ pub fn sql(v: Option<Json>) -> SqlValue {
   }
 }
 
-// The table's canonical text: a CSV header, then a line per row in key order, LF line ends
-// (csv::write_row ends a record in CRLF; a field holding CR or LF is quoted, so it stays as it is).
-fn line(fields: List<Str>) -> Str { fields.map(csv::field).join(",") + "\n" }
-
+// The table's canonical text: a CSV header, then a line per row in key order, LF line ends.
 pub fn snapshot(t: Table, rows: List<Json>) -> Str {
   let names = t.cols.map(|c| c.name);
-  let mut out = line(names);
-  for r in rows { out += line(names.map(|n| text(r.get(n).unwrap_or(Json::Null)))); }
-  out
+  let mut recs = [names];
+  for r in rows { recs.push(names.map(|n| text(r.get(n).unwrap_or(Json::Null)))); }
+  csv::write_lf(recs)
 }
 
 fn keyed(snap: Str) -> HashMap<Str, List<Str>> {

@@ -185,23 +185,27 @@ fn recovery_alerts_once(db: Db, target: Http, clock: Clock, rng: Rng, out: Log) 
   assert_eq(monitor::uptime(monitor::recent(db, "r", 10).unwrap()), Some(50));
 }
 
-// A crash after the enqueue and before the state is written: the next pass finds the same change,
-// and the queue already holds its id.
+// The alert commits with the state that records its change (the outbox): when that transaction
+// fails, neither is kept, and the next pass detects the change again and queues it once.
 #[test]
-fn a_redetected_change_is_queued_once(db: Db, target: Http, clock: Clock, rng: Rng, out: Log) {
+fn an_alert_commits_with_its_state(db: Db, target: Http, clock: Clock, rng: Rng, out: Log) {
   migrated(db);
   let s = settings(tgt("down", on_a("/down"), "* * * * *"));
   let _ = check::pass(db, target, clock, rng, out, s).unwrap();
+  assert_eq(st(db, "down"), "unknown 1 0");
+  clock.sleep_ms(60000);
+  db.exec("CREATE TRIGGER refuse BEFORE UPDATE ON target_state BEGIN SELECT RAISE(ABORT, 'disk full'); END", []).unwrap();
+  assert_eq(check::pass(db, target, clock, rng, out, s).err(), Some("recording down: constraint: disk full"));
+  assert_eq([st(db, "down"), jobqueue::counts(db, monitor::queue()).unwrap().pending.to_str()], ["unknown 1 0", "0"]);
+  db.exec("DROP TRIGGER refuse", []).unwrap();
   clock.sleep_ms(60000);
   assert_eq(check::pass(db, target, clock, rng, out, s).unwrap().alerts, ["down:1 down"]);
-  // Roll the state and check back as if the transaction never ran.
-  db.exec("UPDATE target_state SET state = 'unknown', fails = 1, transitions = 0, last_ms = ?", [SqlValue::Int(T0)]).unwrap();
-  db.exec("DELETE FROM checks WHERE at_ms > ?", [SqlValue::Int(T0)]).unwrap();
-  let p = check::pass(db, target, clock, rng, out, s).unwrap();
-  assert_eq(p.checked, ["down down"]);
-  assert_eq(p.alerts.len(), 0);
-  let c = jobqueue::counts(db, monitor::queue()).unwrap();
-  assert_eq(c.pending, 1);
+  assert_eq([st(db, "down"), jobqueue::counts(db, monitor::queue()).unwrap().pending.to_str()], ["down 2 1", "1"]);
+  // The same job id again (a counter reset by hand) is not queued twice.
+  db.exec("UPDATE target_state SET state = 'unknown', fails = 1, transitions = 0", []).unwrap();
+  clock.sleep_ms(60000);
+  assert_eq(check::pass(db, target, clock, rng, out, s).unwrap().alerts.len(), 0);
+  assert_eq(jobqueue::counts(db, monitor::queue()).unwrap().pending, 1);
 }
 
 // ---- alert delivery against a fake webhook
@@ -264,12 +268,12 @@ fn a_failed_delivery_is_retried_after_backoff(db: Db, hook: Http, key: Hmac, clo
 fn seed(db: Db) {
   migrated(db);
   let up = check::next(None, "api", true, T0, 2);
-  check::record(db, "api", monitor::Check { at_ms: T0, ok: true, status: 200, ms: 12, tries: 1, error: "" }, up.status).unwrap();
+  check::record(db, "api", monitor::Check { at_ms: T0, ok: true, status: 200, ms: 12, tries: 1, error: "" }, up.status, None).unwrap();
   let mut s: Option<monitor::Status> = None;
   for i in 0..2 {
     let at = T0 + i * 300000;
     let o = check::next(s, "search", false, at, 2);
-    check::record(db, "search", monitor::Check { at_ms: at, ok: false, status: 503, ms: 30, tries: 3, error: "<script>alert(1)</script>" }, o.status).unwrap();
+    check::record(db, "search", monitor::Check { at_ms: at, ok: false, status: 503, ms: 30, tries: 3, error: "<script>alert(1)</script>" }, o.status, None).unwrap();
     s = Some(o.status);
   }
   let _ = jobqueue::enqueue(db, monitor::queue(), "search:1", "{\"event\":\"down\",\"target\":\"search\"}", T0).unwrap();

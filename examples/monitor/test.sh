@@ -25,7 +25,7 @@ done
 # The split of authority is enforced: a read-only database refuses the checker and the notifier.
 grep -v '^--db ' checker.grants >"$store/ro.grants"
 want "checker on :ro" "$("$KIO" check checker.kio --grants "$store/ro.grants" --db db=x.db:ro 2>&1 | head -1)" \
-    'kio: `db` is granted read-only but `main` can call `db exec`'
+    'kio: `db` is granted read-only but `main` can call `db transaction`'
 grep -v '^--hmac ' notifier.grants >"$store/verify.grants"
 want "notifier on :verify" "$("$KIO" check notifier.kio --grants "$store/verify.grants" --hmac key=env:K:verify 2>&1 | head -1)" \
     'kio: `key` is granted `:verify` but the program can sign with it'

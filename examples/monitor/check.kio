@@ -1,6 +1,6 @@
 // One pass of the checker: each target whose schedule fired since its last check is probed
-// (httpjson GET, retried with libs/retry), the check and the target's new state are written in
-// one transaction, and a change of state (down, or up again) is queued as an alert first.
+// (httpjson GET, retried with libs/retry); the check, the target's new state and, for a change
+// of state (down, or up again), its alert are written in one transaction.
 // Roots that declare `mod check;` also declare monitor's modules and `mod httpjson; mod retry; mod log;`.
 
 pub struct Outcome { status: monitor::Status, event: Option<Str> }
@@ -88,22 +88,23 @@ pub fn alert_body(t: monitor::Target, o: Outcome, c: monitor::Check) -> Json {
     .with("fails", Json::Num(o.status.fails)).with("seq", Json::Num(o.status.transitions))
 }
 
-// The check row and the state, all or nothing.
-pub fn record(db: Db, name: Str, c: monitor::Check, s: monitor::Status) -> Result<Int, DbErr> {
-  db.transaction(
-    ["INSERT INTO checks (target, at_ms, ok, status, ms, tries, error) VALUES (?, ?, ?, ?, ?, ?, ?)",
-     "INSERT INTO target_state (target, state, since_ms, fails, transitions, last_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(target) DO UPDATE SET state = excluded.state, since_ms = excluded.since_ms, fails = excluded.fails, transitions = excluded.transitions, last_ms = excluded.last_ms"],
-    [[SqlValue::Text(name), SqlValue::Int(c.at_ms), SqlValue::Int(if c.ok { 1 } else { 0 }), SqlValue::Int(c.status),
+// The check row, the state and the alert's job if any (the outbox), all or nothing. Whether the
+// job is new: its `INSERT OR IGNORE` changes a row beside the other two.
+pub fn record(db: Db, name: Str, c: monitor::Check, s: monitor::Status, alert: Option<jobqueue::Stmt>) -> Result<Bool, DbErr> {
+  let mut sqls = ["INSERT INTO checks (target, at_ms, ok, status, ms, tries, error) VALUES (?, ?, ?, ?, ?, ?, ?)",
+     "INSERT INTO target_state (target, state, since_ms, fails, transitions, last_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(target) DO UPDATE SET state = excluded.state, since_ms = excluded.since_ms, fails = excluded.fails, transitions = excluded.transitions, last_ms = excluded.last_ms"];
+  let mut params = [[SqlValue::Text(name), SqlValue::Int(c.at_ms), SqlValue::Int(if c.ok { 1 } else { 0 }), SqlValue::Int(c.status),
       SqlValue::Int(c.ms), SqlValue::Int(c.tries), SqlValue::Text(c.error)],
      [SqlValue::Text(name), SqlValue::Text(s.state), SqlValue::Int(s.since_ms), SqlValue::Int(s.fails),
-      SqlValue::Int(s.transitions), SqlValue::Int(s.last_ms)]])
+      SqlValue::Int(s.transitions), SqlValue::Int(s.last_ms)]];
+  if let Some(j) = alert { sqls.push(j.sql); params.push(j.params); }
+  Ok(db.transaction(sqls, params)? > 2)
 }
 
 pub struct Pass { checked: List<Str>, alerts: List<Str> }
 
-// Probe every due target. The alert is enqueued before the state is recorded, under the id
-// `<target>:<transitions>`: a crash between the two re-detects the same change next pass and
-// the enqueue finds the id (jobqueue's idempotency key), so an alert is neither lost nor doubled.
+// Probe every due target. A change's alert, under the id `<target>:<transitions>`, commits with
+// the state that records the change, so an alert is neither lost nor doubled.
 pub fn pass(db: Db, target: Http, clock: Clock, rng: Rng, out: Log, s: monitor::Settings) -> Result<Pass, Str> {
   let lg = log::logger(log::Format::Logfmt, log::Level::Info);
   let mut checked: List<Str> = [];
@@ -113,13 +114,14 @@ pub fn pass(db: Db, target: Http, clock: Clock, rng: Rng, out: Log, s: monitor::
     if !due(t, last, clock.now_ms()) { continue; }
     let c = probe(target, t, clock, rng);
     let o = next(last, t.name, c.ok, c.at_ms, s.alert_after);
-    if let Some(ev) = o.event {
-      let id = t.name + ":" + o.status.transitions.to_str();
-      if jobqueue::enqueue(db, monitor::queue(), id, alert_body(t, o, c).to_json(), c.at_ms).map_err(jobqueue::err_str)? {
-        alerts.push(id + " " + ev);
-      }
+    let id = t.name + ":" + o.status.transitions.to_str();
+    let mut job: Option<jobqueue::Stmt> = None;
+    if o.event.is_some() {
+      job = Some(jobqueue::enqueue_stmt(monitor::queue(), id, alert_body(t, o, c).to_json(), c.at_ms).map_err(jobqueue::err_str)?);
     }
-    record(db, t.name, c, o.status).map_err(|e| "recording " + t.name + ": " + e.to_str())?;
+    if record(db, t.name, c, o.status, job).map_err(|e| "recording " + t.name + ": " + e.to_str())? {
+      alerts.push(id + " " + o.event.unwrap_or(""));
+    }
     let level = if c.ok { log::Level::Info } else { log::Level::Warn };
     let _ = log::write(out, lg, level, "check", [log::str("target", t.name), log::bool("ok", c.ok), log::int("status", c.status),
       log::int("tries", c.tries), log::str("state", o.status.state), log::str("error", c.error)]);

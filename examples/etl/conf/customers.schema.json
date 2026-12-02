@@ -8,7 +8,7 @@
     "name": {"type": "string", "minLength": 1, "maxLength": 80},
     "email": {"type": "string", "minLength": 3, "maxLength": 254},
     "country": {"enum": ["DE", "FR", "GB", "NL", "US"]},
-    "signup_date": {"type": "string"},
+    "signup_date": {"type": "string", "format": "date"},
     "vip": {"type": "boolean"}
   }
 }

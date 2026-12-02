@@ -9,16 +9,16 @@ diff_context = 1            # unchanged lines around each change in the report
 diff_max_lines = 1000       # past this many changed lines the report gives counts only
 
 # Each export: {day} is the night's UTC date. The schema (in this directory) names the columns,
-# their types and rules; the table must have those columns (etl::migrations).
+# their types and rules (`format` `date` or `date-time` for a date or timestamp column, which may
+# be written as `slash_dates` says, or without an offset); the table must have those columns
+# (etl::migrations).
 [[sources]]
 name = "customers"
 key = "id"
-dates = ["signup_date"]
 max_reject_pct = 20
 
 [[sources]]
 name = "orders"
 key = "id"
-timestamps = ["placed_at"]
 assume_offset = "+01:00"    # the shop's exports write local time without an offset
 max_reject_pct = 20

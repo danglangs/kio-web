@@ -8,7 +8,7 @@
     "customer_id": {"type": "integer", "minimum": 1},
     "cents": {"type": "integer", "minimum": 0, "maximum": 100000000},
     "currency": {"enum": ["EUR", "GBP", "USD"]},
-    "placed_at": {"type": "string"},
+    "placed_at": {"type": "string", "format": "date-time"},
     "status": {"enum": ["placed", "paid", "shipped", "cancelled"]}
   }
 }

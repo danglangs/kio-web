@@ -176,9 +176,9 @@ KIO=../kiolang/target/release/kio ./test.sh
 
 [examples/flow](examples/flow) routes with kiolang's `libs/router`, keeps its jobs in `libs/jobqueue` and migrates its schema with `libs/sqlmigrate`, all vendored in [vendor/](vendor) and pinned in its `kio.deps`; it needs kio 0.1.13 or later.
 
-[examples/monitor](examples/monitor) is an uptime monitor built from twelve kiolang libraries (config, cron, httpjson, retry, sqlmigrate, jobqueue, jwt, template, markdown, router, ratelimit, log), all vendored: a checker on cron schedules, signed webhook alerts through a queue, and a read-only status page and JSON API, each a program with its own authority report; it needs kio 0.1.14 or later.
+[examples/monitor](examples/monitor) is an uptime monitor built from twelve kiolang libraries (config, cron, httpjson, retry, sqlmigrate, jobqueue, jwt, template, markdown, router, ratelimit, log), all vendored: a checker on cron schedules, signed webhook alerts through a queue, and a read-only status page and JSON API, each a program with its own authority report; it needs kio 0.1.15 (kiolang 65dcd5a) or later.
 
-[examples/etl](examples/etl) is a nightly CSV import built from eight kiolang libraries (csv, jsonschema, datetime, sqlmigrate, diff, template, config, log), all vendored: rows validated against a JSON Schema with dates normalised, each table replaced in one transaction or the source refused, and a report of what changed since the last night; a fixed `--clock` replays a night byte for byte.
+[examples/etl](examples/etl) is a nightly CSV import built from eight kiolang libraries (csv, jsonschema, datetime, sqlmigrate, diff, template, config, log), all vendored: rows validated against a JSON Schema with dates normalised, each table replaced in one transaction or the source refused, and a report of what changed since the last night; a fixed `--clock` replays a night byte for byte. It needs kio 0.1.15 (kiolang 65dcd5a) or later.
 
 ## License
 

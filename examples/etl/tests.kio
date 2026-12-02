@@ -2,12 +2,12 @@
 // Settings and schemas, dates, rows, whole files and refusals as plain values; then the shipped
 // nights run end to end on a :memory: database, the report and log read back.
 
-const PEOPLE: Str = "{\"type\": \"object\", \"required\": [\"id\", \"name\"], \"additionalProperties\": false, \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"name\": {\"type\": \"string\", \"minLength\": 1}, \"born\": {\"type\": \"string\"}, \"seen\": {\"type\": \"string\"}, \"score\": {\"type\": \"number\"}, \"ok\": {\"type\": \"boolean\"}}}";
+const PEOPLE: Str = "{\"type\": \"object\", \"required\": [\"id\", \"name\"], \"additionalProperties\": false, \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"name\": {\"type\": \"string\", \"minLength\": 1}, \"born\": {\"type\": \"string\", \"format\": \"date\"}, \"seen\": {\"type\": \"string\", \"format\": \"date-time\"}, \"score\": {\"type\": \"number\"}, \"ok\": {\"type\": \"boolean\"}}}";
 
 fn toml(sources: Str) -> Str { "[job]\nname = \"t\"\n" + sources }
 
 fn people_toml(extra: Str) -> Str {
-  toml("[[sources]]\nname = \"people\"\nkey = \"id\"\ndates = [\"born\"]\ntimestamps = [\"seen\"]\n" + extra)
+  toml("[[sources]]\nname = \"people\"\nkey = \"id\"\n" + extra)
 }
 
 fn settings(text: Str) -> etl::Settings { etl::settings(text).unwrap() }
@@ -22,6 +22,13 @@ fn setting_err(text: Str) -> Str { etl::settings(text).err().unwrap() }
 fn table_err(text: Str, schema: Str) -> Str {
   let s = settings(text);
   etl::table(s, s.sources[0], schema).err().unwrap()
+}
+
+// One record, as a row of `header`.
+fn row(t: etl::Table, header: List<Str>, fields: List<Str>) -> Result<Json, List<Str>> {
+  let mut m: Map<Str, Str> = Map::new();
+  for i in 0..header.len() { m.insert(header[i], fields[i]); }
+  etl::row(t, "dmy", m)
 }
 
 fn rows(t: etl::Table, csv_text: Str) -> etl::Parsed { etl::parse(t, "dmy", csv_text).unwrap() }
@@ -44,7 +51,7 @@ fn the_shipped_settings_load(conf: Dir) {
   assert_eq([s.context, s.max_edits], [1, 1000]);
   assert_eq(s.sources.map(|x| x.name + " " + x.file + " " + x.table + " " + x.schema_file + " " + x.key),
             ["customers {day}/customers.csv customers customers.schema.json id", "orders {day}/orders.csv orders orders.schema.json id"]);
-  assert_eq(s.sources.map(|x| x.assume_offset), [None, Some("+01:00")]);
+  assert_eq(s.sources.map(|x| x.assume_offset), [None, Some(60)]);
   let c = etl::load_schema(conf, s, s.sources[0]).unwrap();
   assert_eq(c.cols.map(|x| x.name + ":" + x.kind), ["id:integer", "country:string", "email:string", "name:string", "signup_date:date", "vip:boolean"]);
   let o = etl::load_schema(conf, s, s.sources[1]).unwrap();
@@ -62,25 +69,23 @@ fn bad_settings_name_their_line() {
             "etl.toml: line 7, column 8: source `a` is listed twice");
   assert_eq(setting_err(toml("[[sources]]\nname = \"Bad-Name\"\nkey = \"id\"\n")),
             "etl.toml: line 4, column 8: `Bad-Name` is not a name: lowercase letters, digits and `_`");
-  assert_eq(setting_err(people_toml("max_reject_pct = 101\n")), "etl.toml: line 8, column 18: `max_reject_pct` must be 0 to 100");
-  assert_eq(setting_err(people_toml("assume_offset = \"CET\"\n")), "etl.toml: line 8, column 17: `CET` is not an offset such as `+01:00` or `Z`");
-  assert_eq(setting_err(people_toml("max_reject_pct = \"5\"\n")), "etl.toml: line 8, column 18: `sources.0.max_reject_pct` must be an integer, found a string");
-  assert_eq(setting_err(toml("[[sources]]\nname = \"a\"\nkey = \"id\"\ndates = [\"x\", 3]\n")), "etl.toml: line 6, column 9: `sources.0.dates.1` must be a string");
+  assert_eq(setting_err(people_toml("max_reject_pct = 101\n")), "etl.toml: line 6, column 18: `max_reject_pct` must be 0 to 100");
+  assert_eq(setting_err(people_toml("assume_offset = \"CET\"\n")), "etl.toml: line 6, column 17: `CET` is not an offset such as `+01:00` or `Z`");
+  assert_eq(setting_err(people_toml("max_reject_pct = \"5\"\n")), "etl.toml: line 6, column 18: `sources.0.max_reject_pct` must be an integer, found a string");
   assert_eq(setting_err("[job\n"), "etl.toml: line 1, column 5: expected `]` after the table name");
 }
 
 #[test]
 fn a_schema_must_fit_its_source() {
-  let schema = "{\"required\": [\"id\"], \"properties\": {\"id\": {\"type\": \"integer\"}, \"born\": {\"type\": \"integer\"}}}";
   assert_eq(table_err(toml("[[sources]]\nname = \"people\"\nkey = \"nope\"\n"), PEOPLE),
             "etl.toml: line 5, column 7: key `nope` must be a required property of people.schema.json");
-  assert_eq(table_err(toml("[[sources]]\nname = \"people\"\nkey = \"id\"\ndates = [\"born\"]\n"), schema),
-            "etl.toml: line 6, column 9: `born` is a integer in people.schema.json; a date column must be a string");
-  assert_eq(table_err(toml("[[sources]]\nname = \"people\"\nkey = \"id\"\ntimestamps = [\"gone\"]\n"), PEOPLE),
-            "etl.toml: line 6, column 14: `gone` is not a property of people.schema.json");
-  assert_eq(table_err(people_toml(""), "{\"properties\": {\"id\": {\"pattern\": \"x\"}}}"),
-            "people.schema.json: schema/properties/id/pattern: `pattern` is not supported, and ignoring it would pass values the schema refuses; supported: type, enum, const, minimum, maximum, exclusiveMinimum, exclusiveMaximum, minLength, maxLength, minItems, maxItems, required, properties, additionalProperties, items");
+  assert_eq(table_err(people_toml(""), "{\"properties\": {\"id\": {\"format\": \"email\"}}}"),
+            "people.schema.json: schema/properties/id/format: format `email` is not supported, and ignoring it would pass values the schema refuses; supported: date, date-time");
   assert_eq(table_err(people_toml(""), "{\"required\": [\"id\"]}"), "people.schema.json: needs `properties`: one per CSV column");
+  // `format` makes a string a date column; on an integer it says nothing.
+  let s = settings(people_toml(""));
+  let t = etl::table(s, s.sources[0], "{\"required\": [\"id\"], \"properties\": {\"id\": {\"type\": \"integer\", \"format\": \"date\"}, \"on\": {\"type\": [\"string\", \"null\"], \"format\": \"date\"}}}").unwrap();
+  assert_eq(t.cols.map(|c| c.name + ":" + c.kind), ["id:integer", "on:date"]);
   assert_eq(table_err(people_toml(""), "{\"required\": [\"id\"], \"properties\": {\"id\": {}, \"Bad\": {}}}"),
             "people.schema.json: property `Bad` is not a column name: lowercase letters, digits and `_`");
   assert_eq(table_err(people_toml(""), "{"), "people.schema.json: expected a string key at byte 1");
@@ -95,10 +100,10 @@ fn dates_normalise() {
   assert_eq(etl::norm_date("05/01/2026", "mdy"), Ok("2026-05-01"));
   assert_eq(etl::norm_date("2026/1/5", "ymd"), Ok("2026-01-05"));
   assert_eq(etl::norm_date("29/02/2024", "dmy"), Ok("2024-02-29"));
-  assert_eq(etl::norm_date("29/02/2025", "dmy"), Err("`29/02/2025` is not a date (dmy)"));
-  assert_eq(etl::norm_date("5/1/26", "dmy"), Err("`5/1/26` is not a date (dmy)"));
-  assert_eq(etl::norm_date("5/1", "dmy"), Err("`5/1` is not a date (dmy)"));
-  assert_eq(etl::norm_date("a/1/2026", "dmy"), Err("`a/1/2026` is not a date (dmy)"));
+  assert_eq(etl::norm_date("29/02/2025", "dmy"), Err("`29/02/2025` is not a date: 2025-02 has no day 29 (at byte 0)"));
+  assert_eq(etl::norm_date("5/1/26", "dmy"), Err("`5/1/26` is not a date: expected a 4-digit year (at byte 4)"));
+  assert_eq(etl::norm_date("5/1", "dmy"), Err("`5/1` is not a date: expected `/`, `.` or `-` between the parts (at byte 3)"));
+  assert_eq(etl::norm_date("a/1/2026", "dmy"), Err("`a/1/2026` is not a date: expected a 1- or 2-digit day (at byte 0)"));
   assert_eq(etl::norm_date("2026-1-5", "dmy"), Err("`2026-1-5` is not a date: expected a 2-digit month (at byte 5)"));
   assert_eq(etl::norm_date("2026-01-05T10:00:00Z", "dmy"), Err("`2026-01-05T10:00:00Z` is not a date: unexpected text after the date (at byte 10)"));
 }
@@ -108,10 +113,11 @@ fn timestamps_normalise_to_utc() {
   assert_eq(etl::norm_timestamp("2026-01-04T18:22:00Z", None), Ok("2026-01-04T18:22:00.000Z"));
   assert_eq(etl::norm_timestamp("2026-01-04 19:05:00+01:00", None), Ok("2026-01-04T18:05:00.000Z"));
   assert_eq(etl::norm_timestamp("2026-01-04T19:05:00.25-0130", None), Ok("2026-01-04T20:35:00.250Z"));
-  assert_eq(etl::norm_timestamp("2026-01-04T21:10:00", Some("+01:00")), Ok("2026-01-04T20:10:00.000Z"));
-  assert_eq(etl::norm_timestamp("2026-01-04T21:10:00Z", Some("+01:00")), Ok("2026-01-04T21:10:00.000Z"));
+  assert_eq(etl::norm_timestamp("2026-01-04T21:10:00", Some(60)), Ok("2026-01-04T20:10:00.000Z"));
+  assert_eq(etl::norm_timestamp("2026-01-04T21:10:00Z", Some(60)), Ok("2026-01-04T21:10:00.000Z"));
   assert_eq(etl::norm_timestamp("2026-01-04T21:10:00", None), Err("`2026-01-04T21:10:00` is not a timestamp: expected `Z` or an offset such as `+01:00`: a time without one names no instant (at byte 19)"));
-  assert_eq(etl::norm_timestamp("yesterday", Some("Z")), Err("`yesterday` is not a timestamp: expected a 4-digit year, as `2026-11-29` (at byte 0)"));
+  assert_eq(etl::norm_timestamp("2026-01-04", Some(60)), Err("`2026-01-04` is not a timestamp: expected `T` and a time after the date (at byte 10)"));
+  assert_eq(etl::norm_timestamp("yesterday", Some(0)), Err("`yesterday` is not a timestamp: expected a 4-digit year, as `2026-11-29` (at byte 0)"));
 }
 
 // ---- rows and files
@@ -120,27 +126,29 @@ fn timestamps_normalise_to_utc() {
 fn rows_are_typed_normalised_and_validated() {
   let t = people("");
   let h = ["id", "name", "born", "seen", "score", "ok"];
-  let v = etl::row(t, "dmy", h, ["7", "Ada", "10/12/1815", "2026-01-04 10:00:00Z", "2.5", "true"]).unwrap();
+  let v = row(t, h, ["7", "Ada", "10/12/1815", "2026-01-04 10:00:00Z", "2.5", "true"]).unwrap();
   assert_eq(v.to_json(), "{\"born\":\"1815-12-10\",\"id\":7,\"name\":\"Ada\",\"ok\":true,\"score\":2.5,\"seen\":\"2026-01-04T10:00:00.000Z\"}");
   // An empty field is left out: optional columns pass, required ones are named.
-  assert_eq(etl::row(t, "dmy", h, ["8", "Bo", "", "", "3", ""]).unwrap().to_json(), "{\"id\":8,\"name\":\"Bo\",\"score\":3}");
-  assert_eq(etl::row(t, "dmy", h, ["", "", "", "", "", ""]), Err(["missing required property `id`", "missing required property `name`"]));
-  assert_eq(etl::row(t, "dmy", h, ["x", "Cy", "31/02/2000", "", "NaN", "yes"]),
-            Err(["/born: `31/02/2000` is not a date (dmy)", "/id: expected integer, got string", "/ok: expected boolean, got string", "/score: expected number, got string"]));
-  assert_eq(etl::row(t, "dmy", h, ["0", "Di", "", "", "", ""]), Err(["/id: 0 is less than the minimum 1"]));
-  assert_eq(etl::row(t, "dmy", ["id", "name"], ["1", "a", "b"]), Err(["record has 3 fields; the header has 2"]));
+  assert_eq(row(t, h, ["8", "Bo", "", "", "3", ""]).unwrap().to_json(), "{\"id\":8,\"name\":\"Bo\",\"score\":3}");
+  assert_eq(row(t, h, ["", "", "", "", "", ""]), Err(["/id: missing required property `id`", "/name: missing required property `name`"]));
+  assert_eq(row(t, h, ["x", "Cy", "31/02/2000", "", "NaN", "yes"]),
+            Err(["/born: `31/02/2000` is not a date: 2000-02 has no day 31 (at byte 0)", "/id: expected integer, got string \"x\"",
+                 "/ok: expected boolean, got string \"yes\"", "/score: expected number, got string \"NaN\""]));
+  // A date that does not read has its own error only, not the schema's `format` error too.
+  assert_eq(row(t, h, ["9", "Ed", "", "2026-01-04", "", ""]), Err(["/seen: `2026-01-04` is not a timestamp: expected `T` and a time after the date (at byte 10)"]));
+  assert_eq(row(t, h, ["0", "Di", "", "", "", ""]), Err(["/id: 0 is less than the minimum 1"]));
   // A header may leave out optional columns and order the rest as it likes.
-  assert_eq(etl::row(t, "dmy", ["name", "id"], ["Ed", "9"]).unwrap().to_json(), "{\"id\":9,\"name\":\"Ed\"}");
+  assert_eq(row(t, ["name", "id"], ["Ed", "9"]).unwrap().to_json(), "{\"id\":9,\"name\":\"Ed\"}");
 }
 
 #[test]
 fn a_file_is_parsed_sorted_and_deduplicated() {
   let t = people("");
-  let p = rows(t, "id,name\n10,j\n9,i\n2,b\n9,again\n0,zero\n\n100,c\n");
+  let p = rows(t, "id,name\n10,j\n9,i\n2,b\n9,again\n0,zero\n\n100,c\n101,d,e\n");
   assert_eq(keys(p), ["2", "9", "10", "100"]);
-  assert_eq(p.read, 6);
+  assert_eq(p.read, 7);
   assert_eq(p.rejects.map(|r| r.line.to_str() + " " + r.errors.join("; ")),
-            ["5 /id: duplicate key `9` (first at line 3)", "6 /id: 0 is less than the minimum 1"]);
+            ["5 /id: duplicate key `9` (first at line 3)", "6 /id: 0 is less than the minimum 1", "9 record has 3 fields; the header has 2"]);
   // CRLF and quoted fields with commas, quotes and line ends.
   let q = rows(t, "id,name\r\n1,\"a, \"\"b\"\"\r\nc\"\r\n2,d\r\n");
   assert_eq(q.rows.map(|r| r.get_str("name").unwrap()), ["a, \"b\"\r\nc", "d"]);
@@ -151,9 +159,9 @@ fn a_file_is_parsed_sorted_and_deduplicated() {
 fn a_bad_file_is_refused_whole() {
   let t = people("");
   assert_eq(etl::parse(t, "dmy", "id,name,email\n1,a,b\n").err(), Some("column `email` is not in people.schema.json"));
-  assert_eq(etl::parse(t, "dmy", "id,name,id\n1,a,1\n").err(), Some("column `id` is named twice"));
+  assert_eq(etl::parse(t, "dmy", "id,name,id\n1,a,1\n").err(), Some("1:9: column `id` is named twice in the header; rename one"));
   assert_eq(etl::parse(t, "dmy", "id,name\n1,\"a\n").err(), Some("2:3: quoted field is never closed; end it with `\"`"));
-  assert_eq(etl::parse(t, "dmy", "").err(), Some("empty: no header row"));
+  assert_eq(etl::parse(t, "dmy", "").err(), Some("1:1: no header row; the first record names the columns"));
 }
 
 #[test]
@@ -232,10 +240,10 @@ fn the_tables_must_have_the_schema_columns(db: Db, conf: Dir) {
   migrated(db);
   let s = settings(people_toml("table = \"runs\"\n"));
   let t = etl::table(s, s.sources[0], PEOPLE).unwrap();
-  assert_eq(night::check_columns(db, s, t).err(), Some("etl.toml: line 8, column 9: table `runs` has no column `id` (people.schema.json)"));
+  assert_eq(night::check_columns(db, s, t).err(), Some("etl.toml: line 6, column 9: table `runs` has no column `id` (people.schema.json)"));
   let s2 = settings(people_toml("table = \"nosuch\"\n"));
   assert_eq(night::check_columns(db, s2, etl::table(s2, s2.sources[0], PEOPLE).unwrap()).err(),
-            Some("etl.toml: line 8, column 9: table `nosuch` does not exist; add it to etl::migrations"));
+            Some("etl.toml: line 6, column 9: table `nosuch` does not exist; add it to etl::migrations"));
   // The shipped schemas fit the shipped tables; columns come out in the table's order.
   let shop = etl::load(conf).unwrap();
   let c = night::check_columns(db, shop, etl::load_schema(conf, shop, shop.sources[0]).unwrap()).unwrap();
@@ -274,7 +282,7 @@ fn the_shipped_nights(conf: Dir, shipped: Dir, db: Db, reports: Dir, d5: Clock, 
   assert(html.contains("+8,&lt;script&gt;alert(1)&lt;/script&gt;,x@example.com,NL,2026-01-06,false\n"), "the new row, escaped");
   assert(!html.contains("<script>"), "nothing from the data unescaped");
   assert(html.contains("<p class=\"refused\">Refused: 4 of 5 rows rejected, over max_reject_pct 20. The table is unchanged.</p>"), "the refusal");
-  assert(html.contains("<tr><td>6</td><td>/cents: expected integer, got string</td></tr>"), "a rejected row");
+  assert(html.contains("<tr><td>6</td><td>/cents: expected integer, got string &quot;abc&quot;</td></tr>"), "a rejected row");
   // A rerun of the same night replays it: the same answer and the same report, byte for byte.
   assert_eq(night::run(conf, shipped, db, reports, d7, out), Err(third));
   assert_eq(reports.read("2026-01-07.html").unwrap().to_str(), html);
@@ -303,7 +311,7 @@ fn the_report_lists_changes_and_rejects() {
   let o = night::Outcome { name: "a", file: "d/a.csv", ok: true, reason: "", read: 3, loaded: 2,
                            rejects: [etl::Reject { line: 3, errors: ["/id: <0>", "/x: y"] }], prev_day: "2026-01-04",
                            changes: etl::Changes { added: 1, removed: 0, changed: 1 }, diff: "--- a\n+++ b\n", diff_note: "" };
-  let tpl = template::parse("{{#sources}}{{name}} {{#first}}first{{/first}}{{#prev_day}}since {{.}} +{{added}}~{{changed}}{{/prev_day}}|{{diff}}|{{#has_rejects}}{{#rejects}}[{{line}} {{errors}}]{{/rejects}}{{/has_rejects}}{{/sources}} {{ok}}").unwrap();
+  let tpl = template::parse("{{#sources}}{{name}} {{#first}}first{{/first}}{{#prev_day}}since {{.}} +{{added}}~{{changed}}{{/prev_day}}|{{diff}}|{{#rejects.0}}{{#rejects}}[{{line}} {{errors}}]{{/rejects}}{{/rejects.0}}{{/sources}} {{ok}}").unwrap();
   let d = night::report_data(s, "2026-01-05", 1767578400000, [o]);
   assert_eq(template::render(tpl, d).unwrap(), "a since 2026-01-04 +1~1|--- a\n+++ b\n|[3 /id: &lt;0&gt;; /x: y] true");
   assert_eq(d.get_str("generated"), Some("2026-01-05T02:00:00Z"));
@@ -315,7 +323,7 @@ fn the_report_lists_changes_and_rejects() {
 #[test]
 fn a_large_change_gives_counts_only(conf: Dir, inbox: Dir, db: Db) -> Result<(), IoErr> {
   migrated(db);
-  let s = settings("[job]\nname = \"t\"\ndiff_max_lines = 4\n[[sources]]\nname = \"customers\"\nkey = \"id\"\nfile = \"{day}.csv\"\ndates = [\"signup_date\"]\n");
+  let s = settings("[job]\nname = \"t\"\ndiff_max_lines = 4\n[[sources]]\nname = \"customers\"\nkey = \"id\"\nfile = \"{day}.csv\"\n");
   let t = night::check_columns(db, s, etl::load_schema(conf, s, s.sources[0]).unwrap()).unwrap();
   let head = "id,name,email,country,signup_date\n";
   inbox.write("2026-01-01.csv", (head + "1,a,a@x,DE,2026-01-01\n2,b,b@x,DE,2026-01-01\n").to_bytes())?;

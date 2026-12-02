@@ -64,7 +64,7 @@ want "orders kept" "$(sql 'SELECT * FROM orders ORDER BY id')" "$orders2"
 want "runs" "$(sql "SELECT source, status FROM runs WHERE day = '2026-01-07' ORDER BY source")" \
     "customers|loaded orders|refused: 4 of 5 rows rejected, over max_reject_pct 20"
 want "rejects" "$(sql "SELECT line, errors FROM rejects WHERE source = 'orders' AND day = '2026-01-07' AND line = 6")" \
-    "6|/cents: expected integer, got string"
+    '6|/cents: expected integer, got string "abc"'
 
 # The report: the new row escaped, the refusal, its rejected rows.
 r7=$(cat "$store/reports/2026-01-07.html")
