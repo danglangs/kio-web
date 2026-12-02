@@ -134,7 +134,7 @@ $ curl -s -H "cookie: __Host-session=x3Kq9vB0aLr2T5mWc8YpZg" -F file=@notes.txt 
 
 ## Size and cost
 
-Code lines (no blanks or comments): filedrop.kio 134, site.kio 188, the three mains 25, so **347** of app; tests.kio 357; the eleven libraries loaded, 2,907 (config 665, sqlmigrate 152, router 280, url 379, jwt 94, session 113, cookie 178, datetime 455, multipart 228, ratelimit 154, log 209); test.sh 188 lines.
+Code lines (no blanks or comments): filedrop.kio 134, site.kio 191, the three mains 25, so **350** of app; tests.kio 357; the eleven libraries loaded, 2,913 (config 665, sqlmigrate 152, router 280, url 379, jwt 94, session 119, cookie 178, datetime 455, multipart 228, ratelimit 154, log 209); test.sh 188 lines.
 
 Fuel per request (the audit log's `fuel_used`), signed cookies (before LIB48) and server-side sessions, both at kiolang 21fbaae:
 

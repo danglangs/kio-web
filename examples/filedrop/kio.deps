@@ -10,4 +10,4 @@ datetime    ../../vendor/datetime.kio  sha256:ad2c132f1823d4186b298d3612b4140e7b
 multipart   ../../vendor/multipart.kio  sha256:a828df743ab3a558083fdda8ddbf82881ce8aec64570b6fc16ec5d2403ae5b9a
 ratelimit   ../../vendor/ratelimit.kio  sha256:7ce3eb05d485027ea4f45b0e393a6716c6094c37e3d338e29985661c9fcdf71b
 log         ../../vendor/log.kio  sha256:b33d9e691a80678efc65ed06718c22243d917c8b5471ab67677e8777eaeaf6ab
-session     ../../vendor/session.kio  sha256:23f9ad22d4175f25594e40c00c8f5b0a5d5e947a4c627ed5e3816b6a2f04591f
+session     ../../vendor/session.kio  sha256:c8f5c20e5aa0f5b5f2d49d11dbc9670ab50da482a82216fd6a4fb8fa281848dc

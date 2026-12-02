@@ -46,9 +46,12 @@ pub struct Caller { session: session::Session, owner: Str }
 
 pub fn caller(sessions: Kv, clock: Clock, s: filedrop::Settings, r: router::Request) -> Result<Option<Caller>, router::Response> {
   let st = store(s);
-  let header = router::header(r, "cookie").unwrap_or("");
-  let Some(_) = cookie::get(cookie::parse(header), st.name) else { return Ok(None); };
-  let Some(x) = session::load(sessions, st, clock, header).map_err(store_err)? else { return Err(refused("session refused: unknown or expired; log in again")); };
+  let loaded = session::load(sessions, st, clock, router::header(r, "cookie").unwrap_or("")).map_err(store_err)?;
+  let x = match loaded {
+    session::Loaded::None => return Ok(None),
+    session::Loaded::Refused => return Err(refused("session refused: unknown or expired; log in again")),
+    session::Loaded::Live(x) => x,
+  };
   let Some(owner) = x.data.get_str("owner") else { return Err(refused("session refused: no owner; log in again")); };
   Ok(Some(Caller { session: x, owner: owner }))
 }
