@@ -65,7 +65,7 @@ pub fn startup(conf: Dir) -> Result<Startup, Str> {
 // token, else a random one.
 pub fn handle(db: Db, st: Startup, hits: Kv, clock: Clock, rng: Rng, r: router::Request) -> router::Response {
   let out = match serve(db, st, hits, clock, r) { Ok(x) => x, Err(x) => x };
-  let id = log::request_id_of(router::header(r, "x-request-id"), rng);
+  let id = log::request_id(r, rng);
   router::with_header(router::run_after(router::after(router::stack(), router::nosniff), r, out), "x-request-id", id)
 }
 
@@ -177,6 +177,5 @@ fn page(db: Db, st: Startup, clock: Clock) -> Result<router::Response, router::R
 // The request's log line, under the response's request id: warn for a 4xx, error for a 5xx.
 pub fn access(r: router::Request, res: router::Response) -> Option<Str> {
   let l = log::for_request(log::logger(log::Format::Logfmt, log::Level::Info), router::res_header(res, "x-request-id").unwrap_or(""));
-  let level = if res.status >= 500 { log::Level::Error } else if res.status >= 400 { log::Level::Warn } else { log::Level::Info };
-  log::line(l, level, "request", [log::str("method", r.method), log::str("path", r.path), log::int("status", res.status)])
+  log::request_line(l, r, res)
 }

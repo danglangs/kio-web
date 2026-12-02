@@ -126,8 +126,7 @@ pub fn queue() -> jobqueue::Queue {
 
 // Append only: sqlmigrate refuses an edited or removed step.
 pub fn migrations() -> List<sqlmigrate::Migration> {
-  let q = jobqueue::migrations(queue());
-  [
+  let mut ms = [
     sqlmigrate::Migration { version: 1, name: "checks", sql: [
       "CREATE TABLE checks (id INTEGER PRIMARY KEY, target TEXT NOT NULL, at_ms INTEGER NOT NULL, ok INTEGER NOT NULL, status INTEGER NOT NULL, ms INTEGER NOT NULL, tries INTEGER NOT NULL, error TEXT NOT NULL)",
       "CREATE INDEX checks_target_at ON checks (target, at_ms)",
@@ -135,9 +134,10 @@ pub fn migrations() -> List<sqlmigrate::Migration> {
     sqlmigrate::Migration { version: 2, name: "target_state", sql: [
       "CREATE TABLE target_state (target TEXT PRIMARY KEY, state TEXT NOT NULL, since_ms INTEGER NOT NULL, fails INTEGER NOT NULL, transitions INTEGER NOT NULL, last_ms INTEGER NOT NULL)",
     ] },
-    sqlmigrate::Migration { version: 3, name: "alerts", sql: q[0] },
-    sqlmigrate::Migration { version: 4, name: "alerts_last_error", sql: q[1] },
-  ]
+  ];
+  // The queue's steps, versions 3 and 4, named `alerts` and `alerts_last_error`.
+  ms.extend(jobqueue::migrations(queue(), 3));
+  ms
 }
 
 // Every program but migrate.kio refuses a database whose schema is not this program's.

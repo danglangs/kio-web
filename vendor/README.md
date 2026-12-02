@@ -32,3 +32,8 @@ list is a render error; config places array elements and inline-table keys; diff
 over-cap diff at once; jobqueue `enqueue_stmt` and `list_before`; httpjson `get_text`,
 `post_bytes`, `with_headers`. router, sqlmigrate and jobqueue are also used by examples/monitor;
 config, sqlmigrate, template and log by examples/etl.
+
+Re-copied at kiolang LIB39 (libraries use each other's types): log.kio declares `mod router;`
+(`request_id(r: router::Request, rng)`, `request_line`), jobqueue.kio `mod sqlmigrate;`
+(`migrations(q, first) -> List<sqlmigrate::Migration>`), httpjson.kio `mod retry;`
+(`get_retrying`, `follow_*_retrying`). examples/etl now pins router (declared by log).
