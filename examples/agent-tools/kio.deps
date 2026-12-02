@@ -4,6 +4,6 @@ csv         ../../vendor/csv.kio  sha256:43e7b46f818ea9ea846bca3575821e7f85c3f8d
 cron        ../../vendor/cron.kio  sha256:b12c9491569ba95508f9a8dde587b505893b1064bdbcb6f398f049051d88f62a
 diff        ../../vendor/diff.kio  sha256:76f5be73ad8425a7e20574b89b2612ca412d868c6c1843b39d789e7ecda62f8e
 jsonschema  ../../vendor/jsonschema.kio  sha256:411392ece1bbc44278c5003af1a9edc4105ff23dbb8d0b7094cdfc518e4a1db7
-markdown    ../../vendor/markdown.kio  sha256:99112ef95340fc3ae442f3119566632367233e6255a8a981287341d284c2668e
+markdown    ../../vendor/markdown.kio  sha256:35ee5c40d817d15fda8e533b6eec7f7e5b6c7e8cc98e30d81ca2c2acff4f9b7a
 # datetime: declared by cron
 datetime  ../../vendor/datetime.kio  sha256:ad2c132f1823d4186b298d3612b4140e7b12b3ba921b90d8310f30dee1b12a86

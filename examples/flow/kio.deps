@@ -5,4 +5,4 @@ sqlmigrate  ../../vendor/sqlmigrate.kio  sha256:af93bf7e43fc2e4627accd6caaaaaccc
 # libs/jobqueue, vendored from kiolang (LIB25): the queue under flow.kio.
 jobqueue  ../../vendor/jobqueue.kio  sha256:63dc3c228365d4f715fc39bf55d5dbebfefd4b28082060832a75080a6f2ce2fd
 # url: declared by router
-url  ../../vendor/url.kio  sha256:6c763c42ad1079a7c99e7be6f6238e3b277a4877289e30afb1e53a431f37f064
+url  ../../vendor/url.kio  sha256:5b6d8943ccb9ee24e6dcd009c40f183da12dfb03347978fe54982d157442f4ca
