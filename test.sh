@@ -3,6 +3,8 @@
 set -e
 KIO=${KIO:-kio}
 cd "$(dirname "$0")"
+# Every kio.deps pin matches the file it names (vendor/README.md).
+"$KIO" deps repin . --check
 server=
 trap 'if [ -n "$server" ]; then kill $server 2>/dev/null; wait $server 2>/dev/null || true; fi' EXIT
 for t in web api; do

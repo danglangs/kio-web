@@ -2,7 +2,8 @@
 
 Libraries copied from kiolang's `libs/` (each file unchanged; its sha256 is pinned in the
 `kio.deps` of every example that uses it). To update: copy the new file, review the diff,
-then `kio deps pin` in each dependent example.
+then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries before their users);
+`kio deps repin . --check` exits 1 while a pin is stale; the root test.sh runs it first.
 
 | File | From |
 |---|---|
