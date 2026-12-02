@@ -1,6 +1,6 @@
 # kiolang libs/, vendored unchanged (../../vendor/README.md). One file serves every program here;
 # a name a program does not declare is ignored.
-config      ../../vendor/config.kio  sha256:1aa60d9278d73ebe7a1a793e711d2cb891a5ef0fbaab5186d757af8208dbe885
+config      ../../vendor/config.kio  sha256:97c8fed1f4b69a3dfe5cc9cf35745870894725c6b6db0ddba456fbccf63e0387
 cron        ../../vendor/cron.kio  sha256:e7336dc3fae4ef753189308b8a2e0c6d8a633fd323a91f79d38c8aee06faf22d
 httpjson    ../../vendor/httpjson.kio  sha256:8b080e8d4909e5f5b198bd70e22bb6072974812875901f8836745ac98c800c01
 retry       ../../vendor/retry.kio  sha256:ecdc034582afb474a71113014c98a71d87f2fde33fdd18cbbb1103f38bd501e1
@@ -11,4 +11,4 @@ template    ../../vendor/template.kio  sha256:05960d316a57584c871394cc7971bda976
 markdown    ../../vendor/markdown.kio  sha256:99112ef95340fc3ae442f3119566632367233e6255a8a981287341d284c2668e
 router      ../../vendor/router.kio  sha256:5dcdafb3c45ff74fc0be9664a8c0af26dd54b1c59ff89455fe3bb21570b63393
 ratelimit   ../../vendor/ratelimit.kio  sha256:04e4b3ecb96bd49bd883a92294cf57e7b9fa7294aad5c15a1d014e49f83c141f
-log         ../../vendor/log.kio  sha256:e0cfae5c663026d56bb9421fc035d6bf3d1a49f683da10c0746626d7bfa731c1
+log         ../../vendor/log.kio  sha256:7857e7cd8e367b36e1a18a8ab3321a51883e2bb54c569f0e72e73b15167606e0
