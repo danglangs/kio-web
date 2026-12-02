@@ -98,7 +98,7 @@ SHORTLINKS_KEY=... kio run server.kio --grants server.grants   # http://127.0.0.
 SHORTLINKS_KEY=... kio run token.kio --grants token.grants --value sub=ops --value role=admin --json
 ```
 
-[server.grants](server.grants): `--dir conf=conf:ro --db db=shortlinks.db --kv hits=:memory: --clock clock --hmac key=env:SHORTLINKS_KEY:verify --rng rng --log out=server.log --listen 127.0.0.1:8080`. token.kio prints `Ok("eyJ..")` (a `main -> Result<Str, _>` prints its value quoted: kiolang FRICTION 6); `--json`'s `value` is the bare token.
+[server.grants](server.grants): `--dir conf=conf:ro --db db=shortlinks.db --kv hits=:memory: --clock clock --hmac key=env:SHORTLINKS_KEY:verify --rng rng --log out=server.log --listen 127.0.0.1:8080`. token.kio prints the bare token (kiolang H62).
 
 ```
 $ curl -s -X POST -H 'content-type: application/json' -d '{"url":"https://example.com/a/b?c=d"}' localhost:8080/api/links

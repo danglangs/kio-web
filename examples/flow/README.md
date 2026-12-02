@@ -368,17 +368,22 @@ A forged event is still 401 before the check. The per-request check compares ver
 $ kio run migrate.kio --db db=flow.db        # an F1.3 database
 main                : db query transaction
 ...
-Ok("applied 1, 2")
+applied 1, 2
 $ kio run migrate.kio --db db=flow.db
-Ok("up to date")
+up to date
 $ kio run cli.kio --grants cli.grants --value cmd=counts
 main                : db exec query, now now_ms, cmd get
 ...
-Ok("pending 1\nclaimed 0\nretry 0\ndone 2\ndead 1\ntotal 4")
+pending 1
+claimed 0
+retry 0
+done 2
+dead 1
+total 4
 $ kio run cli.kio --grants cli.grants --value cmd=dead
-Ok("\"evt_3\" 5 attempts: not recorded (before schema 2)")
+"evt_3" 5 attempts: not recorded (before schema 2)
 $ kio run cli.kio --grants cli.grants --value "cmd=requeue evt_3"
-Ok("requeued evt_3")
+requeued evt_3
 ```
 
 kio prints a `Result<Str, _>` from `main` as a literal, so multi-line output is escaped; `--json` has the text in `value` (`kio run cli.kio .. --json | jq -r .value`, what test.sh does).

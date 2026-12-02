@@ -157,29 +157,29 @@ apply() { grep -c "^APPLY $1\$" "$dlog" || true; }
 ingest() { check "{\"id\":\"$1\"}" 202 accepted; }
 
 # Delivery: the three stored jobs go out once each, with the grant's key and the stored body.
-want "first pass" "$(worker)" "Ok(3)"
+want "first pass" "$(worker)" "3"
 want "states" "$(python3 db.py "$store/flow.db" "SELECT id,state,attempts FROM jobs ORDER BY rowid")" 'e1|done|1
 e2|done|1
 e4|done|1'
 want "e1 body" "$(grep '^RECV e1 ' "$dlog")" "RECV e1 $e1"
 want "e1 sent once" "$(recv e1)" 1
 want "nothing unauthorized" "$(grep -c UNAUTH "$dlog" || true)" 0
-want "idle pass" "$(worker)" "Ok(0)"
+want "idle pass" "$(worker)" "0"
 
 # Failure: 500 means retry after a backoff (1 s, then 2 s); a retry that succeeds is done.
 ingest e5
 mode 500
-want "fail 1" "$(worker)" "Ok(1)"
+want "fail 1" "$(worker)" "1"
 want "e5 retry" "$(state e5)" "retry|1"
-want "not due yet" "$(worker)" "Ok(0)"
+want "not due yet" "$(worker)" "0"
 sleep 1.2
-want "fail 2" "$(worker)" "Ok(1)"
+want "fail 2" "$(worker)" "1"
 want "e5 retry 2" "$(state e5)" "retry|2"
 mode ok
 sleep 1
-want "backoff doubled" "$(worker)" "Ok(0)"
+want "backoff doubled" "$(worker)" "0"
 sleep 1.2
-want "retry succeeds" "$(worker)" "Ok(1)"
+want "retry succeeds" "$(worker)" "1"
 want "e5 done" "$(state e5)" "done|3"
 want "e5 posted 3 times, applied once" "$(recv e5) $(apply e5)" "3 1"
 want "e5 last error kept" "$(python3 db.py "$store/flow.db" "SELECT last_error FROM jobs WHERE id='e5'")" "HTTP 500"
@@ -193,9 +193,9 @@ for i in $(seq 50); do [ "$(recv e6)" = 1 ] && break; sleep 0.1; done
 kill -9 $wpid; wait $wpid 2>/dev/null || true
 mode ok
 want "e6 claimed, worker gone" "$(state e6)" "claimed|1"
-want "lease still held" "$(worker)" "Ok(0)"
+want "lease still held" "$(worker)" "0"
 sleep 3.2
-want "lease expired, retried" "$(worker)" "Ok(1)"
+want "lease expired, retried" "$(worker)" "1"
 want "e6 done on attempt 2" "$(state e6)" "done|2"
 want "e6 lost lease recorded" "$(python3 db.py "$store/flow.db" "SELECT last_error FROM jobs WHERE id='e6'")" "lease expired"
 want "e6 seen twice, applied once" "$(recv e6) $(apply e6)" "2 1"
@@ -209,8 +209,8 @@ p1=$!
 ( worker >"$store/w2" ) &
 p2=$!
 wait $p1 $p2
-want "all attempted once between them" "$(( $(sed 's/Ok(\(.*\))/\1/' "$store/w1") + $(sed 's/Ok(\(.*\))/\1/' "$store/w2") ))" 10
-want "both workers took part" "$(cat "$store/w1" "$store/w2" | grep -c 'Ok(0)' || true)" 0
+want "all attempted once between them" "$(( $(cat "$store/w1") + $(cat "$store/w2") ))" 10
+want "both workers took part" "$(cat "$store/w1" "$store/w2" | grep -cx 0 || true)" 0
 for i in 0 1 2 3 4 5 6 7 8 9; do
     want "j$i posted once" "$(recv j$i)" 1
 done
@@ -272,7 +272,7 @@ aw "still dead" "$(state k1)" "dead|5"
 has "requeue dead" "$(api POST /jobs/k1/requeue "$tok1")" '"attempts":0'
 aw "k1 pending" "$(state k1)" "pending|0"
 aw "requeue twice" "$(api POST /jobs/k1/requeue "$tok1" | cut -c1-3)" 409
-aw "worker delivers it" "$(worker)" "Ok(2)"
+aw "worker delivers it" "$(worker)" "2"
 aw "k1 done" "$(state k1)" "done|1"
 aw "k1 posted once" "$(recv k1) $(apply k1)" "1 1"
 # Rotation: tokens.kv is read-only to the server and read on every request, so a token added or
@@ -310,7 +310,7 @@ cw "requeue every dead" "$(cli requeue-dead)" 'requeued 1 dead job(s)'
 cw "none left" "$(cli dead)" 'no dead jobs'
 cw "unknown" "$(cli frob)" 'ERR unknown command `frob`; commands: counts, dead, requeue ID, requeue-dead, schema'
 cw "exit 1 on error" "$("$KIO" run cli.kio --db db="$store/flow.db" --clock now --value cmd=frob >/dev/null 2>&1 && echo 0 || echo $?)" 1
-cw "worker delivers the requeued" "$(worker)" "Ok(3)"
+cw "worker delivers the requeued" "$(worker)" "3"
 cw "all done" "$(cli counts | tail -1)" 'total 20'
 cw "d1 posted once" "$(recv d1) $(apply d1)" "1 1"
 cw "schema" "$(cli schema)" '1 jobs: applied
