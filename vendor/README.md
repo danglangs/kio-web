@@ -6,12 +6,13 @@ then `kio deps pin` in each dependent example.
 
 | File | From |
 |---|---|
-| router.kio | kiolang `libs/router/router.kio` (LIB2) |
+| router.kio | kiolang `libs/router/router.kio` (LIB2); re-copied at LIB40, where it declares `mod url;` |
 | sqlmigrate.kio | kiolang `libs/sqlmigrate/sqlmigrate.kio` (LIB8), used by examples/flow since F1.4 |
 | jobqueue.kio | kiolang `libs/jobqueue/jobqueue.kio` (LIB25), the queue under examples/flow |
 | config.kio | kiolang `libs/config/config.kio` (LIB29, LIB32), used by examples/monitor (LIB31) and examples/etl |
 | cron.kio | kiolang `libs/cron/cron.kio` (LIB22), used by examples/monitor; re-copied at L43, where it declares `mod datetime;` (datetime.kio, pinned in monitor's kio.deps `# datetime: declared by cron`) |
-| httpjson.kio | kiolang `libs/httpjson/httpjson.kio`, used by examples/monitor |
+| httpjson.kio | kiolang `libs/httpjson/httpjson.kio`, used by examples/monitor; re-copied at LIB40, where it declares `mod url;` |
+| url.kio | kiolang `libs/url/url.kio` (LIB40), declared by router and httpjson; pinned by flow, monitor and etl (`# url: declared by router`) |
 | retry.kio | kiolang `libs/retry/retry.kio`, used by examples/monitor |
 | jwt.kio | kiolang `libs/jwt/jwt.kio` (LIB28), used by examples/monitor |
 | template.kio | kiolang `libs/template/template.kio`, used by examples/monitor |
@@ -37,3 +38,8 @@ Re-copied at kiolang LIB39 (libraries use each other's types): log.kio declares 
 (`request_id(r: router::Request, rng)`, `request_line`), jobqueue.kio `mod sqlmigrate;`
 (`migrations(q, first) -> List<sqlmigrate::Migration>`), httpjson.kio `mod retry;`
 (`get_retrying`, `follow_*_retrying`). examples/etl now pins router (declared by log).
+
+Re-copied at kiolang LIB40 (libs/url): router.kio's `query` is `url::query_parse_strict` (a bad
+encoding's 400 now reads ``query parameter `a`: <why> (at byte N)``), httpjson.kio's `to_path`
+parses links with `url::parse` (scheme and host in any case, fragment dropped, user info and
+unparsable links refused). flow, monitor and etl pin url.kio.
