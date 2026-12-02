@@ -10,7 +10,7 @@ then `kio deps pin` in each dependent example.
 | sqlmigrate.kio | kiolang `libs/sqlmigrate/sqlmigrate.kio` (LIB8), used by examples/flow since F1.4 |
 | jobqueue.kio | kiolang `libs/jobqueue/jobqueue.kio` (LIB25), the queue under examples/flow |
 | config.kio | kiolang `libs/config/config.kio` (LIB29, LIB32), used by examples/monitor (LIB31) and examples/etl |
-| cron.kio | kiolang `libs/cron/cron.kio` (LIB22), used by examples/monitor |
+| cron.kio | kiolang `libs/cron/cron.kio` (LIB22), used by examples/monitor; re-copied at L43, where it declares `mod datetime;` (datetime.kio, pinned in monitor's kio.deps `# datetime: declared by cron`) |
 | httpjson.kio | kiolang `libs/httpjson/httpjson.kio`, used by examples/monitor |
 | retry.kio | kiolang `libs/retry/retry.kio`, used by examples/monitor |
 | jwt.kio | kiolang `libs/jwt/jwt.kio` (LIB28), used by examples/monitor |

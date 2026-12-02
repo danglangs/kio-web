@@ -2,6 +2,13 @@
 // columns from its JSON Schema (libs/jsonschema), a CSV export (libs/csv) to typed, date-normalised
 // (libs/datetime), validated rows, the canonical snapshot text and its changes against another
 // (libs/diff). Only `read_text`, `load` and `load_schema` take a capability (a `Dir` to read).
+mod config;
+mod csv;
+mod datetime;
+mod diff;
+mod jsonschema;
+mod log;
+mod sqlmigrate;
 
 // A column's kind: the schema's `type`, or `date`/`timestamp` for its `format` `date`/`date-time`.
 pub struct Col { name: Str, kind: Str }

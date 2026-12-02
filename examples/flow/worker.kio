@@ -4,12 +4,8 @@
 // POSTs again, so every attempt carries `Idempotency-Key: <event id>` and the destination dedups.
 // The database must be migrated first (migrate.kio); a pass on an older schema stops with what to run.
 // Grants: `--db db=flow.db --clock now --http dest=.. --http-methods dest=POST --http-header dest=..`.
-mod router;
-mod sqlmigrate;
-mod jobqueue;
 mod schema;
 mod flow;
-mod admin;
 mod tests;
 
 const LEASE_MS: Int = 3000;

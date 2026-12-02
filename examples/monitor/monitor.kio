@@ -1,6 +1,9 @@
 // The monitor's shared parts: settings from monitor.toml, the schema, the alert queue and the
-// reads the status page and API make. Every program that declares `mod monitor;` also declares
-// `mod config; mod cron; mod sqlmigrate; mod jobqueue;` (modules are flat).
+// reads the status page and API make.
+mod config;
+mod cron;
+mod sqlmigrate;
+mod jobqueue;
 
 pub struct Target { name: Str, url: Str, schedule: Str, cron: cron::Cron, timeout_ms: Int, expect: Option<Str> }
 

@@ -1,4 +1,8 @@
 // The ingest logic: plain values and the capabilities it needs, so tests call it directly.
+mod router;
+mod jobqueue;
+mod schema;
+
 pub fn ingest(key: Hmac, db: Db, now_ms: Int, sig: Option<Str>, body: Bytes) -> router::Response {
     let Some(hex) = sig else { return router::error(401, "missing X-Signature header"); };
     let Some(mac) = hex.trim().from_hex() else { return router::error(401, "bad signature"); };

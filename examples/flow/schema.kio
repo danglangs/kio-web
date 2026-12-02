@@ -1,6 +1,8 @@
 // F1.4: the flow database's schema, one migration per change, applied by migrate.kio through
 // kiolang's libs/sqlmigrate (vendored). Append only: sqlmigrate refuses a database whose applied
 // migrations were edited, so a change is always a new migration at the end.
+mod sqlmigrate;
+mod jobqueue;
 
 // The job queue (libs/jobqueue, vendored since LIB25) in table `jobs`, with its defaults; the worker,
 // API and CLI set their lease and attempt limit on it.

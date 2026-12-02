@@ -2,6 +2,13 @@
 // table in one transaction with the night's snapshot, rejects and run record; the changes against
 // the last earlier snapshot rendered as the night's report (libs/template); a log line per step
 // (libs/log). The night is the Clock's UTC date, so `--clock now=fixed:..` replays one.
+mod config;
+mod datetime;
+mod diff;
+mod log;
+mod sqlmigrate;
+mod template;
+mod etl;
 
 pub struct Outcome {
   name: Str,

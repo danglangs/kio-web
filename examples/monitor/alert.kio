@@ -2,6 +2,10 @@
 // token in `x-monitor-token` (libs/jwt, signed by the host's key through an `Hmac`), whose
 // `body_sha256` claim binds the token to the exact bytes sent, and the job id as `idempotency-key`.
 // Roots that declare `mod alert;` also declare monitor's modules and `mod httpjson; mod jwt;`.
+mod jobqueue;
+mod httpjson;
+mod monitor;
+mod jwt;
 
 pub const POST_TIMEOUT_MS: Int = 2000;
 

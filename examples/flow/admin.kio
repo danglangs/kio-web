@@ -1,5 +1,9 @@
 // F1.3, the API: list, show and requeue jobs, behind a bearer token whose sha256 hex is a key
 // in `tokens` (`token:<hex>`, value: the token's name). The token itself is never stored.
+mod router;
+mod jobqueue;
+mod schema;
+mod flow;
 
 // Ok when `Authorization: Bearer <t>` names a stored token; a 401 otherwise, a 503 when the store
 // fails. The lookup is by the token's hash, so its timing tells nothing about a stored token.

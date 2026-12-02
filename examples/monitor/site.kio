@@ -3,6 +3,13 @@
 // intro through libs/markdown. Reads only: every Db call here is `query`, so the server's grant
 // is `:ro`. Roots that declare `mod site;` also declare monitor's modules and
 // `mod router; mod ratelimit; mod template; mod markdown; mod log;`.
+mod jobqueue;
+mod log;
+mod monitor;
+mod router;
+mod ratelimit;
+mod template;
+mod markdown;
 
 pub enum Act { Page, Targets, Target, Alerts }
 

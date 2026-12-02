@@ -2,6 +2,12 @@
 // (httpjson `get_text`, retried with libs/retry); the check, the target's new state and, for a change
 // of state (down, or up again), its alert are written in one transaction.
 // Roots that declare `mod check;` also declare monitor's modules and `mod httpjson; mod retry; mod log;`.
+mod cron;
+mod jobqueue;
+mod httpjson;
+mod retry;
+mod log;
+mod monitor;
 
 pub struct Outcome { status: monitor::Status, event: Option<Str> }
 

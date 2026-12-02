@@ -2,13 +2,6 @@
 // records the result, and queues an alert when a target goes down or comes back. Run it every
 // minute (cron, a systemd timer); one pass at a time.
 //   kio run checker.kio --grants checker.grants
-mod config;
-mod cron;
-mod sqlmigrate;
-mod jobqueue;
-mod httpjson;
-mod retry;
-mod log;
 mod monitor;
 mod check;
 

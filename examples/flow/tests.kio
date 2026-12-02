@@ -1,4 +1,9 @@
 // Run: FLOW_KEY=test-key kio test app.kio --grants test.grants (test.grants lets `key` sign).
+mod router;
+mod sqlmigrate;
+mod schema;
+mod flow;
+mod admin;
 
 fn sig_of(key: Hmac, body: Bytes) -> Option<Str> {
     match key.sign(body) { Ok(m) => Some(m.to_hex()), Err(_) => None }

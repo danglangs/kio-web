@@ -1,14 +1,5 @@
 // The nightly import: kio run import.kio --grants import.grants
 // Replays a night with a fixed clock: --clock now=fixed:2026-01-06T02:00:00Z
-mod config;
-mod csv;
-mod datetime;
-mod diff;
-mod jsonschema;
-mod log;
-mod sqlmigrate;
-mod template;
-mod etl;
 mod night;
 
 fn main(conf: Dir, inbox: Dir, db: Db, reports: Dir, now: Clock, out: Log) -> Result<Str, Str> {

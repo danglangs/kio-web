@@ -2,6 +2,14 @@
 // Settings, schedules and state changes as plain values; a checker pass against a fake target;
 // alert delivery against a fake webhook with each request recorded; the API and page over a
 // database the tests fill.
+mod sqlmigrate;
+mod jobqueue;
+mod monitor;
+mod check;
+mod jwt;
+mod alert;
+mod router;
+mod site;
 
 const T0: Int = 1767225600000;   // 2026-01-01T00:00:00Z, kio test's fixed clock
 

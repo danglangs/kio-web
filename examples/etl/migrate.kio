@@ -1,11 +1,5 @@
 // Applies the import's schema (etl::migrations); the only program that creates tables.
 //   kio run migrate.kio --db db=etl.db
-mod config;
-mod csv;
-mod datetime;
-mod diff;
-mod jsonschema;
-mod log;
 mod sqlmigrate;
 mod etl;
 

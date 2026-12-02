@@ -2,16 +2,7 @@
 // one log line per request. The database is granted read-only. monitor.toml and status.html are
 // read and parsed once, at startup (`init`); a changed file applies on restart.
 //   kio run server.kio --grants server.grants
-mod config;
-mod cron;
-mod sqlmigrate;
-mod jobqueue;
 mod router;
-mod ratelimit;
-mod template;
-mod markdown;
-mod log;
-mod monitor;
 mod site;
 
 fn init(conf: Dir) -> Result<site::Startup, Str> { site::startup(conf) }

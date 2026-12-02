@@ -1,6 +1,12 @@
 // The import's tests (root: suite.kio): kio test suite.kio --grants tests.grants
 // Settings and schemas, dates, rows, whole files and refusals as plain values; then the shipped
 // nights run end to end on a :memory: database, the report and log read back.
+mod csv;
+mod log;
+mod sqlmigrate;
+mod template;
+mod etl;
+mod night;
 
 const PEOPLE: Str = "{\"type\": \"object\", \"required\": [\"id\", \"name\"], \"additionalProperties\": false, \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"name\": {\"type\": \"string\", \"minLength\": 1}, \"born\": {\"type\": \"string\", \"format\": \"date\"}, \"seen\": {\"type\": \"string\", \"format\": \"date-time\"}, \"score\": {\"type\": \"number\"}, \"ok\": {\"type\": \"boolean\"}}}";
 

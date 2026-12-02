@@ -5,7 +5,6 @@
 // and run again. Dry run (read-only): `kio run cli.kio --value cmd=schema`.
 //   kio run migrate.kio --db db=flow.db
 mod sqlmigrate;
-mod jobqueue;
 mod schema;
 
 fn main(db: Db) -> Result<Str, Str> {

@@ -1,10 +1,7 @@
 // Applies the monitor's schema (monitor::migrations): the only program that holds `transaction`
 // on its own and the only one that creates tables. Run it before the others; a rerun applies nothing.
 //   kio run migrate.kio --db db=monitor.db
-mod config;
-mod cron;
 mod sqlmigrate;
-mod jobqueue;
 mod monitor;
 
 fn main(db: Db) -> Result<Str, Str> {

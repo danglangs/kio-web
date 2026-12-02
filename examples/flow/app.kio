@@ -9,8 +9,6 @@
 //   writes jobs answers with what to run.
 // Grants: `--hmac key=env:FLOW_KEY:verify --clock now --db db=flow.db --kv tokens=tokens.kv:ro`.
 mod router;
-mod sqlmigrate;
-mod jobqueue;
 mod schema;
 mod flow;
 mod admin;
