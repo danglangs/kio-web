@@ -1,5 +1,5 @@
 // One pass of the checker: each target whose schedule fired since its last check is probed
-// (httpjson GET, retried with libs/retry); the check, the target's new state and, for a change
+// (httpjson `get_text`, retried with libs/retry); the check, the target's new state and, for a change
 // of state (down, or up again), its alert are written in one transaction.
 // Roots that declare `mod check;` also declare monitor's modules and `mod httpjson; mod retry; mod log;`.
 
@@ -42,10 +42,13 @@ fn status_of(e: httpjson::Error) -> Int {
   }
 }
 
-// A 2xx JSON reply is up unless the target names an `expect` its `status` field does not hold.
-fn judge(t: monitor::Target, r: httpjson::Reply) -> Option<Str> {
+// Any 2xx is up (a text `OK` too), unless the target names an `expect` that the JSON reply's
+// `status` field must equal.
+fn judge(t: monitor::Target, r: httpjson::Raw) -> Option<Str> {
   let Some(want) = t.expect else { return None; };
-  let got = r.json.get_str("status").unwrap_or("");
+  let Some(text) = r.body.try_to_str() else { return Some("body is not UTF-8"); };
+  let j = match text.parse_json() { Ok(j) => j, Err(why) => return Some("body is not JSON: " + why) };
+  let got = j.get_str("status").unwrap_or("");
   if got == want { None } else { Some("`status` is `" + got + "`, expected `" + want + "`") }
 }
 
@@ -56,18 +59,10 @@ pub fn probe(target: Http, t: monitor::Target, clock: Clock, rng: Rng) -> monito
   let mut st = retry::start(clock);
   loop {
     let c = httpjson::with_timeout(httpjson::client(), retry::timeout_ms(p, st, t.timeout_ms, clock));
-    let err = match httpjson::get(target, c, t.url) {
+    let err = match httpjson::get_text(target, c, t.url) {
       Ok(r) => {
-        let ms = clock.now_ms() - started;
-        return match judge(t, r) {
-          None => monitor::Check { at_ms: started, ok: true, status: r.status, ms: ms, tries: st.tries, error: "" },
-          Some(why) => monitor::Check { at_ms: started, ok: false, status: r.status, ms: ms, tries: st.tries, error: why },
-        };
-      }
-      // A 2xx that is not JSON (`OK` as text) is up when nothing is expected of its body.
-      Err(httpjson::Error::Decode(code, why)) => {
-        let ok = t.expect.is_none();
-        return monitor::Check { at_ms: started, ok: ok, status: code, ms: clock.now_ms() - started, tries: st.tries, error: if ok { "" } else { why } };
+        let why = judge(t, r);
+        return monitor::Check { at_ms: started, ok: why.is_none(), status: r.status, ms: clock.now_ms() - started, tries: st.tries, error: why.unwrap_or("") };
       }
       Err(e) => e,
     };

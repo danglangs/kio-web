@@ -54,9 +54,12 @@ pub fn startup(conf: Dir) -> Result<Startup, Str> {
   Ok(Startup { s: s, page: page, intro_html: markdown::to_html(s.intro) })
 }
 
-pub fn handle(db: Db, st: Startup, hits: Kv, clock: Clock, r: router::Request) -> router::Response {
+// The response to `r`, carrying its request id: the client's `x-request-id` when it is a plain
+// token, else a random one.
+pub fn handle(db: Db, st: Startup, hits: Kv, clock: Clock, rng: Rng, r: router::Request) -> router::Response {
   let out = match serve(db, st, hits, clock, r) { Ok(x) => x, Err(x) => x };
-  router::run_after(router::after(router::stack(), router::nosniff), r, out)
+  let id = log::request_id_of(router::header(r, "x-request-id"), rng);
+  router::with_header(router::run_after(router::after(router::stack(), router::nosniff), r, out), "x-request-id", id)
 }
 
 fn serve(db: Db, st: Startup, hits: Kv, clock: Clock, r: router::Request) -> Result<router::Response, router::Response> {
@@ -102,9 +105,10 @@ fn targets(db: Db, s: monitor::Settings) -> Result<List<Json>, router::Response>
   Ok(out)
 }
 
+// The alert queue newest first; `next` is the `before` of the next page.
 fn alerts(db: Db, r: router::Request) -> Result<router::Response, router::Response> {
   let q = router::query(r)?;
-  let after = router::query_int_within(q, "after", 0, Some(0), None)?;
+  let before = router::query_int_within(q, "before", 0, Some(0), None)?;
   let limit = router::query_int(q, "limit", 50, 1, 200)?;
   let state = match router::first(q, "state") {
     None => None,
@@ -114,7 +118,7 @@ fn alerts(db: Db, r: router::Request) -> Result<router::Response, router::Respon
     },
   };
   let qu = monitor::queue();
-  let rows = jobqueue::list(db, qu, state, after, limit).map_err(|e| router::error(500, jobqueue::err_str(e)))?;
+  let rows = jobqueue::list_before(db, qu, state, before, limit).map_err(|e| router::error(500, jobqueue::err_str(e)))?;
   let c = jobqueue::counts(db, qu).map_err(|e| router::error(500, jobqueue::err_str(e)))?;
   let items = rows.map(|row| Json::obj().with("seq", Json::Num(row.seq)).with("id", Json::Str(row.id))
     .with("state", Json::Str(jobqueue::state_str(row.state))).with("attempts", Json::Num(row.attempts))
@@ -163,8 +167,9 @@ fn page(db: Db, st: Startup, clock: Clock) -> Result<router::Response, router::R
   Ok(router::with_header(router::respond(200, "text/html; charset=utf-8", html.to_bytes()), "content-security-policy", CSP))
 }
 
-// The request's log line: warn for a 4xx, error for a 5xx.
-pub fn access(l: log::Logger, r: router::Request, res: router::Response) -> Option<Str> {
+// The request's log line, under the response's request id: warn for a 4xx, error for a 5xx.
+pub fn access(r: router::Request, res: router::Response) -> Option<Str> {
+  let l = log::for_request(log::logger(log::Format::Logfmt, log::Level::Info), router::res_header(res, "x-request-id").unwrap_or(""));
   let level = if res.status >= 500 { log::Level::Error } else if res.status >= 400 { log::Level::Warn } else { log::Level::Info };
   log::line(l, level, "request", [log::str("method", r.method), log::str("path", r.path), log::int("status", res.status)])
 }

@@ -78,6 +78,10 @@ recv() { grep -c "^RECV $1 " "$store/hook.log" || true; }
 want "unmigrated" "$(checker 2026-01-05T10:00:00Z)" 'ERR the database schema is not this program'"'"'s; run migrate.kio first'
 want "migrate" "$(migrate)" "applied 1, 2, 3, 4"
 want "migrate again" "$(migrate)" "up to date"
+# A bad setting is refused at its line, by its path into the array of targets.
+mkdir "$store/bad"
+sed -e '34s/2000/"2s"/' "$store/conf/monitor.toml" >"$store/bad/monitor.toml"
+want "bad conf" "$(checker 2026-01-05T10:00:00Z "$store/bad")" 'ERR monitor.toml: line 34, column 14: `targets.1.timeout_ms` must be an integer, found a string'
 
 # A target on a third port, outside the grant: denied, nothing sent, audited.
 mkdir "$store/conf3"
@@ -145,7 +149,7 @@ want "urls" "$(get /api/targets | js '" ".join(t["url"] for t in d["targets"])')
 want "uptime" "$(get /api/targets | js 'd["targets"][1]["uptime_pct"]')" 50
 want "one target" "$(get '/api/targets/search?limit=2' | js '" ".join(str(c["ok"]) for c in d["checks"])')" "True False"
 want "last error" "$(get /api/targets/api | js 'd["last"]["error"]')" '`status` is `degraded`, expected `ok`'
-want "alerts" "$(get /api/alerts | js 'd["counts"]["done"], [a["id"] for a in d["alerts"]]')" "3 ['search:1', 'api:1', 'search:2']"
+want "alerts" "$(get /api/alerts | js 'd["counts"]["done"], [a["id"] for a in d["alerts"]]')" "3 ['search:2', 'api:1', 'search:1']"
 want "404" "$(get /api/targets/nope)" '{"error":"no target `nope`"} 404'
 want "405" "$(curl -s -o /dev/null -D - -X DELETE "${k[@]}" $base/api/targets | tr -d '\r' | grep -iE '^(HTTP|allow)' | tr '\n' ' ')" "HTTP/1.1 405 Method Not Allowed allow: GET, HEAD "
 page=$(get /)

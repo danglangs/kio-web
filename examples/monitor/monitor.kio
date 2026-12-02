@@ -17,13 +17,8 @@ pub struct Check { at_ms: Int, ok: Bool, status: Int, ms: Int, tries: Int, error
 
 // ---- settings ----
 
-fn opt_int(t: Json, key: Str, default: Int) -> Result<Int, Str> {
-  match t.get(key) { None => Ok(default), Some(_) => config::get_int(t, key) }
-}
-
-fn opt_str(t: Json, key: Str) -> Result<Option<Str>, Str> {
-  match t.get(key) { None => Ok(None), Some(_) => Ok(Some(config::get_str(t, key)?)) }
-}
+// `msg` about `path`, at the line and column where monitor.toml writes it.
+fn bad(d: config::Doc, path: Str, msg: Str) -> config::ConfigErr { config::err_at(d, path, "`" + path + "` " + msg) }
 
 // A name is used in URLs and job ids: 1-32 of `a-z 0-9 - _`.
 fn valid_name(s: Str) -> Bool {
@@ -48,64 +43,65 @@ fn valid_url(u: Str) -> Bool {
   host.len() > 0 && !host.contains("@") && !host.contains(" ") && valid_path(rest.slice(i, rest.len()))
 }
 
-fn target(t: Json, i: Int) -> Result<Target, Str> {
-  let at = "targets[" + i.to_str() + "]: ";
-  let name = config::get_str(t, "name").map_err(|e| at + e)?;
-  let url = config::get_str(t, "url").map_err(|e| at + e)?;
-  let schedule = config::get_str(t, "schedule").map_err(|e| at + e)?;
-  let timeout_ms = opt_int(t, "timeout_ms", 2000).map_err(|e| at + e)?;
-  let expect = opt_str(t, "expect").map_err(|e| at + e)?;
-  if !valid_name(name) { return Err(at + "`name` must be 1-32 of a-z 0-9 - _, found `" + name + "`"); }
-  if !valid_url(url) { return Err(at + "`url` must be http(s)://host/path with no space, `@`, `..` or `#`, found `" + url + "`"); }
-  if timeout_ms < 1 || timeout_ms > 10000 { return Err(at + "`timeout_ms` must be 1 to 10000"); }
-  let c = cron::parse(schedule).map_err(|e| at + "`schedule`: " + cron::err_text(e))?;
-  Ok(Target { name: name, url: url, schedule: schedule, cron: c, timeout_ms: timeout_ms, expect: expect })
+fn target(d: config::Doc, p: Str) -> Result<Target, config::ConfigErr> {
+  let name = config::doc_str(d, p + "name")?;
+  let url = config::doc_str(d, p + "url")?;
+  let schedule = config::doc_str(d, p + "schedule")?;
+  let timeout_ms = config::doc_int_opt(d, p + "timeout_ms")?.unwrap_or(2000);
+  if !valid_name(name) { return Err(bad(d, p + "name", "must be 1-32 of a-z 0-9 - _, found `" + name + "`")); }
+  if !valid_url(url) { return Err(bad(d, p + "url", "must be http(s)://host/path with no space, `@`, `..` or `#`, found `" + url + "`")); }
+  if timeout_ms < 1 || timeout_ms > 10000 { return Err(bad(d, p + "timeout_ms", "must be 1 to 10000")); }
+  let c = cron::parse(schedule).map_err(|e| bad(d, p + "schedule", cron::err_text(e)))?;
+  Ok(Target { name: name, url: url, schedule: schedule, cron: c, timeout_ms: timeout_ms, expect: config::doc_str_opt(d, p + "expect")? })
 }
 
 // `api.keys_sha256`: optional, each 64 lowercase hex digits.
-fn keys(doc: Json) -> Result<List<Str>, Str> {
-  let Some(v) = config::get(doc, "api.keys_sha256") else { return Ok([]); };
-  let Some(xs) = v.as_list() else { return Err("api.`keys_sha256` must be an array of strings"); };
+fn keys(d: config::Doc) -> Result<List<Str>, config::ConfigErr> {
+  let Some(v) = config::get(d.json, "api.keys_sha256") else { return Ok([]); };
+  let Some(xs) = v.as_list() else { return Err(bad(d, "api.keys_sha256", "must be an array of strings")); };
   let mut out: List<Str> = [];
-  for x in xs {
-    let Some(k) = x.as_str() else { return Err("api.`keys_sha256` must be an array of strings"); };
-    if k.len() != 64 || k.from_hex().is_none() || k.to_lowercase() != k { return Err("api.`keys_sha256`: `" + k + "` is not 64 lowercase hex digits"); }
+  for i in 0..xs.len() {
+    let k = config::doc_str(d, "api.keys_sha256." + i.to_str())?;
+    if k.len() != 64 || k.from_hex().is_none() || k.to_lowercase() != k { return Err(bad(d, "api.keys_sha256." + i.to_str(), "is not 64 lowercase hex digits")); }
     out.push(k);
   }
   Ok(out)
 }
 
-// monitor.toml's text to settings, or the first problem, naming the key.
-pub fn settings(text: Str) -> Result<Settings, Str> {
-  let doc = config::parse(text).map_err(|e| "monitor.toml: " + config::err_text(e))?;
-  let m = config::required(doc, "monitor")?;
-  let a = config::required(doc, "alerts")?;
-  let Some(list) = config::required(doc, "targets")?.as_list() else { return Err("`targets` must be an array of tables"); };
+fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
+  let Some(list) = config::doc_required(d, "targets")?.as_list() else { return Err(bad(d, "targets", "must be an array of tables")); };
+  if list.len() == 0 { return Err(bad(d, "targets", "is empty: add a [[targets]] table")); }
   let mut targets: List<Target> = [];
   let mut names: List<Str> = [];
   for i in 0..list.len() {
-    let t = target(list[i], i)?;
-    if names.contains(t.name) { return Err("targets[" + i.to_str() + "]: `name` `" + t.name + "` is used twice"); }
+    let p = "targets." + i.to_str() + ".";
+    let t = target(d, p)?;
+    if names.contains(t.name) { return Err(bad(d, p + "name", "`" + t.name + "` is used twice")); }
     names.push(t.name);
     targets.push(t);
   }
-  if targets.len() == 0 { return Err("`targets` is empty: add a [[targets]] table"); }
   let s = Settings {
-    title: config::get_str(m, "title").map_err(|e| "monitor." + e)?,
-    intro: opt_str(m, "intro").map_err(|e| "monitor." + e)?.unwrap_or(""),
-    alert_after: opt_int(m, "alert_after", 2).map_err(|e| "monitor." + e)?,
-    history: opt_int(m, "history", 20).map_err(|e| "monitor." + e)?,
-    alert_path: config::get_str(a, "path").map_err(|e| "alerts." + e)?,
-    audience: config::get_str(a, "audience").map_err(|e| "alerts." + e)?,
-    ttl_s: opt_int(a, "ttl_s", 300).map_err(|e| "alerts." + e)?,
-    api_keys: keys(doc)?,
+    title: config::doc_str(d, "monitor.title")?,
+    intro: config::doc_str_opt(d, "monitor.intro")?.unwrap_or(""),
+    alert_after: config::doc_int_opt(d, "monitor.alert_after")?.unwrap_or(2),
+    history: config::doc_int_opt(d, "monitor.history")?.unwrap_or(20),
+    alert_path: config::doc_str(d, "alerts.path")?,
+    audience: config::doc_str(d, "alerts.audience")?,
+    ttl_s: config::doc_int_opt(d, "alerts.ttl_s")?.unwrap_or(300),
+    api_keys: keys(d)?,
     targets: targets,
   };
-  if s.alert_after < 1 || s.alert_after > 100 { return Err("monitor.`alert_after` must be 1 to 100"); }
-  if s.history < 1 || s.history > 100 { return Err("monitor.`history` must be 1 to 100"); }
-  if !valid_path(s.alert_path) { return Err("alerts.`path` must start with / and hold no space, `..` or `#`"); }
-  if s.ttl_s < 1 || s.ttl_s > 86400 { return Err("alerts.`ttl_s` must be 1 to 86400"); }
+  if s.alert_after < 1 || s.alert_after > 100 { return Err(bad(d, "monitor.alert_after", "must be 1 to 100")); }
+  if s.history < 1 || s.history > 100 { return Err(bad(d, "monitor.history", "must be 1 to 100")); }
+  if !valid_path(s.alert_path) { return Err(bad(d, "alerts.path", "must start with / and hold no space, `..` or `#`")); }
+  if s.ttl_s < 1 || s.ttl_s > 86400 { return Err(bad(d, "alerts.ttl_s", "must be 1 to 86400")); }
   Ok(s)
+}
+
+// monitor.toml's text to settings, or the first problem at its line and column, naming the key.
+pub fn settings(text: Str) -> Result<Settings, Str> {
+  let d = config::parse_doc(text).map_err(|e| "monitor.toml: " + config::err_text(e))?;
+  read(d).map_err(|e| "monitor.toml: " + config::err_text(e))
 }
 
 pub fn load(conf: Dir) -> Result<Settings, Str> {

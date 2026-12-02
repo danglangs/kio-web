@@ -47,31 +47,35 @@ fn the_shipped_settings_load(conf: Dir) {
   assert(s.intro.contains("**two hosts**"), "intro");
 }
 
+// Each error names the key by its path (`targets.1.name`) at the line and column monitor.toml
+// writes it, or of the table a missing key belongs in.
 #[test]
-fn bad_settings_name_the_key() {
+fn bad_settings_name_the_key_and_line() {
   let ok = tgt("a", on_a("/a"), "* * * * *");
+  let url = "`targets.0.url` must be http(s)://host/path";
   let cases = [
-    ["[monitor]\ntitle = = 1", "monitor.toml: line 2, column 9: "],
-    ["title = 1", "missing key `monitor`"],
-    [toml(tgt("a", on_a("/a"), "* * *")), "targets[0]: `schedule`: "],
-    [toml(tgt("a", on_a("/a"), "* * * * *") + "timeout_ms = \"2s\"\n"), "targets[0]: `timeout_ms` must be an integer, found a string"],
-    [toml(ok + tgt("a", on_a("/b"), "@daily")), "targets[1]: `name` `a` is used twice"],
-    [toml(tgt("A b", on_a("/a"), "@daily")), "targets[0]: `name` must be 1-32 of a-z 0-9 - _, found `A b`"],
-    [toml(tgt("a", "/a", "@daily")), "targets[0]: `url` must be http(s)://host/path"],
-    [toml(tgt("a", "ftp://a.example/a", "@daily")), "targets[0]: `url` must be http(s)://host/path"],
-    [toml(tgt("a", "https://a.example", "@daily")), "targets[0]: `url` must be http(s)://host/path"],
-    [toml(tgt("a", "https:///a", "@daily")), "targets[0]: `url` must be http(s)://host/path"],
-    [toml(tgt("a", "https://u@a.example/a", "@daily")), "targets[0]: `url` must be http(s)://host/path"],
-    [toml(tgt("a", "https://a.example/x/../admin", "@daily")), "targets[0]: `url` must be http(s)://host/path"],
-    [toml(""), "missing key `targets`"],
-    ["targets = []\n" + toml(""), "`targets` is empty"],
-    [toml(ok).replace("alert_after = 2", "alert_after = 0"), "monitor.`alert_after` must be 1 to 100"],
-    [toml(ok).replace("audience = \"ops-webhook\"\n", ""), "alerts.missing key `audience`"],
-    [toml(ok) + "[api]\nkeys_sha256 = [\"abc\"]\n", "api.`keys_sha256`: `abc` is not 64 lowercase hex digits"],
+    ["[monitor]\ntitle = = 1", "line 2, column 9: "],
+    [ok, "line 1, column 1: missing key `monitor.title`"],
+    [toml(tgt("a", on_a("/a"), "* * *")), "line 10, column 12: `targets.0.schedule` "],
+    [toml(ok + "timeout_ms = \"2s\"\n"), "line 11, column 14: `targets.0.timeout_ms` must be an integer, found a string"],
+    [toml(ok + "timeout_ms = 0\n"), "line 11, column 14: `targets.0.timeout_ms` must be 1 to 10000"],
+    [toml(ok + tgt("a", on_a("/b"), "@daily")), "line 12, column 8: `targets.1.name` `a` is used twice"],
+    [toml(ok + tgt("A b", on_a("/a"), "@daily")), "line 12, column 8: `targets.1.name` must be 1-32 of a-z 0-9 - _, found `A b`"],
+    [toml(tgt("a", "/a", "@daily")), "line 9, column 7: " + url],
+    [toml(tgt("a", "ftp://a.example/a", "@daily")), "line 9, column 7: " + url],
+    [toml(tgt("a", "https://a.example", "@daily")), "line 9, column 7: " + url],
+    [toml(tgt("a", "https:///a", "@daily")), "line 9, column 7: " + url],
+    [toml(tgt("a", "https://u@a.example/a", "@daily")), "line 9, column 7: " + url],
+    [toml(tgt("a", "https://a.example/x/../admin", "@daily")), "line 9, column 7: " + url],
+    [toml(""), "line 1, column 1: missing key `targets`"],
+    ["targets = []\n" + toml(""), "line 1, column 11: `targets` is empty"],
+    [toml(ok).replace("alert_after = 2", "alert_after = 0"), "line 3, column 15: `monitor.alert_after` must be 1 to 100"],
+    [toml(ok).replace("audience = \"ops-webhook\"\n", ""), "line 4, column 1: missing key `alerts.audience`"],
+    [toml(ok) + "[api]\nkeys_sha256 = [\"abc\"]\n", "line 12, column 16: `api.keys_sha256.0` is not 64 lowercase hex digits"],
   ];
   for c in cases {
     let Err(e) = monitor::settings(c[0]) else { return assert(false, "accepted: " + c[0]); };
-    assert(e.starts_with(c[1]), "`" + e + "` should start with `" + c[1] + "`");
+    assert(e.starts_with("monitor.toml: " + c[1]), "`" + e + "` should start with `monitor.toml: " + c[1] + "`");
   }
 }
 
@@ -223,15 +227,16 @@ fn body_of(rec: Str) -> Str { let i = rec.find("\n\n").unwrap(); rec.slice(i + 2
 fn alerts_go_out_signed(db: Db, hook: Http, key: Hmac, clock: Clock, sent: Dir) {
   migrated(db);
   let s = settings(tgt("a", on_a("/a"), "* * * * *"));
-  let ev = Json::obj().with("target", Json::Str("a")).with("event", Json::Str("down")).with("error", Json::Str("<b>x</b> \"q\""));
-  assert(jobqueue::enqueue(db, monitor::queue(), "a:1", ev.to_json(), T0).unwrap(), "queued");
+  // Spaces and key order as stored: the body goes out byte for byte, not re-serialized.
+  let ev = "{ \"target\": \"a\", \"event\": \"down\", \"error\": \"<b>x</b> \\\"q\\\"\" }";
+  assert(jobqueue::enqueue(db, monitor::queue(), "a:1", ev, T0).unwrap(), "queued");
   let d = alert::deliver(db, hook, key, clock, s).unwrap();
   assert_eq([d.sent, d.failed], [1, 0]);
   let rec = record_of(sent, "hook-1");
   assert(rec.starts_with("POST /hooks/monitor\n"), rec);
   assert_eq(header_of(rec, "idempotency-key"), "a:1");
   assert_eq(header_of(rec, "content-type"), "application/json");
-  assert_eq(body_of(rec), ev.to_json());
+  assert_eq(body_of(rec), ev);
   let rules = jwt::Rules { require_exp: true, issuer: Some("kio-monitor"), audience: Some("ops-webhook"), ..jwt::rules() };
   let claims = jwt::verify_at(key, T0, header_of(rec, "x-monitor-token"), rules).unwrap();
   assert_eq(claims.get_str("body_sha256"), Some(body_of(rec).sha256().to_hex()));
@@ -280,9 +285,10 @@ fn seed(db: Db) {
 }
 
 #[test]
-fn the_api_reports_state_and_checks(db: Db, conf: Dir, hits: Kv, clock: Clock) {
+fn the_api_reports_state_and_checks(db: Db, conf: Dir, hits: Kv, clock: Clock, rng: Rng) {
+  let start = site::startup(conf).unwrap();
   seed(db);
-  let r = site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/targets"));
+  let r = site::handle(db, start, hits, clock, rng, req("GET", "/api/targets"));
   assert_eq(r.status, 200);
   assert_eq(router::res_header(r, "x-content-type-options"), Some("nosniff"));
   let j = body(r).parse_json().unwrap();
@@ -291,18 +297,27 @@ fn the_api_reports_state_and_checks(db: Db, conf: Dir, hits: Kv, clock: Clock) {
   assert_eq(ts[0].get_int("uptime_pct"), Some(100));
   assert_eq(ts[1].get_int("fails"), Some(2));
   assert_eq(ts[1].get_str("since"), Some("2026-01-01T00:05:00.000Z"));
-  let one = body(site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/targets/search?limit=1"))).parse_json().unwrap();
+  let one = body(site::handle(db, start, hits, clock, rng, req("GET", "/api/targets/search?limit=1"))).parse_json().unwrap();
   assert_eq(one.get_list("checks").unwrap().len(), 1);
   assert_eq(one.get_list("checks").unwrap()[0].get_str("at"), Some("2026-01-01T00:05:00.000Z"));
-  let a = body(site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/alerts"))).parse_json().unwrap();
+  let a = body(site::handle(db, start, hits, clock, rng, req("GET", "/api/alerts"))).parse_json().unwrap();
   assert_eq(a.get("counts").unwrap().get_int("pending"), Some(1));
   assert_eq(a.get_list("alerts").unwrap()[0].get("body").unwrap().get_str("target"), Some("search"));
+  // Newest first, a page at a time: `next` is the next page's `before`.
+  for id in ["api:1", "search:2"] { let _ = jobqueue::enqueue(db, monitor::queue(), id, "{}", T0).unwrap(); }
+  let ids = |j: Json| j.get_list("alerts").unwrap().map(|x| x.get_str("id").unwrap_or(""));
+  let p1 = body(site::handle(db, start, hits, clock, rng, req("GET", "/api/alerts?limit=2"))).parse_json().unwrap();
+  assert_eq(ids(p1), ["search:2", "api:1"]);
+  let next = p1.get_int("next").unwrap();
+  let p2 = body(site::handle(db, start, hits, clock, rng, req("GET", "/api/alerts?limit=2&before=" + next.to_str()))).parse_json().unwrap();
+  assert_eq([ids(p2).join(","), p2.get("next").unwrap().to_json()], ["search:1", "null"]);
 }
 
 #[test]
-fn the_api_refuses_what_it_does_not_serve(db: Db, conf: Dir, hits: Kv, clock: Clock) {
+fn the_api_refuses_what_it_does_not_serve(db: Db, conf: Dir, hits: Kv, clock: Clock, rng: Rng) {
+  let start = site::startup(conf).unwrap();
   // Before migrate.kio has run: 503 naming it.
-  let pre = site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/targets"));
+  let pre = site::handle(db, start, hits, clock, rng, req("GET", "/api/targets"));
   assert_eq([pre.status], [503]);
   assert(body(pre).contains("run migrate.kio first"), body(pre));
   seed(db);
@@ -314,16 +329,17 @@ fn the_api_refuses_what_it_does_not_serve(db: Db, conf: Dir, hits: Kv, clock: Cl
     ["GET", "/api/alerts?state=lost", "400", "{\"error\":\"query parameter `state` must be one of: pending, claimed, retry, done, dead\"}"],
   ];
   for c in cases {
-    let r = site::handle(db, site::startup(conf).unwrap(), hits, clock, req(c[0], c[1]));
+    let r = site::handle(db, start, hits, clock, rng, req(c[0], c[1]));
     assert_eq([c[0], c[1], r.status.to_str(), body(r)], c);
   }
-  assert_eq(router::res_header(site::handle(db, site::startup(conf).unwrap(), hits, clock, req("POST", "/api/targets")), "allow"), Some("GET, HEAD"));
+  assert_eq(router::res_header(site::handle(db, start, hits, clock, rng, req("POST", "/api/targets")), "allow"), Some("GET, HEAD"));
 }
 
 #[test]
-fn the_page_renders_escaped(db: Db, conf: Dir, hits: Kv, clock: Clock) {
+fn the_page_renders_escaped(db: Db, conf: Dir, hits: Kv, clock: Clock, rng: Rng) {
+  let start = site::startup(conf).unwrap();
   seed(db);
-  let r = site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/"));
+  let r = site::handle(db, start, hits, clock, rng, req("GET", "/"));
   assert_eq(r.status, 200);
   assert_eq(router::res_header(r, "content-type"), Some("text/html; charset=utf-8"));
   assert_eq(router::res_header(r, "content-security-policy"), Some(site::CSP));
@@ -340,30 +356,42 @@ fn the_page_renders_escaped(db: Db, conf: Dir, hits: Kv, clock: Clock) {
 }
 
 #[test]
-fn callers_are_rate_limited(db: Db, conf: Dir, hits: Kv, clock: Clock) {
+fn callers_are_rate_limited(db: Db, conf: Dir, hits: Kv, clock: Clock, rng: Rng) {
+  let start = site::startup(conf).unwrap();
   seed(db);
   let mut codes: List<Int> = [];
-  for _ in 0..21 { codes.push(site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/targets")).status); }
+  for _ in 0..21 { codes.push(site::handle(db, start, hits, clock, rng, req("GET", "/api/targets")).status); }
   assert_eq(codes.filter(|c| c == 200).len(), 20);
-  let r = site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/targets"));
+  let r = site::handle(db, start, hits, clock, rng, req("GET", "/api/targets"));
   assert_eq([r.status], [429]);
   assert_eq(router::res_header(r, "retry-after"), Some("1"));
   // An unlisted key shares the anonymous bucket; a listed one has its own.
-  assert_eq(site::handle(db, site::startup(conf).unwrap(), hits, clock, keyed("/api/targets", "made-up")).status, 429);
-  let k = site::handle(db, site::startup(conf).unwrap(), hits, clock, keyed("/api/targets", "demo-key"));
+  assert_eq(site::handle(db, start, hits, clock, rng, keyed("/api/targets", "made-up")).status, 429);
+  let k = site::handle(db, start, hits, clock, rng, keyed("/api/targets", "demo-key"));
   assert_eq([k.status], [200]);
   assert_eq(router::res_header(k, "x-ratelimit-remaining"), Some("59"));
   clock.sleep_ms(1000);
-  assert_eq(site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/targets")).status, 200);
+  assert_eq(site::handle(db, start, hits, clock, rng, req("GET", "/api/targets")).status, 200);
 }
 
+// The client's plain `x-request-id` is kept; a missing or unsafe one is replaced by 16 random hex
+// digits; the response carries it and the access line names it.
 #[test]
-fn access_lines() {
-  let l = log::for_request(log::logger(log::Format::Logfmt, log::Level::Info), "r1");
-  assert_eq(site::access(l, req("GET", "/api/targets?x=1"), router::error(404, "x")),
-            Some("level=warn msg=request request_id=r1 method=GET path=/api/targets status=404"));
-  assert_eq(site::access(l, req("GET", "/"), router::text(200, "")),
-            Some("level=info msg=request request_id=r1 method=GET path=/ status=200"));
+fn requests_carry_an_id(db: Db, conf: Dir, hits: Kv, clock: Clock, rng: Rng) {
+  seed(db);
+  let start = site::startup(conf).unwrap();
+  let given = router::parse("GET", "/api/targets?x=1", ["x-request-id"], ["r1"], "".to_bytes());
+  let r = site::handle(db, start, hits, clock, rng, given);
+  assert_eq(router::res_header(r, "x-request-id"), Some("r1"));
+  assert_eq(site::access(given, r), Some("level=info msg=request request_id=r1 method=GET path=/api/targets status=200"));
+  let missing = site::handle(db, start, hits, clock, rng, req("GET", "/nope"));
+  let spaced = site::handle(db, start, hits, clock, rng, router::parse("GET", "/", ["x-request-id"], ["a b\"x"], "".to_bytes()));
+  for res in [missing, spaced] {
+    let id = router::res_header(res, "x-request-id").unwrap();
+    assert(id.len() == 16 && id.from_hex().is_some(), id);
+  }
+  let id = router::res_header(missing, "x-request-id").unwrap();
+  assert_eq(site::access(req("GET", "/nope"), missing), Some("level=warn msg=request request_id=" + id + " method=GET path=/nope status=404"));
 }
 
 #[test]
