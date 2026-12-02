@@ -85,9 +85,9 @@ want "404 stats" "$(curl -s -o /dev/null -w '%{http_code}' $base/api/links/nope)
 # Refused URLs and bodies.
 want "bad url" "$(post '{"url": "not a url"}' | sed 's/.* //')" 400
 want "javascript" "$(post '{"url": "javascript:alert(document.cookie)"}')" \
-    '{"error":"`url` scheme `javascript` is refused: only http and https links are shortened"} 400'
+    '{"error":"`url`: the scheme `javascript` is not http or https (at byte 0)"} 400'
 want "user info" "$(post '{"url": "https://bank.example@evil.example/"}')" \
-    '{"error":"`url` holds user info (`bank.example@`), which hides where the link goes"} 400'
+    '{"error":"`url`: user info (`bank.example@`) is refused: it hides which host the URL reaches (at byte 8)"} 400'
 want "self" "$(post "{\"url\": \"$base/$slug\"}")" "{\"error\":\"\`url\` points at this shortener ($base); link to the target itself\"} 400"
 want "schema" "$(post '{"url": "http://a.example/", "slug": "../x"}')" \
     '{"error":"/slug: \"../x\" does not match the pattern ^[A-Za-z0-9_-]{3,64}$"} 400'

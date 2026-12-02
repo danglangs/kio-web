@@ -15,7 +15,7 @@ fn toml(extra: Str) -> Str {
 
 fn settings_err(text: Str) -> Str { shortlinks::settings(text).unwrap_err() }
 
-fn norm(s: Str) -> Result<Str, Str> { shortlinks::normalize(s).map(url::to_str) }
+fn norm(s: Str) -> Result<Str, Str> { shortlinks::link_url(shortlinks::settings(toml("")).unwrap(), s) }
 
 // ---- settings
 
@@ -34,7 +34,7 @@ fn bad_settings_name_the_key_and_line() {
   assert_eq(shortlinks::settings(toml("")).unwrap().origin, "http://short.example");
   assert_eq(shortlinks::settings("[shortlinks]\nbase_url = \"HTTP://Short.Example:80/\"\n[auth]\nissuer = \"i\"\naudience = \"a\"\n").unwrap().base_url, "http://short.example");
   assert_eq(settings_err("[shortlinks]\nbase_url = \"short.example\"\n"),
-    "shortlinks.toml: line 2, column 12: `shortlinks.base_url` is not an absolute URL: expected a scheme such as `https:`; a relative reference needs a base: `resolve(base, ref)` (at byte 0)");
+    "shortlinks.toml: line 2, column 12: `shortlinks.base_url` is not an http(s) URL: expected a scheme such as `https:`; a relative reference needs a base: `resolve(base, ref)` (at byte 0)");
   assert_eq(settings_err("[shortlinks]\nbase_url = \"https://s.example/x\"\n"),
     "shortlinks.toml: line 2, column 12: `shortlinks.base_url` must be http(s)://host[:port] with no path, query or fragment");
   assert_eq(settings_err(toml("[limits]\nanon_burst = 0\n")), "shortlinks.toml: line 7, column 14: `limits.anon_burst` must be 1 to 100000");
@@ -49,23 +49,23 @@ fn urls_are_normalized() {
   assert_eq(norm("HTTPS://Example.COM"), Ok("https://example.com/"));
   assert_eq(norm("http://example.com:80/a?b=1#c"), Ok("http://example.com/a?b=1#c"));
   assert_eq(norm("https://example.com:443/"), Ok("https://example.com/"));
-  assert_eq(norm("https://example.com:8443/x/../y"), Ok("https://example.com:8443/x/../y"));
+  assert_eq(norm("https://example.com:8443/x/../y"), Ok("https://example.com:8443/y"));
   assert_eq(norm("http://[::1]:8080/"), Ok("http://[::1]:8080/"));
-  assert_eq(norm("https://xn--bcher-kva.example/%7e"), Ok("https://xn--bcher-kva.example/%7e"));
+  assert_eq(norm("https://xn--bcher-kva.example/%7e%c3%a9"), Ok("https://xn--bcher-kva.example/~%C3%A9"));
 }
 
 #[test]
 fn urls_are_refused_with_why() {
-  assert_eq(norm("javascript:alert(1)"), Err("`url` scheme `javascript` is refused: only http and https links are shortened"));
-  assert_eq(norm("JavaScript://example.com/%0aalert(1)"), Err("`url` scheme `javascript` is refused: only http and https links are shortened"));
-  assert_eq(norm("data:text/html,hi"), Err("`url` scheme `data` is refused: only http and https links are shortened"));
-  assert_eq(norm("ftp://example.com/f"), Err("`url` scheme `ftp` is refused: only http and https links are shortened"));
-  assert_eq(norm("https://bank.example@evil.example/"), Err("`url` holds user info (`bank.example@`), which hides where the link goes"));
-  assert_eq(norm("http:///path"), Err("`url` has no host"));
-  assert_eq(norm("http:path"), Err("`url` has no host"));
-  assert_eq(norm("/relative"), Err("`url` is not an absolute URL: expected a scheme such as `https:`; a relative reference needs a base: `resolve(base, ref)` (at byte 0)"));
-  assert_eq(norm("https://a b.example/"), Err("`url` is not an absolute URL: a space is not allowed in the host: expected a letter, a digit, one of `-._~!$&'()*+,;=` or `%XX` (at byte 9)"));
-  assert_eq(norm("https://bücher.example/"), Err("`url` is not an absolute URL: a non-ASCII host: IDNA is not supported (write its `xn--` form) (at byte 9)"));
+  assert_eq(norm("javascript:alert(1)"), Err("`url`: the scheme `javascript` is not http or https (at byte 0)"));
+  assert_eq(norm("JavaScript://example.com/%0aalert(1)"), Err("`url`: the scheme `javascript` is not http or https (at byte 0)"));
+  assert_eq(norm("data:text/html,hi"), Err("`url`: the scheme `data` is not http or https (at byte 0)"));
+  assert_eq(norm("ftp://example.com/f"), Err("`url`: the scheme `ftp` is not http or https (at byte 0)"));
+  assert_eq(norm("https://bank.example@evil.example/"), Err("`url`: user info (`bank.example@`) is refused: it hides which host the URL reaches (at byte 8)"));
+  assert_eq(norm("http:///path"), Err("`url`: expected a host after `//` (at byte 7)"));
+  assert_eq(norm("http:path"), Err("`url`: expected `//` and a host after `http:` (at byte 5)"));
+  assert_eq(norm("/relative"), Err("`url`: expected a scheme such as `https:`; a relative reference needs a base: `resolve(base, ref)` (at byte 0)"));
+  assert_eq(norm("https://a b.example/"), Err("`url`: a space is not allowed in the host: expected a letter, a digit, one of `-._~!$&'()*+,;=` or `%XX` (at byte 9)"));
+  assert_eq(norm("https://bücher.example/"), Err("`url`: a non-ASCII host: IDNA is not supported (write its `xn--` form) (at byte 9)"));
 }
 
 #[test]
@@ -75,16 +75,15 @@ fn links_to_the_shortener_itself_are_refused() {
   assert_eq(shortlinks::link_url(s, "https://short.example/abc"), Ok("https://short.example/abc"));
 }
 
-// Whatever normalizes is http(s) with a host and no user info, and normalizes to itself.
+// Whatever a link may store is http(s) with a host and no user info, and stores as itself.
 #[test]
-fn normalize_is_idempotent(s: Str) {
-  match shortlinks::normalize(s) {
-    Ok(u) => {
-      assert(u.scheme == "http" || u.scheme == "https", "scheme");
-      assert(u.user == "" && u.host.unwrap_or("") != "", "host, no user");
-      assert_eq(shortlinks::normalize(url::to_str(u)), Ok(u));
+fn stored_urls_are_stable(s: Str) {
+  for t in [s, "https://" + s] {
+    if let Ok(n) = norm(t) {
+      let u = url::parse_http(n).unwrap();
+      assert(u.user == "" && u.host.unwrap_or("") != "", n);
+      assert_eq(norm(n), Ok(n));
     }
-    Err(_) => {}
   }
 }
 
@@ -104,7 +103,7 @@ fn built_urls_normalize(https: Bool, host: Str, port: Int, path: Str) {
   let n = norm(scheme + "://" + h + ":" + p.to_str() + (if seg == "" { "" } else { "/" + seg })).unwrap();
   let default = (https && p == 443) || (!https && p == 80);
   let want_origin = scheme + "://" + h + (if default { "" } else { ":" + p.to_str() });
-  assert_eq(n, want_origin + "/" + seg);
+  assert_eq(n, want_origin + "/" + (if seg == "." || seg == ".." { "" } else { seg }));
   assert_eq(norm(n), Ok(n));
 }
 
@@ -216,8 +215,8 @@ fn links_are_created_redirected_and_counted(e: Env, conf: Dir) {
 fn bad_creates_are_refused(e: Env, conf: Dir) {
   migrated(e.db);
   let st = site::startup(conf).unwrap();
-  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"javascript:alert(1)\"}"))), "400 `url` scheme `javascript` is refused: only http and https links are shortened");
-  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"not a url\"}"))), "400 `url` is not an absolute URL: a space is not allowed in the path: expected a letter, a digit, one of `-._~!$&'()*+,;=:@/` or `%XX` (at byte 3)");
+  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"javascript:alert(1)\"}"))), "400 `url`: the scheme `javascript` is not http or https (at byte 0)");
+  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"not a url\"}"))), "400 `url`: expected a scheme such as `https:`; a relative reference needs a base: `resolve(base, ref)` (at byte 0)");
   assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"http://127.0.0.1:8080/abc\"}"))), "400 `url` points at this shortener (http://127.0.0.1:8080); link to the target itself");
   assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"slug\": \"abc\"}"))), "400 (root): missing required property `url`");
   assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"http://a.example/\", \"slug\": \"a/b\"}"))), "400 /slug: \"a/b\" does not match the pattern ^[A-Za-z0-9_-]{3,64}$");
@@ -257,7 +256,9 @@ fn bad_tokens_are_refused(e: Env, conf: Dir) {
   let s = st.s;
   let good = token(e.key, e.clock, s, "ops", "admin");
   let other = token(e.key, e.clock, shortlinks::Settings { audience: "elsewhere", ..s }, "ops", "admin");
-  assert_eq(err_of(call(e, st, authed("GET", "/api/links/x", other))), "401 token refused: claim: `aud` does not include `shortlinks-api`");
+  let wrong_aud = call(e, st, authed("GET", "/api/links/x", other));
+  assert_eq(err_of(wrong_aud), "401 token refused: claim: `aud` does not include `shortlinks-api`");
+  assert_eq(router::res_header(wrong_aud, "www-authenticate"), Some("Bearer realm=\"shortlinks\", error_description=\"token refused: claim: `aud` does not include `shortlinks-api`\""));
   assert_eq(err_of(call(e, st, authed("GET", "/api/links/x", good + "x"))), "401 token refused: bad signature");
   assert_eq(err_of(call(e, st, router::parse("GET", "/api/links/x", ["authorization"], ["Basic b3BzOng="], "".to_bytes()))), "401 a valid bearer token is required");
   let unsigned = jwt::sign(e.key, Json::obj().with("sub", Json::Str("ops")).with("role", Json::Str("admin"))).unwrap();

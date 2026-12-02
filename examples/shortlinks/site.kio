@@ -35,15 +35,17 @@ pub fn rules(s: shortlinks::Settings) -> jwt::Rules {
 }
 
 // A bearer token must verify, or the request is refused: a bad token is never read as anonymous.
+fn refused(why: Str) -> router::Response { router::unauthorized_because("Bearer", "shortlinks", why) }
+
 fn caller(key: Hmac, clock: Clock, s: shortlinks::Settings, r: router::Request) -> Result<Option<Caller>, router::Response> {
   let Some(t) = router::bearer(r) else {
     if router::header(r, "authorization").is_some() { return Err(router::unauthorized("shortlinks")); }
     return Ok(None);
   };
   let claims = jwt::verify(key, clock, t, rules(s))
-    .map_err(|e| router::with_header(router::error(401, "token refused: " + jwt::err_text(e)), "www-authenticate", "Bearer realm=\"shortlinks\""))?;
-  let Some(sub) = claims.get_str("sub") else { return Err(router::error(401, "token refused: no `sub`")); };
-  if sub == "" { return Err(router::error(401, "token refused: empty `sub`")); }
+    .map_err(|e| refused("token refused: " + jwt::err_text(e)))?;
+  let Some(sub) = claims.get_str("sub") else { return Err(refused("token refused: no `sub`")); };
+  if sub == "" { return Err(refused("token refused: empty `sub`")); }
   Ok(Some(Caller { sub: sub, admin: claims.get_str("role") == Some("admin") }))
 }
 
@@ -113,8 +115,7 @@ fn serve(db: Db, st: Startup, hits: Kv, clock: Clock, rng: Rng, c: Option<Caller
 fn go(db: Db, clock: Clock, slug: Str) -> Result<router::Response, router::Response> {
   if !shortlinks::valid_slug(slug) { return Err(router::error(404, "no link `" + slug + "`")); }
   let Some(target) = shortlinks::hit(db, slug, clock.now_ms()).map_err(dberr)? else { return Err(router::error(404, "no link `" + slug + "`")); };
-  let res = router::with_header(router::text(301, "moved to " + target), "location", target);
-  Ok(router::with_header(res, "cache-control", "no-store"))
+  Ok(router::with_header(router::redirect(301, target), "cache-control", "no-store"))
 }
 
 // POST /api/links {"url", "slug"?}: 201 with the link; 400 for a body the schema or the URL rules

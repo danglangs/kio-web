@@ -24,15 +24,13 @@ fn int_in(d: config::Doc, path: Str, default: Int, lo: Int, hi: Int) -> Result<I
 
 fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
   let base = config::doc_str(d, "shortlinks.base_url")?;
-  let u = match url::parse(base) {
-    Ok(u) => u,
-    Err(e) => return Err(bad(d, "shortlinks.base_url", "is not an absolute URL: " + url::err_text(e))),
+  let n = match url::parse_http(base) {
+    Ok(u) => url::normalize(u),
+    Err(e) => return Err(bad(d, "shortlinks.base_url", "is not an http(s) URL: " + url::err_text(e))),
   };
-  if (u.scheme != "http" && u.scheme != "https") || u.host.is_none() || u.user != "" || (u.path != "" && u.path != "/")
-     || u.query.is_some() || u.fragment.is_some() {
+  if n.path != "/" || n.query.is_some() || n.fragment.is_some() {
     return Err(bad(d, "shortlinks.base_url", "must be http(s)://host[:port] with no path, query or fragment"));
   }
-  let n = normalize(base).map_err(|e| bad(d, "shortlinks.base_url", e))?;
   Ok(Settings {
     base_url: origin(n), origin: origin(n),
     slug_bytes: int_in(d, "shortlinks.slug_bytes", 6, 3, 32)?,
@@ -67,33 +65,16 @@ pub fn load_schema(conf: Dir) -> Result<jsonschema::Schema, Str> {
 
 // ---- URLs ----
 
-// An absolute http(s) URL with a host and no user info, the scheme's default port dropped and an
-// empty path written `/`; anything else is refused with why. Idempotent: a normalized URL
-// normalizes to itself.
-pub fn normalize(s: Str) -> Result<url::Url, Str> {
-  let u = url::parse(s).map_err(|e| "`url` is not an absolute URL: " + url::err_text(e))?;
-  if u.scheme != "http" && u.scheme != "https" {
-    return Err("`url` scheme `" + u.scheme + "` is refused: only http and https links are shortened");
-  }
-  let host = u.host.unwrap_or("");
-  if host == "" { return Err("`url` has no host"); }
-  if u.user != "" { return Err("`url` holds user info (`" + u.user + "@`), which hides where the link goes"); }
-  let port = match u.port {
-    Some(p) => if (u.scheme == "http" && p == 80) || (u.scheme == "https" && p == 443) { None } else { Some(p) },
-    None => None,
-  };
-  Ok(url::Url { port: port, path: if u.path == "" { "/" } else { u.path }, ..u })
-}
-
 // `scheme://host[:port]` of a normalized URL.
 pub fn origin(u: url::Url) -> Str {
   let p = match u.port { Some(n) => ":" + n.to_str(), None => "" };
   u.scheme + "://" + u.host.unwrap_or("") + p
 }
 
-// The URL a link stores: normalized, and not one of this server's own links.
+// The URL a link stores: an http(s) URL with a host and no user info (url::parse_http),
+// normalized (url::normalize), and not one of this server's own links.
 pub fn link_url(s: Settings, given: Str) -> Result<Str, Str> {
-  let u = normalize(given)?;
+  let u = url::normalize(url::parse_http(given).map_err(|e| "`url`: " + url::err_text(e))?);
   if origin(u) == s.origin { return Err("`url` points at this shortener (" + s.origin + "); link to the target itself"); }
   Ok(url::to_str(u))
 }
