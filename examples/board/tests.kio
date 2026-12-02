@@ -106,8 +106,13 @@ fn the_shipped_settings_and_pages_load(conf: Dir) {
 #[test]
 fn bad_settings_name_the_key_and_line() {
   assert_eq(board::settings(toml("")).unwrap().title, "board");
-  assert_eq(settings_err("[auth]\nissuer = \"i\"\naudience = \"a\"\n"), "board.toml: line 1, column 1: missing key `site.origins`");
-  assert_eq(settings_err("[site]\norigins = []\n"), "board.toml: line 2, column 11: `site.origins` must name at least one origin, as `https://board.example`");
+  // Without origins, posts are checked against the request's Host, at `site.scheme`.
+  let host = board::settings("[site]\nscheme = \"https\"\n[auth]\nissuer = \"i\"\naudience = \"a\"\n").unwrap();
+  assert_eq([host.origins.len().to_str(), host.scheme], ["0", "https"]);
+  assert_eq(board::settings(toml("")).unwrap().scheme, "http");
+  assert_eq(settings_err("[site]\nscheme = \"ftp\"\n"), "board.toml: line 2, column 10: `site.scheme` must be `http` or `https`");
+  assert_eq(settings_err("[auth]\nissuer = \"i\"\n"), "board.toml: line 1, column 1: missing key `auth.audience`");
+  assert_eq(settings_err("[site]\norigins = []\n"), "board.toml: line 2, column 11: `site.origins` must name at least one origin, as `https://board.example` (or leave it out to take the request's Host)");
   assert_eq(settings_err("[site]\norigins = [\"https://b.example/board\"]\n"),
     "board.toml: line 2, column 11: `site.origins` has `https://b.example/board`: write `https://host` or `http://host:port`, without a path");
   assert_eq(settings_err(toml("[posts]\nmax_body = 5000\n")), "board.toml: line 7, column 12: `posts.max_body` must be 1 to 4000");
@@ -337,13 +342,31 @@ fn bad_forms_say_why(env: site::Env, conf: Dir) {
   let enc = post(env, st, c, "/t", "csrf_token=" + t + "&title=%zz&body=y");
   assert_eq(enc.status, 400);
   assert(body(enc).contains("form parameter `title`"), body(enc));
-  // A JSON body carries no form token: refused before its type is looked at.
+  // A JSON body is no form: 415, before its token is read.
   let json = call(env, st, req("POST", "/t", ["origin", "cookie", "content-type", "x-csrf-token"], [APP, c, "application/json", t], "{}"));
   assert_eq(json.status, 415);
   let big = post(env, st, c, "/t", "csrf_token=" + t + "&body=" + "x".repeat(40000));
   assert_eq(big.status, 413);
   assert_eq(router::res_header(big, "content-type"), Some("text/html; charset=utf-8"));
   assert_eq([threads(env), posts(env)], [0, 0]);
+}
+
+#[test]
+fn without_origins_the_host_decides(env: site::Env, conf: Dir) {
+  migrated(env);
+  let x = startup(conf);
+  let st = site::Startup { s: board::Settings { origins: [], ..x.s }, ..x };
+  let c = login(env, x, "alice");
+  let t = token_in(get(env, st, c, "/"));
+  let form = "csrf_token=" + t + "&title=hi&body=there";
+  let names = ["host", "origin", "cookie", "content-type"];
+  // A server on port 0 learns its port only after it listens: the Host names it.
+  assert_eq(call(env, st, req("POST", "/t", names, ["127.0.0.1:54321", "http://127.0.0.1:1", c, FORM], form)).status, 403);
+  assert_eq(call(env, st, req("POST", "/t", names, ["127.0.0.1:54321", "https://127.0.0.1:54321", c, FORM], form)).status, 403);
+  let evil = call(env, st, req("POST", "/t", names, ["127.0.0.1:54321", "https://evil.example", c, FORM], form));
+  assert(body(evil).contains("csrf: the request comes from `https://evil.example`, not an allowed origin"), body(evil));
+  assert_eq([threads(env), posts(env)], [0, 0]);
+  assert_eq(call(env, st, req("POST", "/t", names, ["127.0.0.1:54321", "http://127.0.0.1:54321", c, FORM], form)).status, 303);
 }
 
 #[test]

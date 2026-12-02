@@ -48,10 +48,9 @@ printf 'board-e2e-other-%s\n' "$$" >"$store/other.key"
 export BOARD_LOGIN_KEY=$(head -1 "$store/login.key") BOARD_CSRF_KEY=$(head -1 "$store/csrf.key")
 grep -v -e '^--dir ' -e '^--db ' -e '^--kv sessions=' -e '^--log ' -e '^--listen ' server.grants >"$store/server.grants"
 grep -v -e '^--dir ' token.grants >"$store/token.grants"
-# The site's origin is a setting read at startup, so the port must be known first: a first start
-# on port 0 finds a free one (and the unmigrated database), the second listens on it.
-settings() { sed -e "s|^origins = .*|origins = [\"http://127.0.0.1:$1\"]|" -e 's|^burst = .*|burst = 40|' -e 's|^post_burst = .*|post_burst = 50|' conf/board.toml >"$store/conf/board.toml"; }
-settings 8080
+# No `origins`: a form must come from the request's own Host (csrf::same_origin_host), so the
+# server listens on port 0 and needs no origin before it starts.
+sed -e '/^origins = /d' -e 's|^burst = .*|burst = 40|' -e 's|^post_burst = .*|post_burst = 50|' conf/board.toml >"$store/conf/board.toml"
 start() {
     : >"$store/server.out"
     "$KIO" run server.kio --grants "$store/server.grants" --dir conf="$store/conf:ro" --db db="$db" \
@@ -69,10 +68,7 @@ set_cookie() { tr -d '\r' | sed -n 's/^set-cookie: \([^;]*\).*/\1/p'; }
 
 start 0
 want "unmigrated" "$(code $base/)" 503
-stop
-settings "$port"
 want "migrate" "$("$KIO" run migrate.kio --db db="$db" 2>>"$store/stderr")" 'applied 1'
-start "$port"
 
 # Every page: no script allowed, no framing, no sniffing, not cached.
 heads=$(curl -s -D - -o "$store/index.html" $base/ | tr -d '\r')

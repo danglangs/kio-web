@@ -4,7 +4,7 @@ mod config;
 mod sqlmigrate;
 
 pub struct Settings {
-  title: Str, origins: List<Str>, issuer: Str, audience: Str,
+  title: Str, origins: List<Str>, scheme: Str, issuer: Str, audience: Str,
   idle_s: Int, absolute_s: Int, csrf_max_age_s: Int,
   max_title: Int, max_body: Int, threads_per_page: Int, posts_per_page: Int,
   burst: Int, per_s: Int, post_burst: Int, post_every_s: Int,
@@ -20,10 +20,11 @@ fn int_in(d: config::Doc, path: Str, default: Int, lo: Int, hi: Int) -> Result<I
   Ok(n)
 }
 
-// Origins as libs/csrf compares them: `http(s)://host[:port]`, no path.
+// Origins as libs/csrf compares them: `http(s)://host[:port]`, no path. Absent: `[]`, the
+// request's own Host (`site.scheme`).
 fn origins(d: config::Doc, path: Str) -> Result<List<Str>, config::ConfigErr> {
-  let os = config::doc_str_list(d, path)?;
-  if os.len() == 0 { return Err(bad(d, path, "must name at least one origin, as `https://board.example`")); }
+  let Some(os) = config::doc_str_list_opt(d, path)? else { return Ok([]); };
+  if os.len() == 0 { return Err(bad(d, path, "must name at least one origin, as `https://board.example` (or leave it out to take the request's Host)")); }
   for o in os {
     let rest = o.strip_prefix("https://").unwrap_or(o.strip_prefix("http://").unwrap_or(""));
     if rest == "" || rest.contains("/") || rest.contains("?") || rest.contains("#") || rest.contains("@") {
@@ -33,6 +34,14 @@ fn origins(d: config::Doc, path: Str) -> Result<List<Str>, config::ConfigErr> {
   Ok(os)
 }
 
+// How browsers reach the site, for `site.origins` left out: `http` (the default), or `https`
+// behind a TLS proxy.
+fn scheme(d: config::Doc, path: Str) -> Result<Str, config::ConfigErr> {
+  let x = config::doc_str_opt(d, path)?.unwrap_or("http");
+  if x != "http" && x != "https" { return Err(bad(d, path, "must be `http` or `https`")); }
+  Ok(x)
+}
+
 fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
   // libs/session's bounds: idle 2 minutes to 365 days, absolute from idle to 365 days.
   let idle_s = int_in(d, "session.idle_s", 1800, 120, 31536000)?;
@@ -40,6 +49,7 @@ fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
   Ok(Settings {
     title: config::doc_str_opt(d, "site.title")?.unwrap_or("board"),
     origins: origins(d, "site.origins")?,
+    scheme: scheme(d, "site.scheme")?,
     issuer: config::doc_str(d, "auth.issuer")?,
     audience: config::doc_str(d, "auth.audience")?,
     idle_s: idle_s,

@@ -7,16 +7,16 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 
 | File | From |
 |---|---|
-| router.kio | kiolang `libs/router/router.kio` (LIB2); re-copied at LIB40, where it declares `mod url;`; re-copied at LIB42 (`redirect`, `unauthorized_because`); examples/filedrop |
+| router.kio | kiolang `libs/router/router.kio` (LIB2); re-copied at LIB40, where it declares `mod url;`; re-copied at LIB42 (`redirect`, `unauthorized_because`); examples/filedrop; re-copied at LIB52 (`form`, `html_error`, `error_message`, `errors_with`) |
 | sqlmigrate.kio | kiolang `libs/sqlmigrate/sqlmigrate.kio` (LIB8), used by examples/flow since F1.4; examples/filedrop |
 | jobqueue.kio | kiolang `libs/jobqueue/jobqueue.kio` (LIB25), the queue under examples/flow |
 | config.kio | kiolang `libs/config/config.kio` (LIB29, LIB32), used by examples/monitor (LIB31) and examples/etl; examples/filedrop; re-copied at LIB46 (`doc_str_list`, `doc_str_list_opt`) |
 | cron.kio | kiolang `libs/cron/cron.kio` (LIB22), used by examples/monitor; re-copied at L43, where it declares `mod datetime;` (datetime.kio, pinned in monitor's kio.deps `# datetime: declared by cron`) |
 | httpjson.kio | kiolang `libs/httpjson/httpjson.kio`, used by examples/monitor; re-copied at LIB40, where it declares `mod url;` |
-| url.kio | kiolang `libs/url/url.kio` (LIB40), declared by router and httpjson; pinned by flow, monitor and etl (`# url: declared by router`); used directly by examples/shortlinks (LIB41); re-copied at LIB42 (`normalize`, `parse_http`) |
+| url.kio | kiolang `libs/url/url.kio` (LIB40), declared by router and httpjson; pinned by flow, monitor and etl (`# url: declared by router`); used directly by examples/shortlinks (LIB41); re-copied at LIB42 (`normalize`, `parse_http`); re-copied at LIB52 (`form_parse`) |
 | retry.kio | kiolang `libs/retry/retry.kio`, used by examples/monitor |
 | jwt.kio | kiolang `libs/jwt/jwt.kio` (LIB28), used by examples/monitor and examples/shortlinks; examples/filedrop |
-| template.kio | kiolang `libs/template/template.kio`, used by examples/monitor; examples/board |
+| template.kio | kiolang `libs/template/template.kio`, used by examples/monitor; examples/board; re-copied at LIB52 (`render_in`) |
 | markdown.kio | kiolang `libs/markdown/markdown.kio`, used by examples/monitor; examples/board |
 | ratelimit.kio | kiolang `libs/ratelimit/ratelimit.kio`, used by examples/monitor and examples/shortlinks; examples/filedrop; re-copied at H64 (`peer_key`, kiolang 6ad9930) |
 | log.kio | kiolang `libs/log/log.kio`, used by examples/monitor, examples/etl and examples/shortlinks; examples/filedrop |
@@ -27,7 +27,7 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | diff.kio | kiolang `libs/diff/diff.kio` (LIB30), used by examples/etl |
 | cookie.kio | kiolang `libs/cookie/cookie.kio` (LIB43, copied at LIB45, kiolang cb60a66), used by examples/filedrop (declared by session since LIB48); declares `mod datetime;`; re-copied at LIB46 (`sign_until`, `verify_at`, kiolang 6ad9930) |
 | session.kio | kiolang `libs/session/session.kio` (LIB48, kiolang 21fbaae), used by examples/filedrop and examples/board; declares `mod cookie;`; re-copied at LIB49 (`load` returns `Loaded`, `ends_at`, kiolang c2d0b7c) |
-| csrf.kio | kiolang `libs/csrf/csrf.kio` (LIB50, copied at LIB51, kiolang 5ae8f23), used by examples/board; declares `mod router;` and `mod url;` |
+| csrf.kio | kiolang `libs/csrf/csrf.kio` (LIB50, copied at LIB51, kiolang 5ae8f23), used by examples/board; declares `mod router;` and `mod url;`; re-copied at LIB52 (`same_origin_host`; `submitted(r, form)` takes the parsed fields) |
 | multipart.kio | kiolang `libs/multipart/multipart.kio` (LIB44 with P21, copied at LIB45, kiolang cb60a66), used by examples/filedrop |
 
 Every file copied at kiolang 65dcd5a (LIB32-LIB34, L37-L39), every `kio.deps` re-pinned. What

@@ -2,6 +2,9 @@
 [site]
 title = "kio board"
 # Where browsers load the board from: a form post from any other origin is refused (libs/csrf).
+# Left out, a post must come from the request's own Host at `scheme` (`http`, or `https` behind a
+# TLS proxy that passes the browser's Host on): safe on a loopback --listen, which takes only
+# localhost names (or --host's).
 origins = ["http://127.0.0.1:8080", "http://localhost:8080"]
 
 [auth]
