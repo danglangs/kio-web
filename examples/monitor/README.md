@@ -89,7 +89,8 @@ sqlmigrate::is_current : db query
 
 ```
 $ kio check server.kio
-main                   : req body header_names header_values method target, res send, db query, conf read, hits get swap, clock now_ms, out write, rng bytes
+init                   : conf read
+main                   : req body header_names header_values method target, res send, db query, hits get swap, clock now_ms, out write, rng bytes
 jobqueue::counts       : db query
 jobqueue::list         : db query
 log::request_id        : req header_names header_values, rng bytes
@@ -101,10 +102,11 @@ ratelimit::allow       : kv get swap, clock now_ms
 router::request        : req body header_names header_values method target
 router::send           : res send
 site::alerts           : db query
-site::handle           : db query, conf read, hits get swap, clock now_ms
+site::handle           : db query, hits get swap, clock now_ms
 site::limited          : hits get swap, clock now_ms
-site::page             : db query, conf read, clock now_ms
-site::serve            : db query, conf read, hits get swap, clock now_ms
+site::page             : db query, clock now_ms
+site::serve            : db query, hits get swap, clock now_ms
+site::startup          : conf read
 site::strip            : db query
 site::summary          : db query
 site::targets          : db query
@@ -113,7 +115,7 @@ sqlmigrate::is_current : db query
 223 more use no capability, 79 are unreached (18 use a capability); --all lists every function
 ```
 
-Read together: only migrate.kio and the checker hold `transaction`; only the checker reaches the targets (GET only) and only the notifier the webhook (POST only) and the key (`sign`); the server holds `db query` alone, so the host refuses it any writable use of the database; none of them can write `conf`. test.sh holds the split: the checker on a `:ro` database and the notifier on a `:verify` key are refused at startup.
+Read together: only migrate.kio and the checker hold `transaction`; only the checker reaches the targets (GET only) and only the notifier the webhook (POST only) and the key (`sign`); the server holds `db query` alone, so the host refuses it any writable use of the database; none of them can write `conf`, and the server reads it only in `init`, once at startup. test.sh holds the split: the checker on a `:ro` database and the notifier on a `:verify` key are refused at startup.
 
 ## Run
 
@@ -154,7 +156,7 @@ Code lines (no blanks or comments), from `grep -cvE '^\s*(//.*)?$'`:
 
 | | Lines |
 |---|---|
-| app: monitor.kio 136, check.kio 104, site.kio 132, alert.kio 35, four mains 59 | **466** |
+| app: monitor.kio 136, check.kio 104, site.kio 139, alert.kio 35, four mains 60 | **474** |
 | app tests: tests.kio, suite.kio | 318 |
 | libraries vendored and loaded: config 568, cron 366, httpjson 190, retry 96, sqlmigrate 152, jobqueue 161, jwt 94, template 215, markdown 826, router 262, ratelimit 125, log 204 | **3,259** |
 | test.sh, target.py, hook.py (lines) | 292 |
@@ -163,7 +165,7 @@ So 1 line of app for 7 of library. The app is mostly settings validation (monito
 
 ## Cost
 
-A checker pass over the two shipped targets is about 1.0M fuel (both unreachable, 3 tries each). A server request is 1.0-1.6M of `--listen`'s 10M: about 590K of it parses monitor.toml (libs/config) and 330K status.html (libs/template), every request, since a server has no startup step ([FRICTION.md](FRICTION.md) 11).
+A checker pass over the two shipped targets is about 1.0M fuel (both unreachable, 3 tries each). The server parses monitor.toml (libs/config, ~590K), status.html (libs/template, ~330K) and the intro (libs/markdown, ~90K) once, in `init` (~2.0M); a request then decodes that value (~360K, kio's cost for 7.8 KB) and serves: `/` 628,479 fuel and `/api/targets` 526,312 of `--listen`'s 10M (1,567,711 and 1,018,223 when every request parsed both files).
 
 ## Friction
 

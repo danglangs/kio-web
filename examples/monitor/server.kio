@@ -1,5 +1,6 @@
 // The status page (GET /) and JSON API (GET /api/targets, /api/targets/:name, /api/alerts),
-// one log line per request. The database is granted read-only.
+// one log line per request. The database is granted read-only. monitor.toml and status.html are
+// read and parsed once, at startup (`init`); a changed file applies on restart.
 //   kio run server.kio --grants server.grants
 mod config;
 mod cron;
@@ -13,10 +14,12 @@ mod log;
 mod monitor;
 mod site;
 
-fn main(req: Incoming, res: Outgoing, db: Db, conf: Dir, hits: Kv, clock: Clock, out: Log, rng: Rng) -> Result<(), WebErr> {
+fn init(conf: Dir) -> Result<site::Startup, Str> { site::startup(conf) }
+
+fn main(req: Incoming, res: Outgoing, st: site::Startup, db: Db, hits: Kv, clock: Clock, out: Log, rng: Rng) -> Result<(), WebErr> {
   let id = log::request_id(req, rng);
   let r = router::request(req);
-  let resp = router::with_header(site::handle(db, conf, hits, clock, r), "x-request-id", id);
+  let resp = router::with_header(site::handle(db, st, hits, clock, r), "x-request-id", id);
   let l = log::for_request(log::logger(log::Format::Logfmt, log::Level::Info), id);
   if let Some(line) = site::access(l, r, resp) { let _ = out.write(line); }
   router::send(res, resp)

@@ -42,18 +42,30 @@ fn limited(hits: Kv, clock: Clock, s: monitor::Settings, r: router::Request) -> 
   }
 }
 
-pub fn handle(db: Db, conf: Dir, hits: Kv, clock: Clock, r: router::Request) -> router::Response {
-  let out = match serve(db, conf, hits, clock, r) { Ok(x) => x, Err(x) => x };
+// What the server works out once, at startup (server.kio's `init`): the settings, the page's
+// template and its intro as HTML, which every request reads.
+pub struct Startup { s: monitor::Settings, page: template::Template, intro_html: Str }
+
+pub fn startup(conf: Dir) -> Result<Startup, Str> {
+  let s = monitor::load(conf)?;
+  let bytes = conf.read("status.html").map_err(|e| "conf/status.html: " + e.to_str())?;
+  let src = bytes.try_to_str().ok_or("conf/status.html is not UTF-8")?;
+  let page = template::parse(src).map_err(|e| "status.html:" + template::err_to_str(e))?;
+  Ok(Startup { s: s, page: page, intro_html: markdown::to_html(s.intro) })
+}
+
+pub fn handle(db: Db, st: Startup, hits: Kv, clock: Clock, r: router::Request) -> router::Response {
+  let out = match serve(db, st, hits, clock, r) { Ok(x) => x, Err(x) => x };
   router::run_after(router::after(router::stack(), router::nosniff), r, out)
 }
 
-fn serve(db: Db, conf: Dir, hits: Kv, clock: Clock, r: router::Request) -> Result<router::Response, router::Response> {
-  let s = monitor::load(conf).map_err(|e| router::error(500, e))?;
+fn serve(db: Db, st: Startup, hits: Kv, clock: Clock, r: router::Request) -> Result<router::Response, router::Response> {
+  let s = st.s;
   let remaining = limited(hits, clock, s, r)?;
   let m = router::route(routes(), r)?;
   monitor::ready(db).map_err(|e| router::error(503, e))?;
   let res = match m.action {
-    Act::Page => page(db, conf, clock, s)?,
+    Act::Page => page(db, st, clock)?,
     Act::Targets => router::json(200, Json::obj().with("title", Json::Str(s.title)).with("targets", Json::Arr(targets(db, s)?))),
     Act::Target => {
       let Some(t) = monitor::find(s, router::param(m, "name")) else { return Err(router::error(404, "no target `" + router::param(m, "name") + "`")); };
@@ -114,7 +126,7 @@ fn alerts(db: Db, r: router::Request) -> Result<router::Response, router::Respon
 }
 
 // The page's data: what conf/status.html names.
-pub fn page_data(s: monitor::Settings, rows: List<Json>, now_ms: Int) -> Json {
+pub fn page_data(s: monitor::Settings, intro_html: Str, rows: List<Json>, now_ms: Int) -> Json {
   let mut ts: List<Json> = [];
   let mut any_down = false;
   for j in rows {
@@ -127,7 +139,7 @@ pub fn page_data(s: monitor::Settings, rows: List<Json>, now_ms: Int) -> Json {
       .with("state", Json::Str(state)).with("since", Json::Str(j.get_str("since").unwrap_or("")))
       .with("uptime", Json::Str(up)).with("last_error", Json::Str(err)));
   }
-  Json::obj().with("title", Json::Str(s.title)).with("intro_html", Json::Str(markdown::to_html(s.intro)))
+  Json::obj().with("title", Json::Str(s.title)).with("intro_html", Json::Str(intro_html))
     .with("any_down", Json::Bool(any_down)).with("targets", Json::Arr(ts)).with("generated", Json::Str(now_ms.iso_utc()))
 }
 
@@ -139,11 +151,10 @@ fn strip(db: Db, s: monitor::Settings, name: Str) -> Result<List<Json>, router::
     .with("title", Json::Str(c.at_ms.iso_utc() + " " + (if c.ok { "ok" } else { c.error })))))
 }
 
-fn page(db: Db, conf: Dir, clock: Clock, s: monitor::Settings) -> Result<router::Response, router::Response> {
-  let bytes = conf.read("status.html").map_err(|e| router::error(500, "conf/status.html: " + e.to_str()))?;
-  let src = bytes.try_to_str().ok_or(router::error(500, "conf/status.html is not UTF-8"))?;
-  let t = template::parse(src).map_err(|e| router::error(500, "status.html:" + template::err_to_str(e)))?;
-  let data = page_data(s, targets(db, s)?, clock.now_ms());
+fn page(db: Db, st: Startup, clock: Clock) -> Result<router::Response, router::Response> {
+  let s = st.s;
+  let t = st.page;
+  let data = page_data(s, st.intro_html, targets(db, s)?, clock.now_ms());
   let mut withstrips: List<Json> = [];
   for j in data.get_list("targets").unwrap_or([]) {
     withstrips.push(j.with("checks", Json::Arr(strip(db, s, j.get_str("name").unwrap_or(""))?)));

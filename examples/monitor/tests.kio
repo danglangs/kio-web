@@ -265,7 +265,7 @@ fn seed(db: Db) {
 #[test]
 fn the_api_reports_state_and_checks(db: Db, conf: Dir, hits: Kv, clock: Clock) {
   seed(db);
-  let r = site::handle(db, conf, hits, clock, req("GET", "/api/targets"));
+  let r = site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/targets"));
   assert_eq(r.status, 200);
   assert_eq(router::res_header(r, "x-content-type-options"), Some("nosniff"));
   let j = body(r).parse_json().unwrap();
@@ -274,10 +274,10 @@ fn the_api_reports_state_and_checks(db: Db, conf: Dir, hits: Kv, clock: Clock) {
   assert_eq(ts[0].get_int("uptime_pct"), Some(100));
   assert_eq(ts[1].get_int("fails"), Some(2));
   assert_eq(ts[1].get_str("since"), Some("2026-01-01T00:05:00.000Z"));
-  let one = body(site::handle(db, conf, hits, clock, req("GET", "/api/targets/search?limit=1"))).parse_json().unwrap();
+  let one = body(site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/targets/search?limit=1"))).parse_json().unwrap();
   assert_eq(one.get_list("checks").unwrap().len(), 1);
   assert_eq(one.get_list("checks").unwrap()[0].get_str("at"), Some("2026-01-01T00:05:00.000Z"));
-  let a = body(site::handle(db, conf, hits, clock, req("GET", "/api/alerts"))).parse_json().unwrap();
+  let a = body(site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/alerts"))).parse_json().unwrap();
   assert_eq(a.get("counts").unwrap().get_int("pending"), Some(1));
   assert_eq(a.get_list("alerts").unwrap()[0].get("body").unwrap().get_str("target"), Some("search"));
 }
@@ -285,7 +285,7 @@ fn the_api_reports_state_and_checks(db: Db, conf: Dir, hits: Kv, clock: Clock) {
 #[test]
 fn the_api_refuses_what_it_does_not_serve(db: Db, conf: Dir, hits: Kv, clock: Clock) {
   // Before migrate.kio has run: 503 naming it.
-  let pre = site::handle(db, conf, hits, clock, req("GET", "/api/targets"));
+  let pre = site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/targets"));
   assert_eq([pre.status], [503]);
   assert(body(pre).contains("run migrate.kio first"), body(pre));
   seed(db);
@@ -297,16 +297,16 @@ fn the_api_refuses_what_it_does_not_serve(db: Db, conf: Dir, hits: Kv, clock: Cl
     ["GET", "/api/alerts?state=lost", "400", "{\"error\":\"query parameter `state` must be one of: pending, claimed, retry, done, dead\"}"],
   ];
   for c in cases {
-    let r = site::handle(db, conf, hits, clock, req(c[0], c[1]));
+    let r = site::handle(db, site::startup(conf).unwrap(), hits, clock, req(c[0], c[1]));
     assert_eq([c[0], c[1], r.status.to_str(), body(r)], c);
   }
-  assert_eq(router::res_header(site::handle(db, conf, hits, clock, req("POST", "/api/targets")), "allow"), Some("GET, HEAD"));
+  assert_eq(router::res_header(site::handle(db, site::startup(conf).unwrap(), hits, clock, req("POST", "/api/targets")), "allow"), Some("GET, HEAD"));
 }
 
 #[test]
 fn the_page_renders_escaped(db: Db, conf: Dir, hits: Kv, clock: Clock) {
   seed(db);
-  let r = site::handle(db, conf, hits, clock, req("GET", "/"));
+  let r = site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/"));
   assert_eq(r.status, 200);
   assert_eq(router::res_header(r, "content-type"), Some("text/html; charset=utf-8"));
   assert_eq(router::res_header(r, "content-security-policy"), Some(site::CSP));
@@ -326,18 +326,18 @@ fn the_page_renders_escaped(db: Db, conf: Dir, hits: Kv, clock: Clock) {
 fn callers_are_rate_limited(db: Db, conf: Dir, hits: Kv, clock: Clock) {
   seed(db);
   let mut codes: List<Int> = [];
-  for _ in 0..21 { codes.push(site::handle(db, conf, hits, clock, req("GET", "/api/targets")).status); }
+  for _ in 0..21 { codes.push(site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/targets")).status); }
   assert_eq(codes.filter(|c| c == 200).len(), 20);
-  let r = site::handle(db, conf, hits, clock, req("GET", "/api/targets"));
+  let r = site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/targets"));
   assert_eq([r.status], [429]);
   assert_eq(router::res_header(r, "retry-after"), Some("1"));
   // An unlisted key shares the anonymous bucket; a listed one has its own.
-  assert_eq(site::handle(db, conf, hits, clock, keyed("/api/targets", "made-up")).status, 429);
-  let k = site::handle(db, conf, hits, clock, keyed("/api/targets", "demo-key"));
+  assert_eq(site::handle(db, site::startup(conf).unwrap(), hits, clock, keyed("/api/targets", "made-up")).status, 429);
+  let k = site::handle(db, site::startup(conf).unwrap(), hits, clock, keyed("/api/targets", "demo-key"));
   assert_eq([k.status], [200]);
   assert_eq(router::res_header(k, "x-ratelimit-remaining"), Some("59"));
   clock.sleep_ms(1000);
-  assert_eq(site::handle(db, conf, hits, clock, req("GET", "/api/targets")).status, 200);
+  assert_eq(site::handle(db, site::startup(conf).unwrap(), hits, clock, req("GET", "/api/targets")).status, 200);
 }
 
 #[test]
