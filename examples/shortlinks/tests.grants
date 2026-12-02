@@ -1,0 +1,4 @@
+# kio test suite.kio --grants tests.grants
+--dir conf=conf:ro
+# A signing key (the server's is :verify), so tests can issue tokens as token.kio does.
+--hmac key=file:test.key

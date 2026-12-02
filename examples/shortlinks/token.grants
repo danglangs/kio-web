@@ -1,0 +1,4 @@
+# token.kio: SHORTLINKS_KEY=... kio run token.kio --grants token.grants --value sub=NAME --value role=admin|client
+--dir conf=conf:ro
+--hmac key=env:SHORTLINKS_KEY
+--clock clock

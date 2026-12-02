@@ -1,0 +1,166 @@
+// The shortener's shared parts: settings from conf/shortlinks.toml, the body's schema, the
+// database schema, and the rules for URLs and slugs.
+mod config;
+mod sqlmigrate;
+mod url;
+mod encoding;
+mod jsonschema;
+
+pub struct Settings {
+  base_url: Str, origin: Str, slug_bytes: Int,
+  issuer: Str, audience: Str, ttl_s: Int,
+  anon_burst: Int, anon_per_s: Int, client_burst: Int, client_per_s: Int,
+}
+
+// ---- settings ----
+
+fn bad(d: config::Doc, path: Str, msg: Str) -> config::ConfigErr { config::err_at(d, path, "`" + path + "` " + msg) }
+
+fn int_in(d: config::Doc, path: Str, default: Int, lo: Int, hi: Int) -> Result<Int, config::ConfigErr> {
+  let n = config::doc_int_opt(d, path)?.unwrap_or(default);
+  if n < lo || n > hi { return Err(bad(d, path, "must be " + lo.to_str() + " to " + hi.to_str())); }
+  Ok(n)
+}
+
+fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
+  let base = config::doc_str(d, "shortlinks.base_url")?;
+  let u = match url::parse(base) {
+    Ok(u) => u,
+    Err(e) => return Err(bad(d, "shortlinks.base_url", "is not an absolute URL: " + url::err_text(e))),
+  };
+  if (u.scheme != "http" && u.scheme != "https") || u.host.is_none() || u.user != "" || (u.path != "" && u.path != "/")
+     || u.query.is_some() || u.fragment.is_some() {
+    return Err(bad(d, "shortlinks.base_url", "must be http(s)://host[:port] with no path, query or fragment"));
+  }
+  let n = normalize(base).map_err(|e| bad(d, "shortlinks.base_url", e))?;
+  Ok(Settings {
+    base_url: origin(n), origin: origin(n),
+    slug_bytes: int_in(d, "shortlinks.slug_bytes", 6, 3, 32)?,
+    issuer: config::doc_str(d, "auth.issuer")?,
+    audience: config::doc_str(d, "auth.audience")?,
+    ttl_s: int_in(d, "auth.ttl_s", 3600, 60, 2592000)?,
+    anon_burst: int_in(d, "limits.anon_burst", 10, 1, 100000)?,
+    anon_per_s: int_in(d, "limits.anon_per_s", 1, 1, 100000)?,
+    client_burst: int_in(d, "limits.client_burst", 60, 1, 100000)?,
+    client_per_s: int_in(d, "limits.client_per_s", 10, 1, 100000)?,
+  })
+}
+
+// shortlinks.toml's text to settings, or the first problem at its line and column.
+pub fn settings(text: Str) -> Result<Settings, Str> {
+  let d = config::parse_doc(text).map_err(|e| "shortlinks.toml: " + config::err_text(e))?;
+  read(d).map_err(|e| "shortlinks.toml: " + config::err_text(e))
+}
+
+fn read_text(conf: Dir, name: Str) -> Result<Str, Str> {
+  let bytes = conf.read(name).map_err(|e| "conf/" + name + ": " + e.to_str())?;
+  bytes.try_to_str().ok_or("conf/" + name + " is not UTF-8")
+}
+
+pub fn load(conf: Dir) -> Result<Settings, Str> { settings(read_text(conf, "shortlinks.toml")?) }
+
+// conf/link.schema.json, the shape of a create's body.
+pub fn load_schema(conf: Dir) -> Result<jsonschema::Schema, Str> {
+  let j = read_text(conf, "link.schema.json")?.parse_json().map_err(|e| "conf/link.schema.json: " + e)?;
+  jsonschema::compile(j).map_err(|es| "conf/link.schema.json: " + jsonschema::schema_errors_text(es))
+}
+
+// ---- URLs ----
+
+// An absolute http(s) URL with a host and no user info, the scheme's default port dropped and an
+// empty path written `/`; anything else is refused with why. Idempotent: a normalized URL
+// normalizes to itself.
+pub fn normalize(s: Str) -> Result<url::Url, Str> {
+  let u = url::parse(s).map_err(|e| "`url` is not an absolute URL: " + url::err_text(e))?;
+  if u.scheme != "http" && u.scheme != "https" {
+    return Err("`url` scheme `" + u.scheme + "` is refused: only http and https links are shortened");
+  }
+  let host = u.host.unwrap_or("");
+  if host == "" { return Err("`url` has no host"); }
+  if u.user != "" { return Err("`url` holds user info (`" + u.user + "@`), which hides where the link goes"); }
+  let port = match u.port {
+    Some(p) => if (u.scheme == "http" && p == 80) || (u.scheme == "https" && p == 443) { None } else { Some(p) },
+    None => None,
+  };
+  Ok(url::Url { port: port, path: if u.path == "" { "/" } else { u.path }, ..u })
+}
+
+// `scheme://host[:port]` of a normalized URL.
+pub fn origin(u: url::Url) -> Str {
+  let p = match u.port { Some(n) => ":" + n.to_str(), None => "" };
+  u.scheme + "://" + u.host.unwrap_or("") + p
+}
+
+// The URL a link stores: normalized, and not one of this server's own links.
+pub fn link_url(s: Settings, given: Str) -> Result<Str, Str> {
+  let u = normalize(given)?;
+  if origin(u) == s.origin { return Err("`url` points at this shortener (" + s.origin + "); link to the target itself"); }
+  Ok(url::to_str(u))
+}
+
+// ---- slugs ----
+
+pub fn reserved() -> List<Str> { ["api"] }
+
+// 3-64 of `A-Z a-z 0-9 - _`, and not a reserved path.
+pub fn valid_slug(s: Str) -> Bool {
+  let b = s.to_bytes();
+  if b.len() < 3 || b.len() > 64 || reserved().contains(s) { return false; }
+  for i in 0..b.len() {
+    let c = b[i];
+    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95) { return false; }
+  }
+  true
+}
+
+// A generated slug: random bytes as unpadded base64url, whose alphabet is exactly a slug's.
+pub fn slug_of(random: Bytes) -> Str { encoding::base64url(random) }
+
+// ---- database ----
+
+// Append only: sqlmigrate refuses an edited or removed step.
+pub fn migrations() -> List<sqlmigrate::Migration> {
+  [
+    sqlmigrate::Migration { version: 1, name: "links", sql: [
+      "CREATE TABLE links (slug TEXT PRIMARY KEY, url TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, created_by TEXT NOT NULL, last_hit_ms INTEGER NOT NULL DEFAULT 0)",
+    ] },
+  ]
+}
+
+// Whether the database has exactly this program's migrations (two queries; per request).
+pub fn ready(db: Db) -> Bool { sqlmigrate::is_current(db, migrations()).unwrap_or(false) }
+
+pub struct Link { slug: Str, url: Str, hits: Int, created_ms: Int, created_by: Str, last_hit_ms: Int }
+
+pub fn find(db: Db, slug: Str) -> Result<Option<Link>, DbErr> {
+  let rows = db.query("SELECT slug, url, hits, created_ms, created_by, last_hit_ms FROM links WHERE slug = ?", [SqlValue::Text(slug)])?;
+  if rows.len() == 0 { return Ok(None); }
+  let r = rows[0];
+  Ok(Some(Link { slug: r[0].as_str().unwrap_or(""), url: r[1].as_str().unwrap_or(""), hits: r[2].as_int().unwrap_or(0),
+    created_ms: r[3].as_int().unwrap_or(0), created_by: r[4].as_str().unwrap_or(""), last_hit_ms: r[5].as_int().unwrap_or(0) }))
+}
+
+// Counts a hit and gives the URL, in one statement; `None` for an unknown slug.
+pub fn hit(db: Db, slug: Str, now_ms: Int) -> Result<Option<Str>, DbErr> {
+  let rows = db.exec_rows("UPDATE links SET hits = hits + 1, last_hit_ms = ? WHERE slug = ? RETURNING url", [SqlValue::Int(now_ms), SqlValue::Text(slug)])?;
+  if rows.len() == 0 { return Ok(None); }
+  Ok(rows[0][0].as_str())
+}
+
+// False when the slug is taken.
+pub fn insert(db: Db, l: Link) -> Result<Bool, DbErr> {
+  let n = db.exec("INSERT INTO links (slug, url, created_ms, created_by) VALUES (?, ?, ?, ?) ON CONFLICT (slug) DO NOTHING",
+    [SqlValue::Text(l.slug), SqlValue::Text(l.url), SqlValue::Int(l.created_ms), SqlValue::Text(l.created_by)])?;
+  Ok(n == 1)
+}
+
+pub fn remove(db: Db, slug: Str) -> Result<Bool, DbErr> {
+  Ok(db.exec("DELETE FROM links WHERE slug = ?", [SqlValue::Text(slug)])? == 1)
+}
+
+pub fn link_json(s: Settings, l: Link) -> Json {
+  let last = if l.last_hit_ms == 0 { Json::Null } else { Json::Str(l.last_hit_ms.iso_utc()) };
+  Json::obj().with("slug", Json::Str(l.slug)).with("short", Json::Str(s.base_url + "/" + l.slug)).with("url", Json::Str(l.url))
+    .with("hits", Json::Num(l.hits)).with("created", Json::Str(l.created_ms.iso_utc())).with("created_by", Json::Str(l.created_by))
+    .with("last_hit", last)
+}

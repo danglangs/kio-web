@@ -1,0 +1,16 @@
+# The shortener's settings, read once when server.kio starts.
+[shortlinks]
+base_url = "http://127.0.0.1:8080"   # short links are printed as <base_url>/<slug>; links to it are refused
+slug_bytes = 6                       # random bytes per generated slug: 6 is 8 characters
+
+[auth]
+issuer = "shortlinks"
+audience = "shortlinks-api"
+ttl_s = 3600                         # token.kio's tokens expire after an hour
+
+[limits]
+# API calls (create, stats, delete) per token holder, and for all anonymous callers together.
+client_burst = 60
+client_per_s = 10
+anon_burst = 10
+anon_per_s = 1

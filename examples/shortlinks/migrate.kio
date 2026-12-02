@@ -1,0 +1,11 @@
+// Applies the shortener's schema (shortlinks::migrations): the only program that creates
+// tables. Run it before the server; a rerun applies nothing.
+//   kio run migrate.kio --db db=shortlinks.db
+mod sqlmigrate;
+mod shortlinks;
+
+fn main(db: Db) -> Result<Str, Str> {
+  let done = sqlmigrate::migrate(db, shortlinks::migrations()).map_err(sqlmigrate::err_to_str)?;
+  if done.len() == 0 { return Ok("up to date"); }
+  Ok("applied " + done.map(|v| v.to_str()).join(", "))
+}

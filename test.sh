@@ -31,4 +31,5 @@ KIO="$KIO" examples/flow/test.sh
 KIO="$KIO" examples/monitor/test.sh
 KIO="$KIO" examples/etl/test.sh
 KIO="$KIO" examples/agent-tools/test.sh
+KIO="$KIO" examples/shortlinks/test.sh
 echo ok

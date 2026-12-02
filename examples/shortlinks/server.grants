@@ -1,0 +1,10 @@
+# server.kio: SHORTLINKS_KEY=... kio run server.kio --grants server.grants
+# The key verifies tokens only: the server cannot mint one (token.kio does).
+--dir conf=conf:ro
+--db db=shortlinks.db
+--kv hits=:memory:
+--clock clock
+--hmac key=env:SHORTLINKS_KEY:verify
+--rng rng
+--log out=server.log
+--listen 127.0.0.1:8080

@@ -1,0 +1,167 @@
+// The HTTP side (server.kio under --listen): libs/router routes, libs/jwt checks bearer tokens
+// against the host's key (verify only), libs/ratelimit limits the API per client, and every
+// response gets an access line through libs/log. Roots that declare `mod site;` also declare
+// `mod shortlinks; mod router; mod jwt; mod ratelimit; mod log; mod jsonschema;`.
+mod shortlinks;
+mod router;
+mod jwt;
+mod ratelimit;
+mod log;
+mod jsonschema;
+
+pub enum Act { Create, Stats, Delete, Go }
+
+pub fn routes() -> List<router::Route<Act>> {
+  [router::post("/api/links", Act::Create), router::get("/api/links/:slug", Act::Stats),
+   router::delete("/api/links/:slug", Act::Delete), router::get("/:slug", Act::Go)]
+}
+
+pub const MAX_BODY: Int = 4096;
+
+// What server.kio's `init` works out once: the settings and the body's schema, checked by
+// `compile` there. Only its JSON is kept: a compiled `Schema` is 29 KB as `init`'s value, which
+// every request decodes (about 920 K fuel), while validating from the JSON costs a create a few K.
+pub struct Startup { s: shortlinks::Settings, schema: Json }
+
+pub fn startup(conf: Dir) -> Result<Startup, Str> {
+  Ok(Startup { s: shortlinks::load(conf)?, schema: shortlinks::load_schema(conf)?.root })
+}
+
+// Who is calling: a verified token's `sub` and whether its `role` is `admin`; `None` without a token.
+pub struct Caller { sub: Str, admin: Bool }
+
+pub fn rules(s: shortlinks::Settings) -> jwt::Rules {
+  jwt::Rules { issuer: Some(s.issuer), audience: Some(s.audience), require_exp: true, ..jwt::rules() }
+}
+
+// A bearer token must verify, or the request is refused: a bad token is never read as anonymous.
+fn caller(key: Hmac, clock: Clock, s: shortlinks::Settings, r: router::Request) -> Result<Option<Caller>, router::Response> {
+  let Some(t) = router::bearer(r) else {
+    if router::header(r, "authorization").is_some() { return Err(router::unauthorized("shortlinks")); }
+    return Ok(None);
+  };
+  let claims = jwt::verify(key, clock, t, rules(s))
+    .map_err(|e| router::with_header(router::error(401, "token refused: " + jwt::err_text(e)), "www-authenticate", "Bearer realm=\"shortlinks\""))?;
+  let Some(sub) = claims.get_str("sub") else { return Err(router::error(401, "token refused: no `sub`")); };
+  if sub == "" { return Err(router::error(401, "token refused: empty `sub`")); }
+  Ok(Some(Caller { sub: sub, admin: claims.get_str("role") == Some("admin") }))
+}
+
+// A token holder gets its own bucket; everyone without one shares one (Incoming has no client address).
+pub fn limit_for(s: shortlinks::Settings, c: Option<Caller>) -> ratelimit::Limit {
+  match c {
+    Some(_) => ratelimit::with_prefix(ratelimit::token_bucket(s.client_burst, s.client_per_s, 1000), "client:"),
+    None => ratelimit::with_prefix(ratelimit::token_bucket(s.anon_burst, s.anon_per_s, 1000), "anon:"),
+  }
+}
+
+fn bucket(c: Option<Caller>) -> Str { match c { Some(x) => x.sub, None => "-" } }
+
+fn limited(hits: Kv, clock: Clock, s: shortlinks::Settings, c: Option<Caller>) -> Result<Int, router::Response> {
+  match ratelimit::allow(hits, clock, limit_for(s, c), bucket(c)) {
+    Ok(d) => if d.ok { Ok(d.remaining) } else {
+      let secs = ratelimit::retry_after_secs(d).to_str();
+      Err(router::with_header(router::error(429, "too many requests; retry in " + secs + " s"), "retry-after", secs))
+    },
+    Err(e) => Err(router::error(503, "rate limit store: " + ratelimit::err_to_str(e))),
+  }
+}
+
+fn dberr(e: DbErr) -> router::Response { router::error(500, "database: " + e.to_str()) }
+
+// The response to `r`, with its request id and the caller it was served for (`-`: anonymous).
+pub struct Served { res: router::Response, client: Str }
+
+pub fn handle(db: Db, st: Startup, hits: Kv, clock: Clock, key: Hmac, rng: Rng, r: router::Request) -> Served {
+  let mw = router::after(router::before(router::stack(), router::max_body(MAX_BODY)), router::nosniff);
+  let mut client = "-";
+  let out = match router::run_before(mw, r) {
+    Err(early) => early,
+    Ok(r2) => match caller(key, clock, st.s, r2) {
+      Err(x) => x,
+      Ok(c) => {
+        client = bucket(c);
+        match serve(db, st, hits, clock, rng, c, r2) { Ok(x) => x, Err(x) => x }
+      }
+    },
+  };
+  let id = log::request_id(r, rng);
+  Served { res: router::with_header(router::run_after(mw, r, out), "x-request-id", id), client: client }
+}
+
+fn serve(db: Db, st: Startup, hits: Kv, clock: Clock, rng: Rng, c: Option<Caller>, r: router::Request) -> Result<router::Response, router::Response> {
+  let m = router::route(routes(), r)?;
+  if !shortlinks::ready(db) { return Err(router::error(503, "the database schema is not this program's; run migrate.kio first")); }
+  let s = st.s;
+  match m.action {
+    Act::Go => go(db, clock, router::param(m, "slug")),
+    _ => {
+      let remaining = limited(hits, clock, s, c)?;
+      let out = match m.action {
+        Act::Create => create(db, st, clock, rng, c, r),
+        Act::Stats => stats(db, s, router::param(m, "slug")),
+        _ => delete(db, c, router::param(m, "slug")),
+      };
+      let res = match out { Ok(x) => x, Err(x) => x };
+      Ok(router::with_header(res, "x-ratelimit-remaining", remaining.to_str()))
+    }
+  }
+}
+
+// GET /:slug: a 301 to the stored URL, counting the hit. `no-store`, so a browser asks each time
+// and each visit is counted.
+fn go(db: Db, clock: Clock, slug: Str) -> Result<router::Response, router::Response> {
+  if !shortlinks::valid_slug(slug) { return Err(router::error(404, "no link `" + slug + "`")); }
+  let Some(target) = shortlinks::hit(db, slug, clock.now_ms()).map_err(dberr)? else { return Err(router::error(404, "no link `" + slug + "`")); };
+  let res = router::with_header(router::text(301, "moved to " + target), "location", target);
+  Ok(router::with_header(res, "cache-control", "no-store"))
+}
+
+// POST /api/links {"url", "slug"?}: 201 with the link; 400 for a body the schema or the URL rules
+// refuse, 409 for a taken slug.
+pub fn create(db: Db, st: Startup, clock: Clock, rng: Rng, c: Option<Caller>, r: router::Request) -> Result<router::Response, router::Response> {
+  let s = st.s;
+  let body = router::json_body(r)?;
+  let errs = jsonschema::validate(jsonschema::Schema { root: st.schema, nodes: [] }, body);
+  if errs.len() > 0 { return Err(router::error(400, jsonschema::errors_text(errs))); }
+  let target = shortlinks::link_url(s, body.get_str("url").unwrap_or("")).map_err(|e| router::error(400, e))?;
+  let base = shortlinks::Link { slug: "", url: target, hits: 0, created_ms: clock.now_ms(), created_by: bucket(c), last_hit_ms: 0 };
+  let l = match body.get_str("slug") {
+    Some(slug) => {
+      if !shortlinks::valid_slug(slug) { return Err(router::error(400, "`slug` `" + slug + "` is reserved")); }
+      let l = shortlinks::Link { slug: slug, ..base };
+      if !shortlinks::insert(db, l).map_err(dberr)? { return Err(router::error(409, "slug `" + slug + "` is taken")); }
+      l
+    }
+    None => generated(db, s, rng, base)?,
+  };
+  Ok(router::with_header(router::json(201, shortlinks::link_json(s, l)), "location", "/api/links/" + l.slug))
+}
+
+// A random slug; a collision draws again, three times at most.
+fn generated(db: Db, s: shortlinks::Settings, rng: Rng, base: shortlinks::Link) -> Result<shortlinks::Link, router::Response> {
+  for _ in 0..3 {
+    let l = shortlinks::Link { slug: shortlinks::slug_of(rng.bytes(s.slug_bytes)), ..base };
+    if shortlinks::insert(db, l).map_err(dberr)? { return Ok(l); }
+  }
+  Err(router::error(503, "no free slug after 3 tries; raise `shortlinks.slug_bytes`"))
+}
+
+fn stats(db: Db, s: shortlinks::Settings, slug: Str) -> Result<router::Response, router::Response> {
+  let Some(l) = shortlinks::find(db, slug).map_err(dberr)? else { return Err(router::error(404, "no link `" + slug + "`")); };
+  Ok(router::json(200, shortlinks::link_json(s, l)))
+}
+
+// DELETE /api/links/:slug: an admin's token only.
+fn delete(db: Db, c: Option<Caller>, slug: Str) -> Result<router::Response, router::Response> {
+  let Some(who) = c else { return Err(router::unauthorized("shortlinks")); };
+  if !who.admin { return Err(router::error(403, "deleting a link needs a token with role `admin`")); }
+  if !shortlinks::remove(db, slug).map_err(dberr)? { return Err(router::error(404, "no link `" + slug + "`")); }
+  Ok(router::no_content())
+}
+
+// The request's access line under its request id and client: warn for a 4xx, error for a 5xx.
+pub fn access(r: router::Request, sv: Served) -> Option<Str> {
+  let l = log::with(log::logger(log::Format::Logfmt, log::Level::Info), [log::str("request_id", router::res_header(sv.res, "x-request-id").unwrap_or("")), log::str("client", sv.client)]);
+  log::request_line(l, r, sv.res)
+}

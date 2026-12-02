@@ -1,0 +1,311 @@
+// The shortener's tests (root: suite.kio): kio test suite.kio --grants tests.grants
+// Settings, the URL and slug rules (with properties), and the API through site::handle over a
+// fresh database, with tokens signed by the test key.
+mod sqlmigrate;
+mod url;
+mod jsonschema;
+mod jwt;
+mod router;
+mod shortlinks;
+mod site;
+
+fn toml(extra: Str) -> Str {
+  "[shortlinks]\nbase_url = \"http://short.example\"\n[auth]\nissuer = \"i\"\naudience = \"a\"\n" + extra
+}
+
+fn settings_err(text: Str) -> Str { shortlinks::settings(text).unwrap_err() }
+
+fn norm(s: Str) -> Result<Str, Str> { shortlinks::normalize(s).map(url::to_str) }
+
+// ---- settings
+
+#[test]
+fn the_shipped_settings_load(conf: Dir) {
+  let st = site::startup(conf).unwrap();
+  let s = st.s;
+  assert_eq(s.base_url, "http://127.0.0.1:8080");
+  assert_eq(s.slug_bytes, 6);
+  assert_eq([s.issuer, s.audience], ["shortlinks", "shortlinks-api"]);
+  assert_eq([s.ttl_s, s.client_burst, s.client_per_s, s.anon_burst, s.anon_per_s], [3600, 60, 10, 10, 1]);
+}
+
+#[test]
+fn bad_settings_name_the_key_and_line() {
+  assert_eq(shortlinks::settings(toml("")).unwrap().origin, "http://short.example");
+  assert_eq(shortlinks::settings("[shortlinks]\nbase_url = \"HTTP://Short.Example:80/\"\n[auth]\nissuer = \"i\"\naudience = \"a\"\n").unwrap().base_url, "http://short.example");
+  assert_eq(settings_err("[shortlinks]\nbase_url = \"short.example\"\n"),
+    "shortlinks.toml: line 2, column 12: `shortlinks.base_url` is not an absolute URL: expected a scheme such as `https:`; a relative reference needs a base: `resolve(base, ref)` (at byte 0)");
+  assert_eq(settings_err("[shortlinks]\nbase_url = \"https://s.example/x\"\n"),
+    "shortlinks.toml: line 2, column 12: `shortlinks.base_url` must be http(s)://host[:port] with no path, query or fragment");
+  assert_eq(settings_err(toml("[limits]\nanon_burst = 0\n")), "shortlinks.toml: line 7, column 14: `limits.anon_burst` must be 1 to 100000");
+  assert_eq(settings_err(toml("[limits]\nanon_per_s = \"1\"\n")), "shortlinks.toml: line 7, column 14: `limits.anon_per_s` must be an integer, found a string");
+  assert_eq(settings_err("[shortlinks]\nbase_url = \"http://s.example\"\n"), "shortlinks.toml: line 1, column 1: missing key `auth.issuer`");
+}
+
+// ---- URLs
+
+#[test]
+fn urls_are_normalized() {
+  assert_eq(norm("HTTPS://Example.COM"), Ok("https://example.com/"));
+  assert_eq(norm("http://example.com:80/a?b=1#c"), Ok("http://example.com/a?b=1#c"));
+  assert_eq(norm("https://example.com:443/"), Ok("https://example.com/"));
+  assert_eq(norm("https://example.com:8443/x/../y"), Ok("https://example.com:8443/x/../y"));
+  assert_eq(norm("http://[::1]:8080/"), Ok("http://[::1]:8080/"));
+  assert_eq(norm("https://xn--bcher-kva.example/%7e"), Ok("https://xn--bcher-kva.example/%7e"));
+}
+
+#[test]
+fn urls_are_refused_with_why() {
+  assert_eq(norm("javascript:alert(1)"), Err("`url` scheme `javascript` is refused: only http and https links are shortened"));
+  assert_eq(norm("JavaScript://example.com/%0aalert(1)"), Err("`url` scheme `javascript` is refused: only http and https links are shortened"));
+  assert_eq(norm("data:text/html,hi"), Err("`url` scheme `data` is refused: only http and https links are shortened"));
+  assert_eq(norm("ftp://example.com/f"), Err("`url` scheme `ftp` is refused: only http and https links are shortened"));
+  assert_eq(norm("https://bank.example@evil.example/"), Err("`url` holds user info (`bank.example@`), which hides where the link goes"));
+  assert_eq(norm("http:///path"), Err("`url` has no host"));
+  assert_eq(norm("http:path"), Err("`url` has no host"));
+  assert_eq(norm("/relative"), Err("`url` is not an absolute URL: expected a scheme such as `https:`; a relative reference needs a base: `resolve(base, ref)` (at byte 0)"));
+  assert_eq(norm("https://a b.example/"), Err("`url` is not an absolute URL: a space is not allowed in the host: expected a letter, a digit, one of `-._~!$&'()*+,;=` or `%XX` (at byte 9)"));
+  assert_eq(norm("https://bücher.example/"), Err("`url` is not an absolute URL: a non-ASCII host: IDNA is not supported (write its `xn--` form) (at byte 9)"));
+}
+
+#[test]
+fn links_to_the_shortener_itself_are_refused() {
+  let s = shortlinks::settings(toml("")).unwrap();
+  assert_eq(shortlinks::link_url(s, "http://SHORT.example:80/abc"), Err("`url` points at this shortener (http://short.example); link to the target itself"));
+  assert_eq(shortlinks::link_url(s, "https://short.example/abc"), Ok("https://short.example/abc"));
+}
+
+// Whatever normalizes is http(s) with a host and no user info, and normalizes to itself.
+#[test]
+fn normalize_is_idempotent(s: Str) {
+  match shortlinks::normalize(s) {
+    Ok(u) => {
+      assert(u.scheme == "http" || u.scheme == "https", "scheme");
+      assert(u.user == "" && u.host.unwrap_or("") != "", "host, no user");
+      assert_eq(shortlinks::normalize(url::to_str(u)), Ok(u));
+    }
+    Err(_) => {}
+  }
+}
+
+fn host_of(s: Str) -> Str {
+  let mut out = "";
+  for c in s.to_lowercase().chars() { if "abcdefghijklmnopqrstuvwxyz0123456789-.".contains(c) { out = out + c; } }
+  if out == "" { "h" } else { out }
+}
+
+// Built from parts: the scheme's default port is dropped, any other kept, an empty path is `/`.
+#[test]
+fn built_urls_normalize(https: Bool, host: Str, port: Int, path: Str) {
+  let scheme = if https { "https" } else { "http" };
+  let p = if port < 0 { 0 - (port % 65536) } else { port % 65536 };
+  let h = host_of(host);
+  let seg = url::encode_component(path);
+  let n = norm(scheme + "://" + h + ":" + p.to_str() + (if seg == "" { "" } else { "/" + seg })).unwrap();
+  let default = (https && p == 443) || (!https && p == 80);
+  let want_origin = scheme + "://" + h + (if default { "" } else { ":" + p.to_str() });
+  assert_eq(n, want_origin + "/" + seg);
+  assert_eq(norm(n), Ok(n));
+}
+
+// Every scheme but http and https is refused, whatever follows it.
+#[test]
+fn other_schemes_are_refused(scheme: Str, rest: Str) {
+  let mut sc = "x";
+  for c in scheme.to_lowercase().chars() { if "abcdefghijklmnopqrstuvwxyz".contains(c) { sc = sc + c; } }
+  assume(sc != "http" && sc != "https");
+  assert(norm(sc + "://example.com/" + url::encode_component(rest)).is_err(), "refused");
+  assert(norm(sc + ":" + url::encode_component(rest)).is_err(), "refused without //");
+}
+
+// ---- slugs
+
+#[test]
+fn slugs_are_checked() {
+  for s in ["abc", "A-b_9", "x".repeat(64)] { assert(shortlinks::valid_slug(s), s); }
+  for s in ["", "ab", "x".repeat(65), "api", "a/b", "a.b", "a b", "é-a", "a%20"] { assert(!shortlinks::valid_slug(s), s); }
+  assert_eq(shortlinks::slug_of("000000ffffff".from_hex().unwrap()), "AAAA____");
+}
+
+fn slug_schema() -> jsonschema::Schema {
+  jsonschema::compile("{\"type\":\"string\",\"pattern\":\"^[A-Za-z0-9_-]{3,64}$\"}".parse_json().unwrap()).unwrap()
+}
+
+// valid_slug agrees with conf/link.schema.json's pattern (but for the reserved `api`), on any
+// string and on strings mostly of slug characters.
+#[test]
+fn valid_slug_is_the_schema_pattern(s: Str, n: Int) {
+  let k = if n < 0 { 0 - (n % 70) } else { n % 70 };
+  let mut t = "";
+  for c in s.replace(" ", "-").replace(".", "_").replace("!", "A").chars() { if t.len() < k { t = t + c; } }
+  let schema = slug_schema();
+  for x in [s, t] {
+    let by_schema = jsonschema::is_valid(schema, Json::Str(x)) && x != "api";
+    assert_eq(shortlinks::valid_slug(x), by_schema);
+  }
+}
+
+// A generated slug of 3 to 32 bytes is valid, needs no escaping in a path, and routes to a redirect.
+#[test]
+fn generated_slugs_are_valid(b: Bytes) {
+  let mut r = b;
+  while r.len() < 3 { r.push(7); }
+  let random = r.slice(0, r.len().min(32));
+  let s = shortlinks::slug_of(random);
+  assert(shortlinks::valid_slug(s), s);
+  assert_eq(url::encode_component(s), s);
+  assert_eq(s.len(), (random.len() * 4 + 2) / 3);
+  let m = router::route(site::routes(), router::parse("GET", "/" + s, [], [], "".to_bytes())).unwrap();
+  assert_eq(router::param(m, "slug"), s);
+}
+
+// ---- the API
+
+// What a request reaches, as server.kio grants it.
+struct Env { db: Db, hits: Kv, clock: Clock, key: Hmac, rng: Rng }
+
+fn call(e: Env, st: site::Startup, r: router::Request) -> router::Response { site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, r).res }
+
+fn migrated(db: Db) { assert_eq(sqlmigrate::migrate(db, shortlinks::migrations()).unwrap(), [1]); }
+
+fn req(method: Str, target: Str, body: Str) -> router::Request {
+  router::parse(method, target, ["content-type"], ["application/json"], body.to_bytes())
+}
+
+fn authed(method: Str, target: Str, token: Str) -> router::Request {
+  router::parse(method, target, ["authorization"], ["Bearer " + token], "".to_bytes())
+}
+
+fn token(key: Hmac, clock: Clock, s: shortlinks::Settings, sub: Str, role: Str) -> Str {
+  let c = Json::obj().with("iss", Json::Str(s.issuer)).with("aud", Json::Str(s.audience)).with("sub", Json::Str(sub)).with("role", Json::Str(role));
+  jwt::issue(key, clock, c, 60).unwrap()
+}
+
+fn status_body(r: router::Response) -> Str { r.status.to_str() + " " + r.body.to_str() }
+
+fn err_of(r: router::Response) -> Str { r.status.to_str() + " " + r.body.to_str().parse_json().unwrap().get_str("error").unwrap_or("") }
+
+#[test]
+fn links_are_created_redirected_and_counted(e: Env, conf: Dir) {
+  migrated(e.db);
+  let st = site::startup(conf).unwrap();
+  let made = call(e, st, req("POST", "/api/links", "{\"url\": \"HTTPS://Example.com:443\"}"));
+  assert_eq(made.status, 201);
+  let j = made.body.to_str().parse_json().unwrap();
+  let slug = j.get_str("slug").unwrap();
+  assert_eq(slug.len(), 8);
+  assert_eq(router::res_header(made, "location"), Some("/api/links/" + slug));
+  assert_eq(j.get_str("url"), Some("https://example.com/"));
+  assert_eq(j.get_str("short"), Some("http://127.0.0.1:8080/" + slug));
+  assert_eq([j.get_str("created_by").unwrap(), j.get_str("created").unwrap()], ["-", "2026-01-01T00:00:00.000Z"]);
+  let go = call(e, st, req("GET", "/" + slug, ""));
+  assert_eq(go.status, 301);
+  assert_eq(router::res_header(go, "location"), Some("https://example.com/"));
+  assert_eq(router::res_header(go, "cache-control"), Some("no-store"));
+  let _ = call(e, st, req("GET", "/" + slug, ""));
+  let stats = call(e, st, req("GET", "/api/links/" + slug, "")).body.to_str().parse_json().unwrap();
+  assert_eq([stats.get_int("hits").unwrap()], [2]);
+  assert_eq(stats.get_str("last_hit"), Some("2026-01-01T00:00:00.000Z"));
+  // A chosen slug; taken twice is 409.
+  assert_eq(status_body(call(e, st, req("POST", "/api/links", "{\"url\": \"http://a.example/x?y=1\", \"slug\": \"docs\"}"))).starts_with("201 "), true);
+  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"http://b.example/\", \"slug\": \"docs\"}"))), "409 slug `docs` is taken");
+  assert_eq(router::res_header(call(e, st, req("GET", "/docs", "")), "location"), Some("http://a.example/x?y=1"));
+}
+
+#[test]
+fn bad_creates_are_refused(e: Env, conf: Dir) {
+  migrated(e.db);
+  let st = site::startup(conf).unwrap();
+  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"javascript:alert(1)\"}"))), "400 `url` scheme `javascript` is refused: only http and https links are shortened");
+  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"not a url\"}"))), "400 `url` is not an absolute URL: a space is not allowed in the path: expected a letter, a digit, one of `-._~!$&'()*+,;=:@/` or `%XX` (at byte 3)");
+  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"http://127.0.0.1:8080/abc\"}"))), "400 `url` points at this shortener (http://127.0.0.1:8080); link to the target itself");
+  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"slug\": \"abc\"}"))), "400 (root): missing required property `url`");
+  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"http://a.example/\", \"slug\": \"a/b\"}"))), "400 /slug: \"a/b\" does not match the pattern ^[A-Za-z0-9_-]{3,64}$");
+  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"http://a.example/\", \"slug\": \"api\"}"))), "400 `slug` `api` is reserved");
+  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"http://a.example/\", \"admin\": true}"))), "400 /admin: property `admin` is not allowed (additionalProperties is false)");
+  assert_eq(err_of(call(e, st, req("POST", "/api/links", "[1]"))), "400 (root): expected object, got array");
+  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{"))).starts_with("400 body is not JSON"), true);
+  assert_eq(err_of(call(e, st, req("POST", "/api/links", "{\"url\": \"" + "a".repeat(5000) + "\"}"))), "413 body over 4096 bytes");
+  assert_eq(err_of(call(e, st, req("GET", "/nope", ""))), "404 no link `nope`");
+  assert_eq(err_of(call(e, st, req("GET", "/api", ""))), "404 no link `api`");
+  assert_eq(err_of(call(e, st, req("GET", "/api/links/nope", ""))), "404 no link `nope`");
+  let wrong = call(e, st, req("PUT", "/api/links/x", ""));
+  assert_eq([wrong.status.to_str(), router::res_header(wrong, "allow").unwrap_or("")], ["405", "GET, HEAD, DELETE"]);
+  assert_eq(router::problems(site::routes()), []);
+}
+
+#[test]
+fn only_an_admin_deletes(e: Env, conf: Dir) {
+  migrated(e.db);
+  let st = site::startup(conf).unwrap();
+  let s = st.s;
+  let _ = call(e, st, req("POST", "/api/links", "{\"url\": \"http://a.example/\", \"slug\": \"gone\"}"));
+  let anon = call(e, st, req("DELETE", "/api/links/gone", ""));
+  assert_eq(err_of(anon), "401 a valid bearer token is required");
+  assert_eq(router::res_header(anon, "www-authenticate"), Some("Bearer realm=\"shortlinks\""));
+  assert_eq(err_of(call(e, st, authed("DELETE", "/api/links/gone", token(e.key, e.clock, s, "app", "client")))), "403 deleting a link needs a token with role `admin`");
+  let admin = token(e.key, e.clock, s, "ops", "admin");
+  assert_eq(call(e, st, authed("DELETE", "/api/links/gone", admin)).status, 204);
+  assert_eq(err_of(call(e, st, authed("DELETE", "/api/links/gone", admin))), "404 no link `gone`");
+  assert_eq(err_of(call(e, st, req("GET", "/gone", ""))), "404 no link `gone`");
+}
+
+#[test]
+fn bad_tokens_are_refused(e: Env, conf: Dir) {
+  migrated(e.db);
+  let st = site::startup(conf).unwrap();
+  let s = st.s;
+  let good = token(e.key, e.clock, s, "ops", "admin");
+  let other = token(e.key, e.clock, shortlinks::Settings { audience: "elsewhere", ..s }, "ops", "admin");
+  assert_eq(err_of(call(e, st, authed("GET", "/api/links/x", other))), "401 token refused: claim: `aud` does not include `shortlinks-api`");
+  assert_eq(err_of(call(e, st, authed("GET", "/api/links/x", good + "x"))), "401 token refused: bad signature");
+  assert_eq(err_of(call(e, st, router::parse("GET", "/api/links/x", ["authorization"], ["Basic b3BzOng="], "".to_bytes()))), "401 a valid bearer token is required");
+  let unsigned = jwt::sign(e.key, Json::obj().with("sub", Json::Str("ops")).with("role", Json::Str("admin"))).unwrap();
+  assert_eq(err_of(call(e, st, authed("DELETE", "/api/links/x", unsigned))), "401 token refused: claim: `exp` is required");
+  e.clock.sleep_ms(60000);
+  e.clock.sleep_ms(60000);
+  e.clock.sleep_ms(1000);
+  assert_eq(err_of(call(e, st, authed("GET", "/api/links/x", good))), "401 token refused: token expired");
+}
+
+#[test]
+fn callers_are_rate_limited(e: Env, conf: Dir) {
+  migrated(e.db);
+  let st = site::startup(conf).unwrap();
+  let s = st.s;
+  for i in 0..10 { assert_eq(call(e, st, req("GET", "/api/links/x", "")).status, 404); }
+  let limited = call(e, st, req("GET", "/api/links/x", ""));
+  assert_eq(err_of(limited), "429 too many requests; retry in 1 s");
+  assert_eq(router::res_header(limited, "retry-after"), Some("1"));
+  // Redirects are not limited; a token holder has its own bucket.
+  assert_eq(call(e, st, req("GET", "/x-y", "")).status, 404);
+  let app = token(e.key, e.clock, s, "app", "client");
+  let r = call(e, st, authed("GET", "/api/links/x", app));
+  assert_eq([r.status.to_str(), router::res_header(r, "x-ratelimit-remaining").unwrap_or("")], ["404", "59"]);
+  e.clock.sleep_ms(1000);
+  assert_eq(call(e, st, req("GET", "/api/links/x", "")).status, 404);
+  assert_eq(call(e, st, req("GET", "/api/links/x", "")).status, 429);
+}
+
+#[test]
+fn requests_are_logged_with_their_client(e: Env, conf: Dir) {
+  migrated(e.db);
+  let st = site::startup(conf).unwrap();
+  let r = router::parse("GET", "/api/links/x?token=secret", ["x-request-id", "authorization"], ["t-1", "Bearer " + token(e.key, e.clock, st.s, "app", "client")], "".to_bytes());
+  let sv = site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, r);
+  assert_eq(site::access(r, sv), Some("level=warn msg=request request_id=t-1 client=app method=GET path=/api/links/x status=404"));
+  let r2 = req("GET", "/nope", "");
+  let sv2 = site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, r2);
+  assert_eq(router::res_header(sv2.res, "x-request-id").unwrap_or("").len(), 16);
+  assert_eq(router::res_header(sv2.res, "x-content-type-options"), Some("nosniff"));
+}
+
+#[test]
+fn nothing_is_served_before_migrating(e: Env, conf: Dir) {
+  let st = site::startup(conf).unwrap();
+  let r = site::handle(e.db, st, e.hits, e.clock, e.key, e.rng, req("GET", "/abc", "")).res;
+  assert_eq(err_of(r), "503 the database schema is not this program's; run migrate.kio first");
+  migrated(e.db);
+  assert_eq(sqlmigrate::migrate(e.db, shortlinks::migrations()).unwrap(), []);
+  assert(shortlinks::ready(e.db), "ready");
+}

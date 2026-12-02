@@ -182,6 +182,8 @@ KIO=../kiolang/target/release/kio ./test.sh
 
 [examples/agent-tools](examples/agent-tools) is five tools an AI agent calls over MCP, each a kio program on one vendored library (csv, jsonschema, markdown, diff, cron) with its own grants: a CSV query on a read-only dataset, JSON Schema validation, safe Markdown rendering, a file diff and cron's next runs. `kio mcp --tools tools.json` serves them: each call runs with the grants file the operator gave the tool, and each tool shows its authority to the agent. It needs a kio with `kio mcp --tools` (kiolang H59).
 
+[examples/shortlinks](examples/shortlinks) is a link shortener built from nine kiolang libraries (url, jsonschema, encoding, jwt, ratelimit, log, router, sqlmigrate, config), all vendored: URLs normalized and refused by libs/url (http and https only, no user info), 301 redirects that count hits in SQLite, a JSON API whose deletes need an admin's token, and per-client rate limits. The server holds the key with `:verify` only; token.kio mints the tokens. It needs kio 0.1.18 or later.
+
 ## License
 
 MIT or Apache-2.0, as kiolang.

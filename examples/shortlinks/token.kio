@@ -1,0 +1,14 @@
+// Mints a bearer token for the API: `role` admin (may delete) or client (its own rate limit),
+// signed by the host's key, expiring after the config's `auth.ttl_s`. The server only verifies.
+//   SHORTLINKS_KEY=... kio run token.kio --grants token.grants --value sub=ops --value role=admin
+mod jwt;
+mod shortlinks;
+
+fn main(conf: Dir, key: Hmac, clock: Clock, sub: Value, role: Value) -> Result<Str, Str> {
+  let s = shortlinks::load(conf)?;
+  if sub.get() == "" { return Err("`sub` is empty: name who the token is for"); }
+  if role.get() != "admin" && role.get() != "client" { return Err("`role` must be admin or client, found `" + role.get() + "`"); }
+  let claims = Json::obj().with("iss", Json::Str(s.issuer)).with("aud", Json::Str(s.audience))
+    .with("sub", Json::Str(sub.get())).with("role", Json::Str(role.get()));
+  jwt::issue(key, clock, claims, s.ttl_s).map_err(jwt::err_text)
+}
