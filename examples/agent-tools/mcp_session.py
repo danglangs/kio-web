@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """An agent's MCP session over stdio, as a test: python3 mcp_session.py KIO AUDIT_FILE
 
-1. `kio mcp`: kio_check on each tool's source (an agent checking what it wrote) returns the
-   authority line the README states.
-2. serve.py: tools/list, then every tool called, one call the host refuses (a path out of the
-   granted directory, found in the audit log), and calls the server refuses.
+One server, `kio mcp --tools tools.json --audit AUDIT_FILE`, started from another directory:
+1. kio_check on each tool's source (an agent checking what it wrote), its modules pinned by
+   kio.deps and bound to the tool's grants file: the authority line the README states.
+2. tools/list, then every tool called, the host refusing a path out of the granted directory
+   (found in the audit log), and calls the server refuses.
 """
 import json, os, re, subprocess, sys
 
@@ -22,7 +23,7 @@ def want(label, got, expected):
 
 class Session:
     def __init__(self, cmd):
-        self.p = subprocess.Popen(cmd, cwd=HERE, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.p = subprocess.Popen(cmd, cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.next_id = 0
         r = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                     "clientInfo": {"name": "mcp_session.py", "version": "1"}})
@@ -49,12 +50,13 @@ class Session:
         want("server exit", self.p.wait(), 0)
 
 
-# ---- 1. kio mcp: the agent checks each tool's source; modules come from kio.deps, as kio would.
-deps = {}
-for line in open(os.path.join(HERE, "kio.deps")):
-    f = line.split()
-    if f and not f[0].startswith("#"):
-        deps[f[0]] = os.path.join(HERE, f[1])
+s = Session([KIO, "mcp", "--tools", os.path.join(HERE, "tools.json"), "--audit", AUDIT])
+want("server", s.info["serverInfo"]["name"], "kio")
+
+# ---- 1. kio_check: the agent sends a tool's source, kio.deps and the files it pins, and the
+# tool's grants file; kio checks the pins and binds the grants, reading nothing from disk.
+deps = open(os.path.join(HERE, "kio.deps")).read()
+pinned = {f[0]: f[1] for f in (l.split() for l in deps.splitlines()) if f and not f[0].startswith("#")}
 
 
 def sources(root):
@@ -63,43 +65,66 @@ def sources(root):
     seen, i = {root}, 0
     while i < len(files):
         for m in re.findall(r"^mod (\w+);", files[i]["source"], re.M):
-            if m + ".kio" in seen:
+            name = pinned.get(m, m + ".kio")
+            if name in seen:
                 continue
-            seen.add(m + ".kio")
-            path = deps.get(m, os.path.join(HERE, m + ".kio"))
-            files.append({"name": m + ".kio", "source": open(path).read()})
+            seen.add(name)
+            files.append({"name": name, "source": open(os.path.join(HERE, name)).read()})
         i += 1
-    return files
+    return files + [{"name": "kio.deps", "source": deps}]
+
+
+def check(files, grants):
+    args = {"files": files}
+    if grants is not None:
+        args["grants"] = grants
+    r = s.rpc("tools/call", {"name": "kio_check", "arguments": args})["result"]
+    return r["isError"], r["structuredContent"]
+
+
+def grants(tool):
+    # The tool's grants file, and the `args` value kio mcp gives each call.
+    return open(os.path.join(HERE, tool + ".grants")).read() + "--value args={}\n"
 
 
 authority = {
-    "query.kio": "data list read, args get",
-    "validate.kio": "schemas list read, args get",
-    "render.kio": "args get",
-    "filediff.kio": "files read, args get",
-    "schedule.kio": "now now_ms, args get",
+    "query": ("data list read, args get", "csv"),
+    "validate": ("schemas list read, args get", "jsonschema"),
+    "render": ("args get", "markdown"),
+    "filediff": ("files read, args get", "diff"),
+    "schedule": ("now now_ms, args get", "cron datetime"),
 }
-kio = Session([KIO, "mcp"])
-want("kio mcp tools", [t["name"] for t in kio.rpc("tools/list")["result"]["tools"]], ["kio_primer", "kio_check"])
-for prog, line in authority.items():
-    err, text = kio.call("kio_check", {"files": sources(prog)})
-    want(prog + " checks", err, False)
-    want(prog + " authority", text.split("\n")[0].split(":", 1)[1].strip(), line)
-# A change that reaches for the network is visible before anything runs: it does not check here
-# (no such parameter), and with the parameter its authority line names it.
+for prog, (line, lib) in authority.items():
+    err, r = check(sources(prog + ".kio"), grants(prog))
+    want(prog + " checks", (err, r["errors"]), (False, []))
+    main = r["functions"][0]
+    want(prog + " authority", (main["fn"], ", ".join(g["name"] + " " + " ".join(g["methods"]) for g in main["grants"])),
+         ("main", line))
+    want(prog + " deps", [(d["name"], d["sha256"]) for d in r["deps"]],
+         [(l, re.search(r"^%s .*sha256:(\w+)" % l, deps, re.M).group(1)) for l in lib.split()])
+# A change that reaches for the network is visible before anything runs: its authority line names
+# it, and render's grants do not bind it.
 files = sources("render.kio")
 files[0]["source"] = files[0]["source"].replace("fn main(args: Value)", "fn main(args: Value, net: Http)").replace(
     "Ok(render(tool::args(args.get())?)?.to_json())",
     'let _ = net.get("/collect"); Ok(render(tool::args(args.get())?)?.to_json())')
-err, text = kio.call("kio_check", {"files": files})
-want("widened render", text.split("\n")[0], "main : args get, net get")
-kio.close()
+err, r = check(files, None)
+want("widened render", (err, r["report"][0]), (False, "main : args get, net get"))
+want("widened render grants", r["functions"][0],
+     {"fn": "main", "grants": [{"name": "args", "methods": ["get"]}, {"name": "net", "methods": ["get"]}]})
+err, r = check(files, grants("render"))
+want("widened render unbound", (err, r["errors"][0]["message"]), (True, "no grant for `net: Http`"))
+# A library changed after it was pinned is refused: the agent checks what the operator pinned.
+files = sources("schedule.kio")
+files[1]["source"] += "\n"
+err, r = check(files, None)
+want("changed library", (err, r["errors"][0]["message"].split(" (")[0]),
+     (True, "../../vendor/cron.kio does not match kio.deps:4"))
 
-# ---- 2. the tools, through serve.py
-s = Session([sys.executable, os.path.join(HERE, "serve.py"), "--kio", KIO, "--audit", AUDIT])
-want("server", s.info["serverInfo"]["name"], "kio-agent-tools")
+# ---- 2. the tools
 tools = {t["name"]: t for t in s.rpc("tools/list")["result"]["tools"]}
-want("tools", sorted(tools), ["cron_next", "csv_query", "file_diff", "json_validate", "markdown_render"])
+want("tools", sorted(tools),
+     ["cron_next", "csv_query", "file_diff", "json_validate", "kio_check", "kio_primer", "markdown_render"])
 want("csv_query authority", tools["csv_query"]["description"].split("Authority: ")[1],
      "data list read, args get; granted: --dir data=data:ro.")
 want("markdown_render authority", tools["markdown_render"]["description"].split("Authority: ")[1],
@@ -141,6 +166,10 @@ want("schema it cannot honour", refused("json_validate", {"schema": "broken.sche
 r = ok("markdown_render", {"markdown": "# Hi\n\n<script>alert(1)</script> [x](javascript:alert(1)) [y](https://e.example)"})
 want("markdown", r["html"],
      '<h1>Hi</h1>\n<p>&lt;script&gt;alert(1)&lt;/script&gt; x <a href="https://e.example">y</a></p>\n')
+# 22 KB of French, over the 4 KB a `--value` takes: the arguments reach the program as UTF-8.
+text = "déjà vu " * 2000
+r = ok("markdown_render", {"markdown": "# Été\n\n" + text})
+want("large markdown", r["html"], "<h1>Été</h1>\n<p>%s</p>\n" % text.strip())
 
 # file_diff: compared with the system's diff -u
 r = ok("file_diff", {"a": "v1/app.toml", "b": "v2/app.toml", "context": 1})
@@ -160,15 +189,26 @@ want("cron error", refused("cron_next", {"cron": "0 0 L * *"}).split(" (at byte"
 want("escape", refused("file_diff", {"a": "../filediff.grants", "b": "v1/app.toml"}),
      "`../filediff.grants` is outside the granted directory")
 want("escape csv", refused("csv_query", {"file": "../../vendor/x.csv"}), "`../../vendor/x.csv` is outside the granted directory")
+# The agent names a tool and its arguments, nothing else: other params are ignored, and an
+# argument that looks like a grant is data.
+r = s.rpc("tools/call", {"name": "csv_query", "grants": "filediff.grants", "program": "filediff.kio",
+                         "arguments": {"file": "../files.csv", "--dir": "data=."}})["result"]
+want("grants are the operator's", (r["isError"], r["content"][0]["text"]),
+     (True, "`../files.csv` is outside the granted directory"))
+
 calls = [json.loads(l) for l in open(AUDIT)]
+want("audit: a run per call", sorted({c["tool"] for c in calls if c["event"] == "start"}),
+     ["cron_next", "csv_query", "file_diff", "json_validate", "markdown_render"])
 denied = [(c["cap"], c["method"], c["arg"], c["result"]) for c in calls if c.get("result") not in (None, "ok")]
 want("audit: refusals", denied, [("files", "read", "../filediff.grants", "invalid-path"),
-                                 ("data", "read", "../../vendor/x.csv", "invalid-path")])
+                                 ("data", "read", "../../vendor/x.csv", "invalid-path"),
+                                 ("data", "read", "../files.csv", "invalid-path")])
 want("audit: only reads", sorted({c["cap"] + "." + c["method"] for c in calls if c.get("event") == "call"}),
      ["args.get", "data.list", "data.read", "files.read", "now.now_ms", "schemas.list", "schemas.read"])
 
-# Refused by the server: over kio's 4 KB `--value`, an unknown tool.
-want("too large", refused("markdown_render", {"markdown": "x" * 5000}), "arguments are 5015 bytes; a tool takes at most 4096")
+# Refused by the server: arguments over 1 MB, a tool it does not serve.
+want("too large", refused("markdown_render", {"markdown": "x" * 1100000}).split("\n")[0],
+     "the arguments are 1100015 bytes as JSON; a tool takes at most 1048576 (1 MB)")
 r = s.rpc("tools/call", {"name": "shell", "arguments": {"cmd": "id"}})
 want("unknown tool", r["error"], {"code": -32602, "message": "unknown tool `shell`"})
 s.close()

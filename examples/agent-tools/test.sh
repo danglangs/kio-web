@@ -1,7 +1,7 @@
 #!/bin/bash
 # agent-tools end to end: each tool checks against its grants with the authority the README states,
 # its kio tests pass, a grant it does not take is refused; then an MCP session (mcp_session.py)
-# through `kio mcp` and serve.py calls every tool and is refused where it should be. KIO=path/to/kio.
+# through `kio mcp --tools tools.json` calls every tool and is refused where it should be. KIO=path/to/kio.
 set -euo pipefail
 status=1
 KIO=${KIO:-kio}

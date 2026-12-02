@@ -4,6 +4,8 @@ Where kio, `kio mcp` or a library got in the way while building examples/agent-t
 
 ## `kio mcp` and running tools
 
+Fixed by kiolang H59 (this branch): `kio mcp --tools tools.json` serves the tools (1; 5: compiled once per tool, 4-12 ms a call), a call's arguments reach the program as a `Value` of up to 1 MB of UTF-8 JSON (2), and `kio_check` takes kio.deps with the files it pins and a grants file's text, and returns the report as `structuredContent` (3, 4, 6). serve.py is gone; the rows record what it took before.
+
 | # | Area | Friction | Where it bit (minimal repro) | Suggested fix | Severity |
 |---|---|---|---|---|---|
 | 1 | `kio mcp` | `kio mcp` cannot serve a kio program as a tool: it has `kio_primer` and `kio_check` only, by design ("There is no run tool: grants are the operator's decision"). So the task's "tools an agent calls through `kio mcp`" is not possible; the operator writes an MCP server of their own that shells out to `kio run` per call. Here that is serve.py, 118 lines of Python: JSON-RPC framing, tool listing, binding grants at startup, mapping `--json` output to MCP results, the argument size check. Every operator who wants kio tools writes it again, and the trust story (authority in the description, audit log, refusing a tool that does not bind) lives in their Python, not in kio. | `printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' \| kio mcp` lists 2 tools; serve.py | an operator-side flag that keeps grants the operator's decision: `kio mcp --tools tools.json` (or `--tool name=prog.kio --grants prog.grants`), each tool's grants fixed by the operator, the agent's arguments as a `Value`, the authority line in the description, `--audit` shared, the `--json` outcome as the MCP result (an `Err` as `isError`) | high |

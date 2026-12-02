@@ -3,6 +3,7 @@
     "name": "csv_query",
     "program": "query.kio",
     "grants": "query.grants",
+    "args": "args",
     "description": "Rows of a CSV dataset that match every filter. Without `file`, lists the datasets.",
     "inputSchema": {
       "type": "object",
@@ -21,6 +22,7 @@
     "name": "json_validate",
     "program": "validate.kio",
     "grants": "validate.grants",
+    "args": "args",
     "description": "Validate a JSON document against one of the operator's JSON Schemas; every failure with its JSON pointer. Without `schema`, lists the schemas.",
     "inputSchema": {
       "type": "object",
@@ -34,6 +36,7 @@
     "name": "markdown_render",
     "program": "render.kio",
     "grants": "render.grants",
+    "args": "args",
     "description": "Render Markdown (CommonMark subset) to HTML safe to embed: raw HTML is shown as text, only http, https and mailto links.",
     "inputSchema": {
       "type": "object",
@@ -45,6 +48,7 @@
     "name": "file_diff",
     "program": "filediff.kio",
     "grants": "filediff.grants",
+    "args": "args",
     "description": "Unified diff (as diff -u) of two text files in the shared files directory.",
     "inputSchema": {
       "type": "object",
@@ -61,6 +65,7 @@
     "name": "cron_next",
     "program": "schedule.kio",
     "grants": "schedule.grants",
+    "args": "args",
     "description": "The next fire times (UTC) of a 5-field cron expression, from now or from `after`.",
     "inputSchema": {
       "type": "object",
