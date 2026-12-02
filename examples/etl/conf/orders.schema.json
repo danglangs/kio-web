@@ -1,0 +1,14 @@
+{
+  "title": "orders.csv, one row",
+  "type": "object",
+  "required": ["id", "customer_id", "cents", "currency", "placed_at", "status"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "integer", "minimum": 1},
+    "customer_id": {"type": "integer", "minimum": 1},
+    "cents": {"type": "integer", "minimum": 0, "maximum": 100000000},
+    "currency": {"enum": ["EUR", "GBP", "USD"]},
+    "placed_at": {"type": "string"},
+    "status": {"enum": ["placed", "paid", "shipped", "cancelled"]}
+  }
+}

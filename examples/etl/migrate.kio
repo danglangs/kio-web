@@ -1,0 +1,16 @@
+// Applies the import's schema (etl::migrations); the only program that creates tables.
+//   kio run migrate.kio --db db=etl.db
+mod config;
+mod csv;
+mod datetime;
+mod diff;
+mod jsonschema;
+mod log;
+mod sqlmigrate;
+mod etl;
+
+fn main(db: Db) -> Result<Str, Str> {
+  let done = sqlmigrate::migrate(db, etl::migrations()).map_err(sqlmigrate::err_to_str)?;
+  if done.len() == 0 { return Ok("up to date"); }
+  Ok("applied " + done.map(|v| v.to_str()).join(", "))
+}

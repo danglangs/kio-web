@@ -1,0 +1,10 @@
+# kiolang libs/, vendored unchanged (../../vendor/README.md). One file serves every program here;
+# a name a program does not declare is ignored.
+config      ../../vendor/config.kio  sha256:97c8fed1f4b69a3dfe5cc9cf35745870894725c6b6db0ddba456fbccf63e0387
+csv         ../../vendor/csv.kio  sha256:7692de2bead65a31ffada093187e009ddef0bf17ec2449deb4e909dfbef414dc
+datetime    ../../vendor/datetime.kio  sha256:7c67c50ad3e2862f9aaf5e8b37e02aa87f1ca77b80795a2fd6a123ee1f8ebb1b
+diff        ../../vendor/diff.kio  sha256:adf3d0a67136714999e56c7f8872b618bc2ad2280388e432e55d8613fb4f21b1
+jsonschema  ../../vendor/jsonschema.kio  sha256:efa7c97b3f8698880842156118f3b2ddf2f76a92b8cc454c80ffccb7e6ced046
+log         ../../vendor/log.kio  sha256:7857e7cd8e367b36e1a18a8ab3321a51883e2bb54c569f0e72e73b15167606e0
+sqlmigrate  ../../vendor/sqlmigrate.kio  sha256:af93bf7e43fc2e4627accd6caaaaaccc1144bb58c263989a3cd0d3613aac8b03
+template    ../../vendor/template.kio  sha256:05960d316a57584c871394cc7971bda9768582b34d83bf00c5c9d83cc2f36190

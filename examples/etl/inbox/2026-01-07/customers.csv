@@ -1,0 +1,7 @@
+id,name,email,country,signup_date,vip
+1,Ada Lovelace,ada@example.com,GB,2025-03-14,true
+2,"Hopper, Grace",grace.hopper@example.com,US,02/11/2025,true
+3,Émile Borel,emile@example.fr,FR,2025-07-01,
+5,Lise Meitner,lise@example.de,DE,07/11/2025,true
+6,Alan Turing,alan@example.co.uk,GB,05/01/2026,false
+8,<script>alert(1)</script>,x@example.com,NL,2026-01-06,false

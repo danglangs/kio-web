@@ -1,0 +1,219 @@
+// One night's import: each source's export read from the inbox, its valid rows replacing its
+// table in one transaction with the night's snapshot, rejects and run record; the changes against
+// the last earlier snapshot rendered as the night's report (libs/template); a log line per step
+// (libs/log). The night is the Clock's UTC date, so `--clock now=fixed:..` replays one.
+
+pub struct Outcome {
+  name: Str,
+  file: Str,
+  ok: Bool,
+  reason: Str,
+  read: Int,
+  loaded: Int,
+  rejects: List<etl::Reject>,
+  prev_day: Str,          // "" when this is the source's first import
+  changes: etl::Changes,
+  diff: Str,
+  diff_note: Str,
+}
+
+pub struct Stmts { sqls: List<Str>, params: List<List<SqlValue>> }
+
+fn text(v: SqlValue) -> Str { v.as_str().unwrap_or("") }
+
+// The source's table must have every column its schema names. The table with its columns in the
+// table's order (a schema's `properties` reach kio as a `Map`, in key order), the key first.
+pub fn check_columns(db: Db, s: etl::Settings, t: etl::Table) -> Result<etl::Table, Str> {
+  let rows = db.query("SELECT name FROM pragma_table_info(?)", [SqlValue::Text(t.src.table)]).map_err(|e| e.to_str())?;
+  let have = rows.map(|r| text(r[0]));
+  let at = |msg: Str| "etl.toml: " + config::err_text(config::err_at(s.doc, t.src.at + ".table", msg));
+  if have.len() == 0 { return Err(at("table `" + t.src.table + "` does not exist; add it to etl::migrations")); }
+  for c in t.cols {
+    if !have.contains(c.name) { return Err(at("table `" + t.src.table + "` has no column `" + c.name + "` (" + t.src.schema_file + ")")); }
+  }
+  let mut cols = [t.cols[0]];
+  for h in have {
+    for c in t.cols { if c.name == h && c.name != t.src.key { cols.push(c); } }
+  }
+  Ok(etl::Table { cols: cols, ..t })
+}
+
+// Each statement with its parameters; at most 4,096 parameters a statement, so rows go in chunks.
+fn inserts(t: etl::Table, rows: List<Json>) -> Stmts {
+  let names = t.cols.map(|c| c.name);
+  let per = (4096 / names.len()).max(1);
+  let one = "(" + names.map(|_| "?").join(", ") + ")";
+  let mut out = Stmts { sqls: [], params: [] };
+  let mut i = 0;
+  while i < rows.len() {
+    let chunk = rows.slice(i, (i + per).min(rows.len()));
+    let mut ps: List<SqlValue> = [];
+    for r in chunk { for n in names { ps.push(etl::sql(r.get(n))); } }
+    out.sqls.push("INSERT INTO " + t.src.table + " (" + names.join(", ") + ") VALUES " + chunk.map(|_| one).join(", "));
+    out.params.push(ps);
+    i += per;
+  }
+  out
+}
+
+// What one source's transaction holds: when `snap` is given, the table replaced by `rows` and the
+// snapshot kept; always the night's rejects and run record, replacing a rerun's.
+pub fn statements(t: etl::Table, day: Str, o: Outcome, rows: List<Json>, snap: Option<Str>) -> Stmts {
+  let src = SqlValue::Text(t.src.name);
+  let d = SqlValue::Text(day);
+  let mut s = Stmts { sqls: [], params: [] };
+  if let Some(body) = snap {
+    s.sqls.push("DELETE FROM " + t.src.table);
+    s.params.push([]);
+    let ins = inserts(t, rows);
+    for i in 0..ins.sqls.len() { s.sqls.push(ins.sqls[i]); s.params.push(ins.params[i]); }
+    s.sqls.push("INSERT OR REPLACE INTO snapshots (source, day, body) VALUES (?, ?, ?)");
+    s.params.push([src, d, SqlValue::Text(body)]);
+  }
+  s.sqls.push("DELETE FROM rejects WHERE source = ? AND day = ?");
+  s.params.push([src, d]);
+  for r in o.rejects {
+    s.sqls.push("INSERT INTO rejects (source, day, line, errors) VALUES (?, ?, ?, ?)");
+    s.params.push([src, d, SqlValue::Int(r.line), SqlValue::Text(r.errors.join("; "))]);
+  }
+  s.sqls.push("INSERT OR REPLACE INTO runs (source, day, status, read, loaded, rejected, added, removed, changed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  s.params.push([src, d, SqlValue::Text(if o.ok { "loaded" } else { "refused: " + o.reason }),
+    SqlValue::Int(o.read), SqlValue::Int(o.loaded), SqlValue::Int(o.rejects.len()),
+    SqlValue::Int(o.changes.added), SqlValue::Int(o.changes.removed), SqlValue::Int(o.changes.changed)]);
+  s
+}
+
+fn none() -> etl::Changes { etl::Changes { added: 0, removed: 0, changed: 0 } }
+
+fn refused(t: etl::Table, file: Str, why: Str, read: Int, rejects: List<etl::Reject>) -> Outcome {
+  Outcome { name: t.src.name, file: file, ok: false, reason: why, read: read, loaded: 0, rejects: rejects,
+            prev_day: "", changes: none(), diff: "", diff_note: "" }
+}
+
+// What a source's night comes to: the outcome, and the rows and snapshot to load when it loads.
+pub struct Plan { o: Outcome, rows: List<Json>, snap: Option<Str> }
+
+fn refuse(o: Outcome) -> Result<Plan, Str> { Ok(Plan { o: o, rows: [], snap: None }) }
+
+// Read, parse and decide; the diff against the last earlier snapshot. `Err` only for the database.
+pub fn plan(inbox: Dir, db: Db, s: etl::Settings, t: etl::Table, day: Str) -> Result<Plan, Str> {
+  let file = t.src.file.replace("{day}", day);
+  let name = SqlValue::Text(t.src.name);
+  let newest = db.query("SELECT max(day) FROM snapshots WHERE source = ?", [name]).map_err(|e| e.to_str())?;
+  let last = text(newest[0][0]);
+  if last > day {
+    return refuse(refused(t, file, "the last import was " + last + "; an earlier night cannot replace the table", 0, []));
+  }
+  let csv_text = match etl::read_text(inbox, file) { Ok(x) => x, Err(e) => return refuse(refused(t, file, e, 0, [])) };
+  let p = match etl::parse(t, s.slash, csv_text) { Ok(x) => x, Err(e) => return refuse(refused(t, file, file + ": " + e, 0, [])) };
+  if let Some(why) = etl::refusal(t, p) { return refuse(refused(t, file, why, p.read, p.rejects)); }
+  let prev = db.query("SELECT day, body FROM snapshots WHERE source = ? AND day < ? ORDER BY day DESC LIMIT 1",
+                      [name, SqlValue::Text(day)]).map_err(|e| e.to_str())?;
+  let prev_day = if prev.len() == 0 { "" } else { text(prev[0][0]) };
+  let before = if prev.len() == 0 { "" } else { text(prev[0][1]) };
+  let snap = etl::snapshot(t, p.rows);
+  let opts = diff::Opts { context: s.context, max_edits: s.max_edits,
+                          from: t.src.name + "@" + (if prev_day == "" { "none" } else { prev_day }), to: t.src.name + "@" + day };
+  let ch = etl::changes(before, snap);
+  let mut o = Outcome { name: t.src.name, file: file, ok: true, reason: "", read: p.read, loaded: p.rows.len(), rejects: p.rejects,
+                        prev_day: prev_day, changes: ch, diff: "", diff_note: "" };
+  // Rows are in key order, so a changed row is a line deleted and one added. Past the cap, diff::unified
+  // would pay for diff_max_lines rounds of Myers before refusing: give the counts alone.
+  let edits = ch.added + ch.removed + 2 * ch.changed;
+  if edits > s.max_edits {
+    o.diff_note = edits.to_str() + " lines differ, over diff_max_lines " + s.max_edits.to_str() + ": counts only";
+  } else {
+    match diff::unified(before, snap, opts) {
+      Ok(u) => if u == "" { o.diff_note = "no changes"; } else { o.diff = u; },
+      Err(e) => o.diff_note = e.msg,
+    }
+  }
+  Ok(Plan { o: o, rows: p.rows, snap: Some(snap) })
+}
+
+// Plan, then one transaction: the table, snapshot, rejects and run record, or (refused) only the
+// rejects and run record.
+pub fn import(inbox: Dir, db: Db, s: etl::Settings, t: etl::Table, day: Str) -> Result<Outcome, Str> {
+  let p = plan(inbox, db, s, t, day)?;
+  let st = statements(t, day, p.o, p.rows, p.snap);
+  db.transaction(st.sqls, st.params).map_err(|e| t.src.name + ": " + e.to_str())?;
+  Ok(p.o)
+}
+
+// ---- the report and the log
+
+pub fn report_data(s: etl::Settings, day: Str, at: Int, os: List<Outcome>) -> Json {
+  let mut srcs: List<Json> = [];
+  for o in os {
+    let rejects = o.rejects.map(|r| Json::obj().with("line", Json::Num(r.line)).with("errors", Json::Str(r.errors.join("; "))));
+    srcs.push(Json::obj()
+      .with("name", Json::Str(o.name)).with("file", Json::Str(o.file))
+      .with("ok", Json::Bool(o.ok)).with("reason", Json::Str(o.reason))
+      .with("read", Json::Num(o.read)).with("loaded", Json::Num(o.loaded)).with("rejected", Json::Num(o.rejects.len()))
+      .with("rejects", Json::Arr(rejects)).with("has_rejects", Json::Bool(o.rejects.len() > 0))
+      .with("first", Json::Bool(o.ok && o.prev_day == "")).with("prev_day", Json::Str(o.prev_day))
+      .with("added", Json::Num(o.changes.added)).with("removed", Json::Num(o.changes.removed)).with("changed", Json::Num(o.changes.changed))
+      .with("diff", Json::Str(o.diff)).with("diff_note", Json::Str(o.diff_note)));
+  }
+  Json::obj().with("job", Json::Str(s.job)).with("day", Json::Str(day)).with("generated", Json::Str(datetime::format_secs(at)))
+    .with("ok", Json::Bool(os.all(|o| o.ok))).with("sources", Json::Arr(srcs))
+}
+
+// One line of the summary `main` returns.
+pub fn summary(o: Outcome) -> Str {
+  if !o.ok { return o.name + " refused: " + o.reason; }
+  o.name + " " + o.loaded.to_str() + " loaded, " + o.rejects.len().to_str() + " rejected ("
+    + (if o.prev_day == "" { "first import" } else {
+         "+" + o.changes.added.to_str() + " -" + o.changes.removed.to_str() + " ~" + o.changes.changed.to_str() + " since " + o.prev_day })
+    + ")"
+}
+
+// A log line; a log that is full does not stop the import.
+fn say(out: Log, l: log::Logger, level: log::Level, msg: Str, fields: List<log::Field>) {
+  let _ = log::write(out, l, level, msg, fields);
+}
+
+fn logged(out: Log, l: log::Logger, o: Outcome) {
+  let src = log::str("source", o.name);
+  for r in o.rejects {
+    say(out, l, log::Level::Warn, "row rejected", [src, log::int("line", r.line), log::str("errors", r.errors.join("; "))]);
+  }
+  if o.ok {
+    say(out, l, log::Level::Info, "loaded", [src, log::int("read", o.read), log::int("loaded", o.loaded), log::int("rejected", o.rejects.len()),
+      log::int("added", o.changes.added), log::int("removed", o.changes.removed), log::int("changed", o.changes.changed)]);
+  } else {
+    say(out, l, log::Level::Error, "refused", [src, log::str("reason", o.reason), log::int("rejected", o.rejects.len())]);
+  }
+}
+
+// The whole night. `Ok` when every source loaded, `Err` (the same summary) when any was refused;
+// either way the report is written. A setting, schema, template or database problem stops it
+// before any source is touched.
+pub fn run(conf: Dir, inbox: Dir, db: Db, reports: Dir, now: Clock, out: Log) -> Result<Str, Str> {
+  let s = etl::load(conf)?;
+  let tpl = template::parse(etl::read_text(conf, s.report)?).map_err(|e| s.report + ":" + template::err_to_str(e))?;
+  if !sqlmigrate::is_current(db, etl::migrations()).map_err(|e| e.to_str())? {
+    return Err("the database schema is not this job's; run migrate.kio first");
+  }
+  let mut tables: List<etl::Table> = [];
+  for src in s.sources {
+    tables.push(check_columns(db, s, etl::load_schema(conf, s, src)?)?);
+  }
+  let at = now.now_ms();
+  let day = datetime::format_date(datetime::date_of(at));
+  let l = log::with(log::logger(s.format, s.level), [log::str("job", s.job), log::str("day", day)]);
+  say(out, l, log::Level::Info, "start", [log::int("sources", tables.len())]);
+  let mut os: List<Outcome> = [];
+  for t in tables {
+    let o = import(inbox, db, s, t, day)?;
+    logged(out, l, o);
+    os.push(o);
+  }
+  let name = day + ".html";
+  let html = template::render(tpl, report_data(s, day, at, os)).map_err(|e| s.report + ":" + template::err_to_str(e))?;
+  reports.write(name, html.to_bytes()).map_err(|e| "reports/" + name + ": " + e.to_str())?;
+  let ok = os.all(|o| o.ok);
+  say(out, l, if ok { log::Level::Info } else { log::Level::Error }, "done", [log::str("report", name), log::bool("ok", ok)]);
+  let text = day + ": " + os.map(summary).join("; ") + "; report " + name;
+  if ok { Ok(text) } else { Err(text) }
+}

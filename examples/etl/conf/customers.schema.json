@@ -1,0 +1,14 @@
+{
+  "title": "customers.csv, one row",
+  "type": "object",
+  "required": ["id", "name", "email", "country", "signup_date"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "integer", "minimum": 1},
+    "name": {"type": "string", "minLength": 1, "maxLength": 80},
+    "email": {"type": "string", "minLength": 3, "maxLength": 254},
+    "country": {"enum": ["DE", "FR", "GB", "NL", "US"]},
+    "signup_date": {"type": "string"},
+    "vip": {"type": "boolean"}
+  }
+}

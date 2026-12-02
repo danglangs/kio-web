@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{{job}} {{day}}</title>
+<style>
+body { font: 15px/1.45 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; color: #1c1c1c; }
+.refused { color: #a11; } .loaded { color: #175; }
+pre { background: #f4f4f2; padding: .75rem; overflow-x: auto; font-size: 13px; }
+table { border-collapse: collapse; } td, th { border-bottom: 1px solid #ddd; padding: .25rem .6rem; text-align: left; vertical-align: top; }
+</style>
+</head>
+<body>
+<h1>{{job}}: {{day}}</h1>
+<p>Generated {{generated}}. {{#ok}}Every source loaded.{{/ok}}{{^ok}}<strong class="refused">Some sources were refused; their tables are as they were.</strong>{{/ok}}</p>
+{{#sources}}
+<section>
+<h2>{{name}} <small>{{file}}</small></h2>
+{{#ok}}<p class="loaded">Loaded {{loaded}} of {{read}} rows, {{rejected}} rejected.</p>{{/ok}}
+{{^ok}}<p class="refused">Refused: {{reason}}. The table is unchanged.</p>{{/ok}}
+{{#first}}<p>First import: every row is new.</p>{{/first}}
+{{#prev_day}}<p>Since {{.}}: {{added}} added, {{removed}} removed, {{changed}} changed.</p>{{/prev_day}}
+{{#diff_note}}<p>{{.}}</p>{{/diff_note}}
+{{#diff}}<pre>{{.}}</pre>{{/diff}}
+{{#has_rejects}}<h3>Rejected rows</h3>
+<table><tr><th>Line</th><th>Why</th></tr>
+{{#rejects}}<tr><td>{{line}}</td><td>{{errors}}</td></tr>
+{{/rejects}}</table>{{/has_rejects}}
+</section>
+{{/sources}}
+</body>
+</html>

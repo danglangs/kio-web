@@ -178,6 +178,8 @@ KIO=../kiolang/target/release/kio ./test.sh
 
 [examples/monitor](examples/monitor) is an uptime monitor built from twelve kiolang libraries (config, cron, httpjson, retry, sqlmigrate, jobqueue, jwt, template, markdown, router, ratelimit, log), all vendored: a checker on cron schedules, signed webhook alerts through a queue, and a read-only status page and JSON API, each a program with its own authority report; it needs kio 0.1.14 or later.
 
+[examples/etl](examples/etl) is a nightly CSV import built from eight kiolang libraries (csv, jsonschema, datetime, sqlmigrate, diff, template, config, log), all vendored: rows validated against a JSON Schema with dates normalised, each table replaced in one transaction or the source refused, and a report of what changed since the last night; a fixed `--clock` replays a night byte for byte.
+
 ## License
 
 MIT or Apache-2.0, as kiolang.

@@ -1,0 +1,9 @@
+# import.kio, run nightly: kio run import.kio --grants import.grants
+# Reads the settings and the night's exports, loads the database, writes the night's report.
+# Replay a night: add --clock now=fixed:2026-01-06T02:00:00Z on the command line instead of the line below.
+--dir conf=conf:ro
+--dir inbox=inbox:ro
+--db db=etl.db
+--dir reports=reports
+--clock now
+--log out=etl.log

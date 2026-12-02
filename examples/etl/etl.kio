@@ -1,0 +1,381 @@
+// The import's settings, schema and pure steps: settings from etl.toml (libs/config), each source's
+// columns from its JSON Schema (libs/jsonschema), a CSV export (libs/csv) to typed, date-normalised
+// (libs/datetime), validated rows, the canonical snapshot text and its changes against another
+// (libs/diff). Only `read_text`, `load` and `load_schema` take a capability (a `Dir` to read).
+
+// A column's kind: the schema's `type`, or `date`/`timestamp` when the source lists it.
+pub struct Col { name: Str, kind: Str }
+
+pub struct Source {
+  name: Str,
+  file: Str,              // in the inbox; `{day}` is the night's date
+  table: Str,
+  schema_file: Str,       // in conf
+  key: Str,
+  dates: List<Str>,
+  timestamps: List<Str>,
+  assume_offset: Option<Str>,
+  max_reject_pct: Int,
+  at: Str,                // the config path, `sources.1`, for errors at its line
+}
+
+pub struct Settings {
+  job: Str,
+  report: Str,            // the template, in conf
+  format: log::Format,
+  level: log::Level,
+  slash: Str,             // how `a/b/c` dates read: dmy, mdy or ymd
+  context: Int,
+  max_edits: Int,
+  sources: List<Source>,
+  doc: config::Doc,
+}
+
+// A source with its compiled schema and its columns, the key first.
+pub struct Table { src: Source, schema: jsonschema::Schema, cols: List<Col> }
+
+pub struct Reject { line: Int, errors: List<Str> }
+
+// A parsed export: the rows that passed, sorted by key, and those that did not.
+pub struct Parsed { read: Int, rows: List<Json>, rejects: List<Reject> }
+
+pub struct Changes { added: Int, removed: Int, changed: Int }
+
+pub fn migrations() -> List<sqlmigrate::Migration> {
+  [
+    sqlmigrate::Migration { version: 1, name: "tables", sql: [
+      "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, country TEXT NOT NULL, signup_date TEXT NOT NULL, vip INTEGER)",
+      "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, cents INTEGER NOT NULL, currency TEXT NOT NULL, placed_at TEXT NOT NULL, status TEXT NOT NULL)",
+    ] },
+    sqlmigrate::Migration { version: 2, name: "bookkeeping", sql: [
+      "CREATE TABLE snapshots (source TEXT NOT NULL, day TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (source, day))",
+      "CREATE TABLE rejects (source TEXT NOT NULL, day TEXT NOT NULL, line INTEGER NOT NULL, errors TEXT NOT NULL, PRIMARY KEY (source, day, line))",
+      "CREATE TABLE runs (source TEXT NOT NULL, day TEXT NOT NULL, status TEXT NOT NULL, read INTEGER NOT NULL, loaded INTEGER NOT NULL, rejected INTEGER NOT NULL, added INTEGER NOT NULL, removed INTEGER NOT NULL, changed INTEGER NOT NULL, PRIMARY KEY (source, day))",
+    ] },
+  ]
+}
+
+// ---- settings
+
+fn is_ident(s: Str) -> Bool {
+  let b = s.to_bytes();
+  if b.len() == 0 || b.len() > 64 { return false; }
+  for i in 0..b.len() {
+    let c = b[i];
+    let ok = c == 95 || (c >= 97 && c <= 122) || (i > 0 && c >= 48 && c <= 57);
+    if !ok { return false; }
+  }
+  true
+}
+
+fn strs(d: config::Doc, path: Str) -> Result<List<Str>, config::ConfigErr> {
+  let Some(v) = config::get(d.json, path) else { return Ok([]); };
+  let Some(items) = v.as_list() else { return Err(config::err_at(d, path, "`" + path + "` must be an array of strings")); };
+  let mut out: List<Str> = [];
+  for i in 0..items.len() {
+    let Some(s) = items[i].as_str() else {
+      return Err(config::err_at(d, path + "." + i.to_str(), "`" + path + "." + i.to_str() + "` must be a string"));
+    };
+    out.push(s);
+  }
+  Ok(out)
+}
+
+fn source(d: config::Doc, i: Int, names: List<Str>) -> Result<Source, config::ConfigErr> {
+  let p = "sources." + i.to_str();
+  let name = config::doc_str(d, p + ".name")?;
+  if !is_ident(name) { return Err(config::err_at(d, p + ".name", "`" + name + "` is not a name: lowercase letters, digits and `_`")); }
+  if names.contains(name) { return Err(config::err_at(d, p + ".name", "source `" + name + "` is listed twice")); }
+  let table = config::doc_str_opt(d, p + ".table")?.unwrap_or(name);
+  if !is_ident(table) { return Err(config::err_at(d, p + ".table", "`" + table + "` is not a table name: lowercase letters, digits and `_`")); }
+  let file = config::doc_str_opt(d, p + ".file")?.unwrap_or("{day}/" + name + ".csv");
+  let pct = config::doc_int_opt(d, p + ".max_reject_pct")?.unwrap_or(10);
+  if pct < 0 || pct > 100 { return Err(config::err_at(d, p + ".max_reject_pct", "`max_reject_pct` must be 0 to 100")); }
+  let offset = config::doc_str_opt(d, p + ".assume_offset")?;
+  if let Some(o) = offset {
+    if datetime::parse("2026-01-01T00:00:00" + o).is_err() {
+      return Err(config::err_at(d, p + ".assume_offset", "`" + o + "` is not an offset such as `+01:00` or `Z`"));
+    }
+  }
+  Ok(Source {
+    name: name, file: file, table: table,
+    schema_file: config::doc_str_opt(d, p + ".schema")?.unwrap_or(name + ".schema.json"),
+    key: config::doc_str(d, p + ".key")?,
+    dates: strs(d, p + ".dates")?, timestamps: strs(d, p + ".timestamps")?,
+    assume_offset: offset, max_reject_pct: pct, at: p,
+  })
+}
+
+fn read_settings(text: Str) -> Result<Settings, config::ConfigErr> {
+  let d = config::parse_doc(text)?;
+  let job = config::doc_str(d, "job.name")?;
+  let fmt = config::doc_str_opt(d, "job.log_format")?.unwrap_or("logfmt");
+  let Some(format) = log::parse_format(fmt) else { return Err(config::err_at(d, "job.log_format", "`" + fmt + "` is not `json` or `logfmt`")); };
+  let lvl = config::doc_str_opt(d, "job.log_level")?.unwrap_or("info");
+  let Some(level) = log::parse_level(lvl) else { return Err(config::err_at(d, "job.log_level", "`" + lvl + "` is not debug, info, warn or error")); };
+  let slash = config::doc_str_opt(d, "job.slash_dates")?.unwrap_or("dmy");
+  if slash != "dmy" && slash != "mdy" && slash != "ymd" { return Err(config::err_at(d, "job.slash_dates", "`slash_dates` must be dmy, mdy or ymd")); }
+  let context = config::doc_int_opt(d, "job.diff_context")?.unwrap_or(1);
+  if context < 0 || context > 20 { return Err(config::err_at(d, "job.diff_context", "`diff_context` must be 0 to 20")); }
+  let max_edits = config::doc_int_opt(d, "job.diff_max_lines")?.unwrap_or(1000);
+  if max_edits < 1 || max_edits > diff::MAX_EDITS { return Err(config::err_at(d, "job.diff_max_lines", "`diff_max_lines` must be 1 to " + diff::MAX_EDITS.to_str())); }
+  let n = match config::get(d.json, "sources") { Some(Json::Arr(xs)) => xs.len(), _ => 0 };
+  if n == 0 { return Err(config::err_at(d, "sources", "no `[[sources]]`: list each CSV export to import")); }
+  let mut sources: List<Source> = [];
+  for i in 0..n { sources.push(source(d, i, sources.map(|s| s.name))?); }
+  Ok(Settings {
+    job: job,
+    report: config::doc_str_opt(d, "job.report")?.unwrap_or("report.html"),
+    format: format, level: level, slash: slash, context: context, max_edits: max_edits,
+    sources: sources, doc: d,
+  })
+}
+
+pub fn settings(text: Str) -> Result<Settings, Str> {
+  read_settings(text).map_err(|e| "etl.toml: " + config::err_text(e))
+}
+
+pub fn read_text(d: Dir, name: Str) -> Result<Str, Str> {
+  let b = d.read(name).map_err(|e| name + ": " + e.to_str())?;
+  b.try_to_str().ok_or(name + ": not UTF-8")
+}
+
+pub fn load(conf: Dir) -> Result<Settings, Str> { settings(read_text(conf, "etl.toml")?) }
+
+// ---- each source's columns, from its schema
+
+fn kind_of(prop: Json) -> Str {
+  match prop.get("type") {
+    Some(Json::Str(t)) => t,
+    Some(Json::Arr(ts)) => {
+      for t in ts { if let Some(s) = t.as_str() { if s != "null" { return s; } } }
+      "string"
+    }
+    _ => "string",
+  }
+}
+
+pub fn table(s: Settings, src: Source, schema_text: Str) -> Result<Table, Str> {
+  let here = src.schema_file + ": ";
+  let j = schema_text.parse_json().map_err(|e| here + e)?;
+  let schema = jsonschema::compile(j).map_err(|es| here + jsonschema::schema_errors_text(es))?;
+  let Some(props) = j.get("properties").and_then(|p| p.as_map()) else {
+    return Err(here + "needs `properties`: one per CSV column");
+  };
+  let required = j.get_list("required").unwrap_or([]).map(|r| r.as_str().unwrap_or(""));
+  let bad = |path: Str, msg: Str| "etl.toml: " + config::err_text(config::err_at(s.doc, src.at + "." + path, msg));
+  if props.get(src.key).is_none() || !required.contains(src.key) {
+    return Err(bad("key", "key `" + src.key + "` must be a required property of " + src.schema_file));
+  }
+  let mut names = [src.key];
+  for name in props.keys() { if name != src.key { names.push(name); } }
+  let mut out: List<Col> = [];
+  for name in names {
+    if !is_ident(name) { return Err(here + "property `" + name + "` is not a column name: lowercase letters, digits and `_`"); }
+    let k = kind_of(props.get(name).unwrap_or(Json::Null));
+    let listed = if src.dates.contains(name) { "date" } else if src.timestamps.contains(name) { "timestamp" } else { "" };
+    if listed != "" && k != "string" {
+      return Err(bad(listed + "s", "`" + name + "` is a " + k + " in " + src.schema_file + "; a " + listed + " column must be a string"));
+    }
+    out.push(Col { name: name, kind: if listed != "" { listed } else { k } });
+  }
+  for name in src.dates { if props.get(name).is_none() { return Err(bad("dates", "`" + name + "` is not a property of " + src.schema_file)); } }
+  for name in src.timestamps { if props.get(name).is_none() { return Err(bad("timestamps", "`" + name + "` is not a property of " + src.schema_file)); } }
+  Ok(Table { src: src, schema: schema, cols: out })
+}
+
+pub fn load_schema(conf: Dir, s: Settings, src: Source) -> Result<Table, Str> {
+  table(s, src, read_text(conf, src.schema_file)?)
+}
+
+// ---- dates
+
+fn num(s: Str) -> Option<Int> {
+  if s.len() == 0 || s.len() > 4 { return None; }
+  for b in s.to_bytes() { if b < 48 || b > 57 { return None; } }
+  s.parse_int()
+}
+
+// `2026-01-05`, or `5/1/2026` read as `slash` says, to `2026-01-05`.
+pub fn norm_date(raw: Str, slash: Str) -> Result<Str, Str> {
+  let p = raw.split("/");
+  if p.len() == 1 {
+    return datetime::parse_date(raw).map(datetime::format_date).map_err(|e| "`" + raw + "` is not a date: " + datetime::err_text(e));
+  }
+  let bad = "`" + raw + "` is not a date (" + slash + ")";
+  if p.len() != 3 { return Err(bad); }
+  let a = num(p[0]).ok_or(bad)?;
+  let b = num(p[1]).ok_or(bad)?;
+  let c = num(p[2]).ok_or(bad)?;
+  let d = match slash {
+    "dmy" => datetime::date(c, b, a),
+    "mdy" => datetime::date(c, a, b),
+    _ => datetime::date(a, b, c),
+  };
+  if p[if slash == "ymd" { 0 } else { 2 }].len() != 4 { return Err(bad); }
+  d.map(datetime::format_date).ok_or(bad)
+}
+
+// Any instant datetime::parse reads, to UTC with milliseconds; one with no offset takes the
+// source's `assume_offset` when it has one.
+pub fn norm_timestamp(raw: Str, assume: Option<Str>) -> Result<Str, Str> {
+  match datetime::parse(raw) {
+    Ok(ms) => Ok(datetime::format(ms)),
+    Err(e) => {
+      if let Some(o) = assume {
+        if let Ok(ms) = datetime::parse(raw + o) { return Ok(datetime::format(ms)); }
+      }
+      Err("`" + raw + "` is not a timestamp: " + datetime::err_text(e))
+    }
+  }
+}
+
+// ---- rows
+
+fn coerce(kind: Str, raw: Str) -> Json {
+  match kind {
+    "integer" => match raw.parse_int() { Some(n) => Json::Num(n), None => Json::Str(raw) },
+    "number" => match raw.parse_int() {
+      Some(n) => Json::Num(n),
+      None => match raw.parse_float() { Some(f) => if f.is_finite() { Json::Float(f) } else { Json::Str(raw) }, None => Json::Str(raw) },
+    },
+    "boolean" => match raw { "true" => Json::Bool(true), "false" => Json::Bool(false), _ => Json::Str(raw) },
+    _ => Json::Str(raw),
+  }
+}
+
+// One record to a value: an empty field is left out (so `required` names it), dates normalised,
+// numbers and booleans typed, then validated. The errors, each `/column: message`.
+pub fn row(t: Table, slash: Str, header: List<Str>, fields: List<Str>) -> Result<Json, List<Str>> {
+  if fields.len() != header.len() {
+    return Err(["record has " + fields.len().to_str() + " fields; the header has " + header.len().to_str()]);
+  }
+  let mut m: Map<Str, Json> = Map::new();
+  let mut errs: List<Str> = [];
+  for c in t.cols {
+    let mut j = -1;
+    for i in 0..header.len() { if header[i] == c.name { j = i; } }
+    if j < 0 || fields[j] == "" { continue; }
+    let raw = fields[j];
+    let v = match c.kind {
+      "date" => norm_date(raw, slash),
+      "timestamp" => norm_timestamp(raw, t.src.assume_offset),
+      _ => Ok(raw),
+    };
+    match v {
+      Ok(s) => m.insert(c.name, coerce(c.kind, s)),
+      Err(e) => { errs.push("/" + c.name + ": " + e); m.insert(c.name, Json::Str(raw)); }
+    }
+  }
+  let value = Json::Obj(m);
+  for e in jsonschema::validate(t.schema, value) { errs.push(if e.path == "" { e.msg } else { e.path + ": " + e.msg }); }
+  if errs.len() > 0 { return Err(errs); }
+  Ok(value)
+}
+
+fn key_less(a: Json, b: Json) -> Bool {
+  match a {
+    Json::Num(x) => match b { Json::Num(y) => x < y, _ => true },
+    _ => match b { Json::Num(_) => false, _ => text(a) < text(b) },
+  }
+}
+
+// An export's text to rows. `Err` refuses the whole file: CSV that does not parse, no header, a
+// column the schema does not have, a column named twice.
+pub fn parse(t: Table, slash: Str, csv_text: Str) -> Result<Parsed, Str> {
+  let recs = csv::records(csv_text).map_err(csv::err_to_str)?;
+  if recs.len() == 0 { return Err("empty: no header row"); }
+  let header = recs[0].fields;
+  for i in 0..header.len() {
+    if !t.cols.any(|c| c.name == header[i]) {
+      return Err("column `" + header[i] + "` is not in " + t.src.schema_file);
+    }
+    if header.slice(0, i).contains(header[i]) { return Err("column `" + header[i] + "` is named twice"); }
+  }
+  let key = t.src.key;
+  let mut rows: List<Json> = [];
+  let mut rejects: List<Reject> = [];
+  let mut first: HashMap<Str, Int> = HashMap::new();
+  for r in recs.slice(1, recs.len()) {
+    match row(t, slash, header, r.fields) {
+      Ok(v) => {
+        let k = text(v.get(key).unwrap_or(Json::Null));
+        if let Some(at) = first.get(k) {
+          rejects.push(Reject { line: r.line, errors: ["/" + key + ": duplicate key `" + k + "` (first at line " + at.to_str() + ")"] });
+        } else {
+          first.insert(k, r.line);
+          rows.push(v);
+        }
+      }
+      Err(errs) => rejects.push(Reject { line: r.line, errors: errs }),
+    }
+  }
+  rows.sort_by(|a, b| key_less(a.get(key).unwrap_or(Json::Null), b.get(key).unwrap_or(Json::Null)));
+  Ok(Parsed { read: recs.len() - 1, rows: rows, rejects: rejects })
+}
+
+// Why the night's rows must not replace the table, if they must not.
+pub fn refusal(t: Table, p: Parsed) -> Option<Str> {
+  if p.rows.len() == 0 { return Some("no valid rows; an empty load would empty `" + t.src.table + "`"); }
+  if p.rejects.len() * 100 > t.src.max_reject_pct * p.read {
+    return Some(p.rejects.len().to_str() + " of " + p.read.to_str() + " rows rejected, over max_reject_pct " + t.src.max_reject_pct.to_str());
+  }
+  None
+}
+
+// ---- values out
+
+// A value as the snapshot writes it: a string as is, a number by to_str, a boolean, absent empty.
+pub fn text(v: Json) -> Str {
+  match v {
+    Json::Str(s) => s,
+    Json::Num(n) => n.to_str(),
+    Json::Float(f) => f.to_str(),
+    Json::Bool(b) => b.to_str(),
+    Json::Null => "",
+    _ => v.to_json(),
+  }
+}
+
+pub fn sql(v: Option<Json>) -> SqlValue {
+  match v {
+    Some(Json::Num(n)) => SqlValue::Int(n),
+    Some(Json::Float(f)) => SqlValue::Float(f),
+    Some(Json::Str(s)) => SqlValue::Text(s),
+    Some(Json::Bool(b)) => SqlValue::Int(if b { 1 } else { 0 }),
+    _ => SqlValue::Null,
+  }
+}
+
+// The table's canonical text: a CSV header, then a line per row in key order, LF line ends
+// (csv::write_row ends a record in CRLF; a field holding CR or LF is quoted, so it stays as it is).
+fn line(fields: List<Str>) -> Str { fields.map(csv::field).join(",") + "\n" }
+
+pub fn snapshot(t: Table, rows: List<Json>) -> Str {
+  let names = t.cols.map(|c| c.name);
+  let mut out = line(names);
+  for r in rows { out += line(names.map(|n| text(r.get(n).unwrap_or(Json::Null)))); }
+  out
+}
+
+fn keyed(snap: Str) -> HashMap<Str, List<Str>> {
+  let mut m: HashMap<Str, List<Str>> = HashMap::new();
+  let Ok(recs) = csv::records(snap) else { return m; };
+  if recs.len() == 0 { return m; }
+  for r in recs.slice(1, recs.len()) {
+    if r.fields.len() > 0 { m.insert(r.fields[0], r.fields); }
+  }
+  m
+}
+
+// Rows added, removed and changed between two snapshots, by key (the first column).
+pub fn changes(prev: Str, next: Str) -> Changes {
+  let a = keyed(prev);
+  let b = keyed(next);
+  let mut c = Changes { added: 0, removed: 0, changed: 0 };
+  for k in b.keys() {
+    match a.get(k) { None => c.added += 1, Some(row) => if Some(row) != b.get(k) { c.changed += 1; } }
+  }
+  for k in a.keys() { if b.get(k).is_none() { c.removed += 1; } }
+  c
+}

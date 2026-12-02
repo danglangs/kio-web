@@ -1,0 +1,6 @@
+id,customer_id,cents,currency,placed_at,status
+1001,1,12000,GBP,2026-01-04T18:22:00Z,shipped
+1002,2,4550,USD,yesterday,paid
+1004,1,30000,gbp,2026-01-04T21:10:00,shipped
+1007,6,2500,GBP,2026-01-05T09:15:00,refunded
+1008,6,abc,GBP,2026-01-06T10:00:00Z,placed
