@@ -20,7 +20,7 @@ then `kio deps pin` in each dependent example.
 | ratelimit.kio | kiolang `libs/ratelimit/ratelimit.kio`, used by examples/monitor and examples/shortlinks |
 | log.kio | kiolang `libs/log/log.kio`, used by examples/monitor, examples/etl and examples/shortlinks |
 | csv.kio | kiolang `libs/csv/csv.kio`, used by examples/etl (LIB33) |
-| jsonschema.kio | kiolang `libs/jsonschema/jsonschema.kio`, used by examples/etl, examples/agent-tools and examples/shortlinks; re-copied at L45 (with LIB38: `allOf`, `anyOf`, `oneOf`, `not`, `$ref`, `$defs`, format `email` and `uri`; `enum`/`const` compare objects in any key order) |
+| jsonschema.kio | kiolang `libs/jsonschema/jsonschema.kio`, used by examples/etl, examples/agent-tools and examples/shortlinks; re-copied at L45 (with LIB38: `allOf`, `anyOf`, `oneOf`, `not`, `$ref`, `$defs`, format `email` and `uri`; `enum`/`const` compare objects in any key order); re-copied at P20 (a pattern's states packed into `Int`s: a compiled `Schema` is small enough for an `init` value, which examples/shortlinks now keeps) |
 | datetime.kio | kiolang `libs/datetime/datetime.kio`, used by examples/etl |
 | encoding.kio | kiolang `libs/encoding/encoding.kio` (copied at LIB41, kiolang ab8234b), used by examples/shortlinks |
 | diff.kio | kiolang `libs/diff/diff.kio` (LIB30), used by examples/etl |
