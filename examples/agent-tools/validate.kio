@@ -1,0 +1,78 @@
+// json_validate: check a JSON document against a schema in the granted `schemas` directory.
+// Arguments: {"schema": "order.schema.json", "document": {..}}. Without `schema`: the schemas there.
+// The result lists every failure with its JSON pointer; a schema the library cannot honour is an
+// error, never a pass (libs/jsonschema refuses unknown keywords).
+mod jsonschema;
+mod tool;
+
+fn check(schema_text: Str, doc: Json) -> Result<Json, Str> {
+  let j = schema_text.parse_json().map_err(|e| "the schema is not JSON: " + e)?;
+  let s = jsonschema::compile(j).map_err(|es| "the schema cannot be used:\n" + jsonschema::schema_errors_text(es))?;
+  let errs = jsonschema::validate(s, doc);
+  let list = errs.map(|e| Json::obj()
+    .with("path", Json::Str(jsonschema::property_path(e)))
+    .with("message", Json::Str(e.msg))
+    .with("schema_path", Json::Str(e.schema_path)));
+  Ok(Json::obj().with("valid", Json::Bool(errs.len() == 0)).with("errors", Json::Arr(list)))
+}
+
+fn validate(schemas: Dir, a: Json) -> Result<Json, Str> {
+  let Some(_) = tool::opt_str(a, "schema")? else {
+    let names = schemas.list("").map_err(|e| tool::io_text("", e))?.filter(|n| n.ends_with(".json"));
+    return Ok(Json::obj().with("schemas", Json::Arr(names.map(|n| Json::Str(n)))));
+  };
+  let name = tool::file_arg(a, "schema", ".json")?;
+  let Some(doc) = a.get("document") else { return Err("missing argument `document` (any JSON value)"); };
+  let bytes = schemas.read(name).map_err(|e| tool::io_text(name, e))?;
+  let Some(text) = bytes.try_to_str() else { return Err("`" + name + "` is not UTF-8 text"); };
+  check(text, doc).map_err(|e| name + ": " + e)
+}
+
+fn main(schemas: Dir, args: Value) -> Result<Str, Str> {
+  Ok(validate(schemas, tool::args(args.get())?)?.to_json())
+}
+
+#[test]
+fn a_valid_order(schemas: Dir) {
+  let a = tool::args("{\"schema\": \"order.schema.json\", \"document\": {\"id\": \"ORD-0042\", \"customer\": 7, \"placed_at\": \"2026-11-30T09:15:00Z\", \"items\": [{\"sku\": \"W-1\", \"qty\": 2}]}}").unwrap();
+  assert_eq(validate(schemas, a).unwrap().to_json(), "{\"errors\":[],\"valid\":true}");
+}
+
+#[test]
+fn every_failure_with_its_pointer(schemas: Dir) {
+  let a = tool::args("{\"schema\": \"order.schema.json\", \"document\": {\"id\": \"42\", \"customer\": 0, \"placed_at\": \"yesterday\", \"items\": [{\"sku\": \"\", \"qty\": 2, \"note\": 1}], \"currency\": \"JPY\"}}").unwrap();
+  let r = validate(schemas, a).unwrap();
+  assert_eq(r.get_bool("valid"), Some(false));
+  let lines = r.get_list("errors").unwrap().map(|e| e.get_str("path").unwrap_or("") + ": " + e.get_str("message").unwrap_or(""));
+  assert_eq(lines, [
+    "/currency: \"JPY\" is not one of [\"EUR\",\"GBP\",\"USD\"]",
+    "/customer: 0 is less than the minimum 1",
+    "/id: \"42\" does not match the pattern ^ORD-\\d{4,}$",
+    "/items/0/note: property `note` is not allowed (additionalProperties is false)",
+    "/items/0/sku: string has 0 characters; minLength is 1",
+    "/placed_at: \"yesterday\" is not a date-time (RFC 3339)",
+  ]);
+}
+
+#[test]
+fn a_missing_property_is_at_its_path(schemas: Dir) {
+  let a = tool::args("{\"schema\": \"deploy.schema.json\", \"document\": {\"service\": \"api\"}}").unwrap();
+  let e = validate(schemas, a).unwrap().get_list("errors").unwrap();
+  assert_eq(e.len(), 1);
+  assert_eq(e[0].get_str("path"), Some("/replicas"));
+}
+
+#[test]
+fn a_schema_it_cannot_honour_is_an_error(schemas: Dir) {
+  let a = tool::args("{\"schema\": \"broken.schema.json\", \"document\": {}}").unwrap();
+  let e = validate(schemas, a).unwrap_err();
+  assert(e.starts_with("broken.schema.json: the schema cannot be used:\n"), e);
+}
+
+#[test]
+fn lists_and_refuses(schemas: Dir) {
+  assert_eq(validate(schemas, tool::args("{}").unwrap()).unwrap().to_json(),
+    "{\"schemas\":[\"broken.schema.json\",\"deploy.schema.json\",\"order.schema.json\"]}");
+  assert_eq(validate(schemas, tool::args("{\"schema\": \"deploy.schema.json\"}").unwrap()), Err("missing argument `document` (any JSON value)"));
+  assert_eq(validate(schemas, tool::args("{\"schema\": \"x.json\", \"document\": 1}").unwrap()), Err("no file `x.json`"));
+}

@@ -1,0 +1,5 @@
+# csv_query: kio run query.kio --grants query.grants --value args='{..}'
+# The datasets, read-only. The agent's arguments come as `--value args=..`, added per call.
+--dir data=data:ro
+--timeout 5
+--memory 64

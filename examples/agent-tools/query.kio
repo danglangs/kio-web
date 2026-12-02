@@ -1,0 +1,155 @@
+// csv_query: the rows of a CSV file in the granted `data` directory that match every filter.
+// Arguments: {"file": "sales.csv", "where": [{"column": "region", "op": "eq", "value": "EU"}],
+//             "columns": ["id", "amount"], "limit": 100}. Without `file`: the CSV files there.
+// Ops: eq, ne (text, or numbers when `value` is a number), contains, lt, le, gt, ge (numbers;
+// a cell that is not a number matches none of these).
+mod csv;
+mod tool;
+
+const MAX_LIMIT: Int = 1000;
+
+struct Filter { column: Str, op: Str, text: Str, num: Option<Float> }
+
+fn number(s: Str) -> Option<Float> {
+  let t = s.trim();
+  match t.parse_int() { Some(n) => Some(n.to_float()), None => t.parse_float() }
+}
+
+fn filter(f: Json, header: List<Str>) -> Result<Filter, Str> {
+  let column = tool::str_arg(f, "column")?;
+  if !header.contains(column) { return Err("no column `" + column + "`; the columns are " + header.join(", ")); }
+  let op = tool::opt_str(f, "op")?.unwrap_or("eq");
+  if !["eq", "ne", "contains", "lt", "le", "gt", "ge"].contains(op) {
+    return Err("unknown op `" + op + "`; use eq, ne, contains, lt, le, gt or ge");
+  }
+  let v = match f.get("value") {
+    Some(Json::Str(s)) => Filter { column: column, op: op, text: s, num: None },
+    Some(Json::Num(n)) => Filter { column: column, op: op, text: n.to_str(), num: Some(n.to_float()) },
+    Some(Json::Float(x)) => Filter { column: column, op: op, text: x.to_str(), num: Some(x) },
+    _ => return Err("filter on `" + column + "`: `value` must be a string or a number"),
+  };
+  if v.num.is_none() && ["lt", "le", "gt", "ge"].contains(op) {
+    return Err("filter on `" + column + "`: `" + op + "` compares numbers; give `value` as a number");
+  }
+  Ok(v)
+}
+
+fn keeps(f: Filter, cell: Str) -> Bool {
+  if f.op == "contains" { return cell.contains(f.text); }
+  let Some(want) = f.num else { return if f.op == "eq" { cell == f.text } else { cell != f.text }; };
+  let Some(x) = number(cell) else { return f.op == "ne"; };
+  match f.op {
+    "eq" => x == want,
+    "ne" => x != want,
+    "lt" => x < want,
+    "le" => x <= want,
+    "gt" => x > want,
+    _ => x >= want,
+  }
+}
+
+fn columns(a: Json, header: List<Str>) -> Result<List<Str>, Str> {
+  let Some(j) = a.get("columns") else { return Ok(header); };
+  let Some(list) = j.as_list() else { return Err("`columns` must be a list of column names"); };
+  let mut out: List<Str> = [];
+  for c in list {
+    let Some(name) = c.as_str() else { return Err("`columns` must be a list of column names"); };
+    if !header.contains(name) { return Err("no column `" + name + "`; the columns are " + header.join(", ")); }
+    out.push(name);
+  }
+  Ok(out)
+}
+
+// The query over a file's text: pure, so the tests need no files.
+fn select(text: Str, a: Json) -> Result<Json, Str> {
+  let t = csv::parse_table(text).map_err(|e| csv::err_to_str(e))?;
+  let mut filters: List<Filter> = [];
+  let bad_where = "`where` must be a list of {column, op, value} objects";
+  let wh = match a.get("where") {
+    None | Some(Json::Null) => [],
+    Some(Json::Arr(fs)) => fs,
+    Some(_) => return Err(bad_where),
+  };
+  for f in wh {
+    if f.as_map().is_none() { return Err(bad_where); }
+    filters.push(filter(f, t.header)?);
+  }
+  let cols = columns(a, t.header)?;
+  let limit = tool::int_arg(a, "limit", 100, 1, MAX_LIMIT)?;
+  let mut rows: List<Json> = [];
+  let mut matched = 0;
+  for r in t.rows {
+    if !filters.all(|f| keeps(f, r.get(f.column).unwrap_or(""))) { continue; }
+    matched += 1;
+    if rows.len() < limit { rows.push(Json::Arr(cols.map(|c| Json::Str(r.get(c).unwrap_or(""))))); }
+  }
+  Ok(Json::obj()
+    .with("columns", Json::Arr(cols.map(|c| Json::Str(c))))
+    .with("rows", Json::Arr(rows))
+    .with("matched", Json::Num(matched))
+    .with("truncated", Json::Bool(matched > limit)))
+}
+
+fn query(data: Dir, a: Json) -> Result<Json, Str> {
+  let Some(file) = tool::opt_str(a, "file")? else {
+    let names = data.list("").map_err(|e| tool::io_text("", e))?.filter(|n| n.ends_with(".csv"));
+    return Ok(Json::obj().with("files", Json::Arr(names.map(|n| Json::Str(n)))));
+  };
+  let file = tool::file_arg(a, "file", ".csv")?;
+  let bytes = data.read(file).map_err(|e| tool::io_text(file, e))?;
+  let Some(text) = bytes.try_to_str() else { return Err("`" + file + "` is not UTF-8 text"); };
+  select(text, a).map_err(|e| file + ": " + e)
+}
+
+fn main(data: Dir, args: Value) -> Result<Str, Str> {
+  Ok(query(data, tool::args(args.get())?)?.to_json())
+}
+
+#[test]
+fn filters_by_column(data: Dir) {
+  let a = tool::args("{\"file\": \"sales.csv\", \"columns\": [\"id\", \"product\"], \"where\": [{\"column\": \"region\", \"value\": \"EU\"}, {\"column\": \"units\", \"op\": \"gt\", \"value\": 1}]}").unwrap();
+  assert_eq(query(data, a).unwrap().to_json(),
+    "{\"columns\":[\"id\",\"product\"],\"matched\":3,\"rows\":[[\"1\",\"widget\"],[\"3\",\"gadget\"],[\"9\",\"widget\"]],\"truncated\":false}");
+}
+
+#[test]
+fn lists_the_files(data: Dir) {
+  assert_eq(query(data, tool::args("{}").unwrap()).unwrap().to_json(), "{\"files\":[\"customers.csv\",\"sales.csv\"]}");
+}
+
+#[test]
+fn quoted_fields_and_numbers() {
+  let text = "name,price\n\"a, b\",1.50\n\"say \"\"x\"\"\",12\nc,n/a\n";
+  let all = select(text, tool::args("{\"where\": [{\"column\": \"price\", \"op\": \"ge\", \"value\": 1.5}]}").unwrap()).unwrap();
+  assert_eq(all.get("rows").unwrap().to_json(), "[[\"a, b\",\"1.50\"],[\"say \\\"x\\\"\",\"12\"]]");
+  let eq = select(text, tool::args("{\"where\": [{\"column\": \"price\", \"value\": 12}]}").unwrap()).unwrap();
+  assert_eq(eq.get_int("matched"), Some(1));
+  let ne = select(text, tool::args("{\"where\": [{\"column\": \"price\", \"op\": \"ne\", \"value\": 12}]}").unwrap()).unwrap();
+  assert_eq(ne.get_int("matched"), Some(2));
+  let has = select(text, tool::args("{\"where\": [{\"column\": \"name\", \"op\": \"contains\", \"value\": \"x\"}]}").unwrap()).unwrap();
+  assert_eq(has.get_int("matched"), Some(1));
+}
+
+#[test]
+fn limit_truncates() {
+  let r = select("n\n1\n2\n3\n", tool::args("{\"limit\": 2}").unwrap()).unwrap();
+  assert_eq(r.get("rows").unwrap().to_json(), "[[\"1\"],[\"2\"]]");
+  assert_eq(r.get_int("matched"), Some(3));
+  assert_eq(r.get_bool("truncated"), Some(true));
+}
+
+#[test]
+fn bad_calls_say_what_to_fix(data: Dir) {
+  let t = "a,b\n1,2\n";
+  assert_eq(select(t, tool::args("{\"where\": [{\"column\": \"c\", \"value\": 1}]}").unwrap()), Err("no column `c`; the columns are a, b"));
+  assert_eq(select(t, tool::args("{\"where\": [{\"column\": \"a\", \"op\": \"like\", \"value\": 1}]}").unwrap()),
+    Err("unknown op `like`; use eq, ne, contains, lt, le, gt or ge"));
+  assert_eq(select(t, tool::args("{\"where\": [{\"column\": \"a\", \"op\": \"lt\", \"value\": \"9\"}]}").unwrap()),
+    Err("filter on `a`: `lt` compares numbers; give `value` as a number"));
+  assert_eq(select(t, tool::args("{\"where\": {\"column\": \"a\"}}").unwrap()), Err("`where` must be a list of {column, op, value} objects"));
+  assert_eq(select(t, tool::args("{\"columns\": [\"z\"]}").unwrap()), Err("no column `z`; the columns are a, b"));
+  assert_eq(select("a,b\n1\n", tool::args("{}").unwrap()), Err("2:1: record has 1 fields; the header has 2"));
+  assert_eq(query(data, tool::args("{\"file\": \"nope.csv\"}").unwrap()), Err("no file `nope.csv`"));
+  assert_eq(query(data, tool::args("{\"file\": \"../tool.kio\"}").unwrap()), Err("`file` must name a .csv file, got `../tool.kio`"));
+  assert_eq(query(data, tool::args("{\"file\": \"../x.csv\"}").unwrap()), Err("`../x.csv` is outside the granted directory"));
+}

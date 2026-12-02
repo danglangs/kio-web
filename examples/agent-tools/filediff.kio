@@ -1,0 +1,70 @@
+// file_diff: a unified diff (as `diff -u` writes it) of two text files in the granted `files`
+// directory (libs/diff). Arguments: {"a": "v1/app.toml", "b": "v2/app.toml", "context": 3,
+// "max_edits": 1000}. Past `max_edits` changed lines the tool refuses rather than spend the fuel.
+mod diff;
+mod tool;
+
+fn read(files: Dir, name: Str) -> Result<Str, Str> {
+  let bytes = files.read(name).map_err(|e| tool::io_text(name, e))?;
+  let Some(text) = bytes.try_to_str() else { return Err("`" + name + "` is not UTF-8 text"); };
+  Ok(text)
+}
+
+fn compare(a: Str, b: Str, args: Json) -> Result<Json, Str> {
+  let o = diff::Opts {
+    context: tool::int_arg(args, "context", 3, 0, 100)?,
+    max_edits: tool::int_arg(args, "max_edits", 1000, 1, diff::MAX_EDITS)?,
+    from: tool::str_arg(args, "a")?,
+    to: tool::str_arg(args, "b")?,
+  };
+  let patch = diff::unified(a, b, o).map_err(|e| e.msg)?;
+  Ok(Json::obj().with("same", Json::Bool(patch == "")).with("diff", Json::Str(patch)))
+}
+
+fn file_diff(files: Dir, args: Json) -> Result<Json, Str> {
+  let a = read(files, tool::file_arg(args, "a", "")?)?;
+  let b = read(files, tool::file_arg(args, "b", "")?)?;
+  compare(a, b, args)
+}
+
+fn main(files: Dir, args: Value) -> Result<Str, Str> {
+  Ok(file_diff(files, tool::args(args.get())?)?.to_json())
+}
+
+#[test]
+fn two_versions(files: Dir) {
+  let r = file_diff(files, tool::args("{\"a\": \"v1/app.toml\", \"b\": \"v2/app.toml\", \"context\": 1}").unwrap()).unwrap();
+  assert_eq(r.get_bool("same"), Some(false));
+  assert_eq(r.get_str("diff").unwrap(),
+    "--- v1/app.toml\n+++ v2/app.toml\n@@ -1,5 +1,6 @@\n name = \"shop\"\n-port = 8080\n+port = 9090\n workers = 4\n-log = \"info\"\n+log = \"debug\"\n+debug = true\n \n@@ -7,2 +8,2 @@\n path = \"shop.db\"\n-pool = 8\n+pool = 16\n");
+}
+
+#[test]
+fn the_patch_applies(files: Dir) {
+  let a = files.read("v1/app.toml").unwrap().to_str();
+  let b = files.read("v2/app.toml").unwrap().to_str();
+  let p = file_diff(files, tool::args("{\"a\": \"v1/app.toml\", \"b\": \"v2/app.toml\"}").unwrap()).unwrap().get_str("diff").unwrap();
+  assert_eq(diff::apply(p, a), Ok(b));
+}
+
+#[test]
+fn same_files(files: Dir) {
+  let r = file_diff(files, tool::args("{\"a\": \"v1/same.toml\", \"b\": \"v2/same.toml\"}").unwrap()).unwrap();
+  assert_eq(r.to_json(), "{\"diff\":\"\",\"same\":true}");
+}
+
+#[test]
+fn too_many_changes_is_refused() {
+  let a = tool::args("{\"a\": \"x\", \"b\": \"y\", \"max_edits\": 2}").unwrap();
+  assert_eq(compare("1\n2\n3\n", "4\n5\n6\n", a), Err("more than 2 lines differ (a: 3 lines, b: 3): raise max_edits or diff smaller pieces"));
+}
+
+#[test]
+fn refusals(files: Dir) {
+  assert_eq(file_diff(files, tool::args("{\"a\": \"v1/app.toml\"}").unwrap()), Err("missing argument `b`"));
+  assert_eq(file_diff(files, tool::args("{\"a\": \"v1/app.toml\", \"b\": \"v3/app.toml\"}").unwrap()), Err("no file `v3/app.toml`"));
+  assert_eq(file_diff(files, tool::args("{\"a\": \"../filediff.kio\", \"b\": \"v1/app.toml\"}").unwrap()),
+    Err("`../filediff.kio` is outside the granted directory"));
+  assert_eq(file_diff(files, tool::args("{\"a\": \"v1/app.toml\", \"b\": \"v2/app.toml\", \"context\": -1}").unwrap()),
+    Err("`context` must be from 0 to 100, got -1"));
+}

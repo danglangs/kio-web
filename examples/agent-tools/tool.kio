@@ -1,0 +1,77 @@
+// What every tool shares: its arguments, one JSON object from `--value args=..`, and their checks.
+// Each error names the argument and what it must be, so an agent can correct its call.
+
+pub fn args(text: Str) -> Result<Json, Str> {
+  let a = text.parse_json().map_err(|e| "arguments are not JSON: " + e)?;
+  if a.as_map().is_none() { return Err("arguments must be a JSON object"); }
+  Ok(a)
+}
+
+pub fn str_arg(a: Json, name: Str) -> Result<Str, Str> {
+  match a.get(name) {
+    Some(Json::Str(s)) => Ok(s),
+    Some(_) => Err("`" + name + "` must be a string"),
+    None => Err("missing argument `" + name + "`"),
+  }
+}
+
+pub fn opt_str(a: Json, name: Str) -> Result<Option<Str>, Str> {
+  match a.get(name) {
+    None | Some(Json::Null) => Ok(None),
+    Some(Json::Str(s)) => Ok(Some(s)),
+    Some(_) => Err("`" + name + "` must be a string"),
+  }
+}
+
+// An optional integer in lo..=hi, `dflt` when absent.
+pub fn int_arg(a: Json, name: Str, dflt: Int, lo: Int, hi: Int) -> Result<Int, Str> {
+  let n = match a.get(name) {
+    None | Some(Json::Null) => return Ok(dflt),
+    Some(Json::Num(n)) => n,
+    Some(_) => return Err("`" + name + "` must be an integer"),
+  };
+  if n < lo || n > hi {
+    return Err("`" + name + "` must be from " + lo.to_str() + " to " + hi.to_str() + ", got " + n.to_str());
+  }
+  Ok(n)
+}
+
+// A file name ending in `ext` (any file when `ext` is ""). Where it may lead is not checked here:
+// the grant is the boundary, and the host refuses `..`, absolute paths and symlinks out.
+pub fn file_arg(a: Json, name: Str, ext: Str) -> Result<Str, Str> {
+  let f = str_arg(a, name)?;
+  if f == "" { return Err("`" + name + "` must name a file"); }
+  if ext != "" && !f.ends_with(ext) { return Err("`" + name + "` must name a " + ext + " file, got `" + f + "`"); }
+  Ok(f)
+}
+
+pub fn io_text(path: Str, e: IoErr) -> Str {
+  match e {
+    IoErr::NotFound => "no file `" + path + "`",
+    IoErr::InvalidPath => "`" + path + "` is outside the granted directory",
+    _ => "cannot read `" + path + "`: " + e.to_str(),
+  }
+}
+
+#[test]
+fn args_must_be_an_object() {
+  assert_eq(args("[1]"), Err("arguments must be a JSON object"));
+  assert(args("{").is_err(), "bad JSON");
+  assert_eq(args("{\"a\": 1}").unwrap().get_int("a"), Some(1));
+}
+
+#[test]
+fn arguments_are_checked() {
+  let a = args("{\"s\": \"x\", \"n\": 7, \"f\": \"../etc/passwd\", \"g\": \"a/b.csv\"}").unwrap();
+  assert_eq(str_arg(a, "s"), Ok("x"));
+  assert_eq(str_arg(a, "n"), Err("`n` must be a string"));
+  assert_eq(str_arg(a, "zz"), Err("missing argument `zz`"));
+  assert_eq(opt_str(a, "zz"), Ok(None));
+  assert_eq(int_arg(a, "n", 1, 1, 10), Ok(7));
+  assert_eq(int_arg(a, "zz", 3, 1, 10), Ok(3));
+  assert_eq(int_arg(a, "n", 1, 1, 5), Err("`n` must be from 1 to 5, got 7"));
+  assert_eq(file_arg(a, "f", ""), Ok("../etc/passwd"));
+  assert_eq(file_arg(a, "f", ".csv"), Err("`f` must name a .csv file, got `../etc/passwd`"));
+  assert_eq(file_arg(a, "g", ".csv"), Ok("a/b.csv"));
+  assert_eq(file_arg(a, "g", ".json"), Err("`g` must name a .json file, got `a/b.csv`"));
+}

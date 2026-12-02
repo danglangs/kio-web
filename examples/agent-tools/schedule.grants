@@ -1,0 +1,5 @@
+# cron_next: kio run schedule.kio --grants schedule.grants --value args='{..}'
+# The system clock, for "from now"; no files, no network.
+--clock now
+--timeout 5
+--memory 64

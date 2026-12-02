@@ -1,0 +1,62 @@
+// cron_next: the next fire times of a 5-field cron expression, in UTC (libs/cron).
+// Arguments: {"cron": "*/15 9-17 * * MON-FRI", "count": 5, "after": "2026-12-01T08:00:00Z"};
+// without `after`, from the clock's now. `--clock now=fixed:..` replays a call.
+mod cron;
+mod tool;
+
+fn upcoming(from: Int, a: Json) -> Result<Json, Str> {
+  let expr = tool::str_arg(a, "cron")?;
+  let c = cron::parse(expr).map_err(|e| "`cron`: " + cron::err_text(e))?;
+  let n = tool::int_arg(a, "count", 5, 1, 100)?;
+  let times = cron::upcoming(c, from, n);
+  Ok(Json::obj()
+    .with("after", Json::Str(from.iso_utc()))
+    .with("next", Json::Arr(times.map(|t| Json::Str(t.iso_utc())))))
+}
+
+fn schedule(now: Clock, a: Json) -> Result<Json, Str> {
+  let from = match tool::opt_str(a, "after")? {
+    Some(t) => match t.parse_iso_utc() {
+      Some(ms) => ms,
+      None => return Err("`after` must be an RFC 3339 time such as 2026-12-01T08:00:00Z, got `" + t + "`"),
+    },
+    None => now.now_ms(),
+  };
+  upcoming(from, a)
+}
+
+fn main(now: Clock, args: Value) -> Result<Str, Str> {
+  Ok(schedule(now, tool::args(args.get())?)?.to_json())
+}
+
+#[test]
+fn business_hours_from_the_clock(now: Clock) {
+  // kio test's clock: 2026-01-01T00:00:00Z, a Thursday.
+  let r = schedule(now, tool::args("{\"cron\": \"*/15 9-17 * * MON-FRI\", \"count\": 3}").unwrap()).unwrap();
+  assert_eq(r.to_json(), "{\"after\":\"2026-01-01T00:00:00.000Z\",\"next\":[\"2026-01-01T09:00:00.000Z\",\"2026-01-01T09:15:00.000Z\",\"2026-01-01T09:30:00.000Z\"]}");
+}
+
+#[test]
+fn after_a_given_time(now: Clock) {
+  let r = schedule(now, tool::args("{\"cron\": \"0 0 29 2 *\", \"count\": 2, \"after\": \"2026-12-01T08:00:00+01:00\"}").unwrap()).unwrap();
+  assert_eq(r.get_list("next").unwrap(), [Json::Str("2028-02-29T00:00:00.000Z"), Json::Str("2032-02-29T00:00:00.000Z")]);
+  assert_eq(r.get_str("after"), Some("2026-12-01T07:00:00.000Z"));
+}
+
+#[test]
+fn the_day_rule_and_macros() {
+  let fri13 = upcoming(0, tool::args("{\"cron\": \"0 0 13 * FRI\", \"count\": 3}").unwrap()).unwrap();
+  assert_eq(fri13.get_list("next").unwrap(), [Json::Str("1970-01-02T00:00:00.000Z"), Json::Str("1970-01-09T00:00:00.000Z"), Json::Str("1970-01-13T00:00:00.000Z")]);
+  let daily = upcoming(0, tool::args("{\"cron\": \"@daily\", \"count\": 1}").unwrap()).unwrap();
+  assert_eq(daily.get_list("next").unwrap(), [Json::Str("1970-01-02T00:00:00.000Z")]);
+}
+
+#[test]
+fn bad_expressions_teach(now: Clock) {
+  let e = schedule(now, tool::args("{\"cron\": \"0 0 L * *\"}").unwrap()).unwrap_err();
+  assert(e.starts_with("`cron`: ") && e.contains("(at byte 4)"), e);
+  assert(schedule(now, tool::args("{\"cron\": \"* * * *\"}").unwrap()).is_err(), "four fields");
+  assert_eq(schedule(now, tool::args("{\"cron\": \"@daily\", \"after\": \"tomorrow\"}").unwrap()),
+    Err("`after` must be an RFC 3339 time such as 2026-12-01T08:00:00Z, got `tomorrow`"));
+  assert_eq(schedule(now, tool::args("{\"cron\": \"@daily\", \"count\": 0}").unwrap()), Err("`count` must be from 1 to 100, got 0"));
+}

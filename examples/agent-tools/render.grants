@@ -1,0 +1,4 @@
+# markdown_render: kio run render.kio --grants render.grants --value args='{..}'
+# No grant but the arguments: the tool computes on the text it is given.
+--timeout 5
+--memory 64

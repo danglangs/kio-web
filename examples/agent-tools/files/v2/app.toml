@@ -1,0 +1,9 @@
+name = "shop"
+port = 9090
+workers = 4
+log = "debug"
+debug = true
+
+[db]
+path = "shop.db"
+pool = 16

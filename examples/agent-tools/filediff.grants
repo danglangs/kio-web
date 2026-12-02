@@ -1,0 +1,5 @@
+# file_diff: kio run filediff.kio --grants filediff.grants --value args='{..}'
+# The files the agent may compare, read-only.
+--dir files=files:ro
+--timeout 5
+--memory 64

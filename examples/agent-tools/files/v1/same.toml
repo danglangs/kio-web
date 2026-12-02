@@ -1,0 +1,8 @@
+name = "shop"
+port = 8080
+workers = 4
+log = "info"
+
+[db]
+path = "shop.db"
+pool = 8

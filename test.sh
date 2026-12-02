@@ -30,4 +30,5 @@ KIO="$KIO" examples/payhook/test.sh
 KIO="$KIO" examples/flow/test.sh
 KIO="$KIO" examples/monitor/test.sh
 KIO="$KIO" examples/etl/test.sh
+KIO="$KIO" examples/agent-tools/test.sh
 echo ok

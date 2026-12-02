@@ -1,0 +1,44 @@
+// markdown_render: Markdown to HTML that is safe to put in a page. Raw HTML in the input shows as
+// text, and only http, https and mailto links are links (libs/markdown).
+// Arguments: {"markdown": "# Title\n\nText"}. The tool reads and writes nothing else.
+mod markdown;
+mod tool;
+
+fn render(a: Json) -> Result<Json, Str> {
+  let src = tool::str_arg(a, "markdown")?;
+  Ok(Json::obj().with("html", Json::Str(markdown::to_html(src))))
+}
+
+fn main(args: Value) -> Result<Str, Str> {
+  Ok(render(tool::args(args.get())?)?.to_json())
+}
+
+fn html(md: Str) -> Str {
+  let a = Json::obj().with("markdown", Json::Str(md));
+  match render(a) { Ok(j) => j.get_str("html").unwrap_or(""), Err(e) => e }
+}
+
+#[test]
+fn renders_markdown() {
+  assert_eq(html("# Notes\n\nSome *emphasis*, `code` and a [link](https://example.com).\n\n- one\n- two\n"),
+    "<h1>Notes</h1>\n<p>Some <em>emphasis</em>, <code>code</code> and a <a href=\"https://example.com\">link</a>.</p>\n<ul>\n<li>one</li>\n<li>two</li>\n</ul>\n");
+}
+
+#[test]
+fn nothing_unsafe_gets_through() {
+  assert_eq(html("<script>alert(1)</script>"), "<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>\n");
+  assert_eq(html("[x](javascript:alert(1)) <img src=x onerror=alert(1)>"), "<p>x &lt;img src=x onerror=alert(1)&gt;</p>\n");
+  assert_eq(html("[x](\"onmouseover=\"alert(1))"), "<p><a href=\"%22onmouseover=%22alert(1)\">x</a></p>\n");
+}
+
+// Whatever the agent sends, no tag reaches the output that the renderer did not write.
+#[test]
+fn any_text_is_escaped(s: Str) {
+  let out = html(s.replace("~", "<"));
+  assert(!out.contains("<script") && !out.contains("<img") && !out.contains("href=\"javascript"), out);
+}
+
+#[test]
+fn a_missing_argument() {
+  assert_eq(render(Json::obj()), Err("missing argument `markdown`"));
+}

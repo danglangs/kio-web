@@ -1,0 +1,5 @@
+# json_validate: kio run validate.kio --grants validate.grants --value args='{..}'
+# The operator's schemas, read-only; the document comes inside the arguments.
+--dir schemas=schemas:ro
+--timeout 5
+--memory 64

@@ -1,0 +1,75 @@
+[
+  {
+    "name": "csv_query",
+    "program": "query.kio",
+    "grants": "query.grants",
+    "description": "Rows of a CSV dataset that match every filter. Without `file`, lists the datasets.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {"type": "string", "description": "a .csv file, e.g. sales.csv"},
+        "where": {"type": "array", "items": {"type": "object", "properties": {
+          "column": {"type": "string"},
+          "op": {"enum": ["eq", "ne", "contains", "lt", "le", "gt", "ge"]},
+          "value": {"type": ["string", "number"]}}, "required": ["column", "value"]}},
+        "columns": {"type": "array", "items": {"type": "string"}},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
+      }
+    }
+  },
+  {
+    "name": "json_validate",
+    "program": "validate.kio",
+    "grants": "validate.grants",
+    "description": "Validate a JSON document against one of the operator's JSON Schemas; every failure with its JSON pointer. Without `schema`, lists the schemas.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "schema": {"type": "string", "description": "e.g. order.schema.json"},
+        "document": {"description": "the JSON value to check"}
+      }
+    }
+  },
+  {
+    "name": "markdown_render",
+    "program": "render.kio",
+    "grants": "render.grants",
+    "description": "Render Markdown (CommonMark subset) to HTML safe to embed: raw HTML is shown as text, only http, https and mailto links.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {"markdown": {"type": "string"}},
+      "required": ["markdown"]
+    }
+  },
+  {
+    "name": "file_diff",
+    "program": "filediff.kio",
+    "grants": "filediff.grants",
+    "description": "Unified diff (as diff -u) of two text files in the shared files directory.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "a": {"type": "string", "description": "e.g. v1/app.toml"},
+        "b": {"type": "string"},
+        "context": {"type": "integer", "minimum": 0, "maximum": 100},
+        "max_edits": {"type": "integer", "minimum": 1, "maximum": 4000}
+      },
+      "required": ["a", "b"]
+    }
+  },
+  {
+    "name": "cron_next",
+    "program": "schedule.kio",
+    "grants": "schedule.grants",
+    "description": "The next fire times (UTC) of a 5-field cron expression, from now or from `after`.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "cron": {"type": "string", "description": "e.g. */15 9-17 * * MON-FRI or @daily"},
+        "count": {"type": "integer", "minimum": 1, "maximum": 100},
+        "after": {"type": "string", "description": "RFC 3339, e.g. 2026-12-01T08:00:00Z"}
+      },
+      "required": ["cron"]
+    }
+  }
+]

@@ -180,6 +180,8 @@ KIO=../kiolang/target/release/kio ./test.sh
 
 [examples/etl](examples/etl) is a nightly CSV import built from eight kiolang libraries (csv, jsonschema, datetime, sqlmigrate, diff, template, config, log), all vendored: rows validated against a JSON Schema with dates normalised, each table replaced in one transaction or the source refused, and a report of what changed since the last night; a fixed `--clock` replays a night byte for byte. It needs kio 0.1.15 (kiolang 65dcd5a) or later.
 
+[examples/agent-tools](examples/agent-tools) is five tools an AI agent calls over MCP, each a kio program on one vendored library (csv, jsonschema, markdown, diff, cron) with its own grants: a CSV query on a read-only dataset, JSON Schema validation, safe Markdown rendering, a file diff and cron's next runs. `kio mcp` runs no programs, so a small operator server (serve.py) runs each call with the tool's grants and shows each tool's authority to the agent. It needs kio 0.1.15 or later.
+
 ## License
 
 MIT or Apache-2.0, as kiolang.

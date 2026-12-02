@@ -1,0 +1,7 @@
+# kiolang libs/, vendored unchanged (../../vendor/README.md). One file serves every tool here;
+# a name a tool does not declare is ignored.
+csv         ../../vendor/csv.kio  sha256:43e7b46f818ea9ea846bca3575821e7f85c3f8d0e515d032d34c4f18b342da2f
+cron        ../../vendor/cron.kio  sha256:e7336dc3fae4ef753189308b8a2e0c6d8a633fd323a91f79d38c8aee06faf22d
+diff        ../../vendor/diff.kio  sha256:76f5be73ad8425a7e20574b89b2612ca412d868c6c1843b39d789e7ecda62f8e
+jsonschema  ../../vendor/jsonschema.kio  sha256:988d99436755c91b323ca18215bf6985efdd942e30e01fe4e2a3fe7e564eb8d5
+markdown    ../../vendor/markdown.kio  sha256:99112ef95340fc3ae442f3119566632367233e6255a8a981287341d284c2668e

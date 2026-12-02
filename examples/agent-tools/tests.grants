@@ -1,0 +1,5 @@
+# kio test <tool>.kio --grants tests.grants: every tool's tests. A test gets only the grants its
+# parameters name; a Clock is kio test's fixed 2026-01-01T00:00:00Z.
+--dir data=data:ro
+--dir schemas=schemas:ro
+--dir files=files:ro
