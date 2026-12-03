@@ -1,5 +1,5 @@
 # libs/router, vendored from kiolang (../../vendor/README.md).
-router  ../../vendor/router.kio  sha256:1629e1fa4dfc7a54c9bbf64e4b01e4677e44663ff41c9734a410a608261eccac
+router  ../../vendor/router.kio  sha256:37c407ef94c330e28024c8651fe0fb55dbaea72d30e9488be0fba9b1f28b5d50
 # libs/sqlmigrate, vendored from kiolang (F1.4).
 sqlmigrate  ../../vendor/sqlmigrate.kio  sha256:f7d9507045c555ce35f2d026988859e2c8a18e95153fb7241e49b878bf2e4987
 # libs/jobqueue, vendored from kiolang (LIB25): the queue under flow.kio.

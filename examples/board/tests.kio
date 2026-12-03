@@ -415,6 +415,26 @@ fn the_login_forms_token_cannot_post(env: site::Env, conf: Dir) {
   assert(body(res).contains("no session: load the form first"), body(res));
 }
 
+// The router refuses a `protected` route without a live session before its handler runs: a route
+// added here with no check of its own is refused the same, and every POST but /login is marked.
+#[test]
+fn a_new_protected_route_is_refused_without_a_session(env: site::Env, conf: Dir) {
+  let st = startup(conf);
+  for r in site::routes() {
+    assert_eq(r.protected, r.method == "POST" && r.pattern != "/login");
+  }
+  let table = [router::get("/open", site::Act::Index), router::protected(router::post("/purge", site::Act::Delete))];
+  let r = req("POST", "/purge", ["origin"], [APP], "");
+  let none = site::matched(table, r, env.sessions, st, session::Loaded::None);
+  assert_eq(none.unwrap_err().status, 403);
+  assert(body(none.unwrap_err()).contains("no session: load the form first"), "no session");
+  let ended = site::matched(table, r, env.sessions, st, session::Loaded::Refused);
+  assert(body(ended.unwrap_err()).contains("your session has ended"), "ended");
+  let elsewhere = req("POST", "/purge", ["origin"], ["http://evil.example"], "");
+  assert(body(site::matched(table, elsewhere, env.sessions, st, session::Loaded::None).unwrap_err()).contains("origin"), "origin");
+  assert_eq(site::matched(table, req("GET", "/open", [], [], ""), env.sessions, st, session::Loaded::None).unwrap().protected, false);
+}
+
 #[test]
 fn bad_forms_say_why(env: site::Env, conf: Dir) {
   migrated(env);

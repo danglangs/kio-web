@@ -2,7 +2,7 @@
 # a name a program does not declare is ignored.
 config      ../../vendor/config.kio  sha256:1cb13b05eef0f98a6b5215a7e9504e0e9cb01b800e676919eee9550592f01381
 sqlmigrate  ../../vendor/sqlmigrate.kio  sha256:f7d9507045c555ce35f2d026988859e2c8a18e95153fb7241e49b878bf2e4987
-router      ../../vendor/router.kio  sha256:1629e1fa4dfc7a54c9bbf64e4b01e4677e44663ff41c9734a410a608261eccac
+router      ../../vendor/router.kio  sha256:37c407ef94c330e28024c8651fe0fb55dbaea72d30e9488be0fba9b1f28b5d50
 url         ../../vendor/url.kio  sha256:8a2c5e0ae520a365741e3fc8f15304f4a79abf5712b399ff20abcad80e6abaca
 jwt         ../../vendor/jwt.kio  sha256:cf6df96888f7c436842178bd5772e7e21a8ee31be28aa1dfe1aca4871c423d61
 cookie      ../../vendor/cookie.kio  sha256:905eb800b7cc2129921dee96e87a9f371a987e479b063d714d94d0b38d83d6f3

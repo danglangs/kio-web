@@ -13,7 +13,7 @@ pub enum Act { Create, Stats, Delete, Go }
 
 pub fn routes() -> List<router::Route<Act>> {
   [router::post("/api/links", Act::Create), router::get("/api/links/:slug", Act::Stats),
-   router::delete("/api/links/:slug", Act::Delete), router::get("/:slug", Act::Go)]
+   router::protected(router::delete("/api/links/:slug", Act::Delete)), router::get("/:slug", Act::Go)]
 }
 
 pub const MAX_BODY: Int = 4096;
@@ -72,6 +72,20 @@ fn limited(hits: Kv, clock: Clock, s: shortlinks::Settings, c: Option<Caller>, p
   }
 }
 
+// The one check for every `protected` route: an admin's verified token (`caller` checked it).
+fn admin_only(c: Option<Caller>) -> Result<(), router::Response> {
+  let Some(who) = c else { return Err(router::unauthorized("shortlinks")); };
+  if !who.admin { return Err(router::error(403, "deleting a link needs a token with role `admin`")); }
+  Ok(())
+}
+
+// The route `r` matches in `table`; a `protected` one only for an admin, before its handler runs.
+// `hits` is handed to the guard, which needs none of it: the token was verified by `caller`
+// (a `Hmac` and a `Clock`, which `dispatch_as` cannot pass).
+pub fn matched(table: List<router::Route<Act>>, r: router::Request, hits: Kv, c: Option<Caller>) -> Result<router::Matched<Act>, router::Response> {
+  router::dispatch_as(table, r, hits, |k: Kv, q: router::Request| admin_only(c))
+}
+
 fn dberr(e: DbErr) -> router::Response { router::error(500, "database: " + e.to_str()) }
 
 // The response to `r`, with its request id and the caller it was served for (`-`: anonymous).
@@ -96,7 +110,7 @@ pub fn handle(db: Db, st: Startup, hits: Kv, clock: Clock, key: Hmac, rng: Rng, 
 }
 
 fn serve(db: Db, st: Startup, hits: Kv, clock: Clock, rng: Rng, c: Option<Caller>, r: router::Request, peer: Str) -> Result<router::Response, router::Response> {
-  let m = router::route(routes(), r)?;
+  let m = matched(routes(), r, hits, c)?;
   if !shortlinks::ready(db) { return Err(router::error(503, "the database schema is not this program's; run migrate.kio first")); }
   let s = st.s;
   match m.action {
@@ -106,7 +120,7 @@ fn serve(db: Db, st: Startup, hits: Kv, clock: Clock, rng: Rng, c: Option<Caller
       let out = match m.action {
         Act::Create => create(db, st, clock, rng, c, r),
         Act::Stats => stats(db, s, router::param(m, "slug")),
-        _ => delete(db, c, router::param(m, "slug")),
+        _ => delete(db, router::param(m, "slug")),
       };
       let res = match out { Ok(x) => x, Err(x) => x };
       Ok(router::with_header(res, "x-ratelimit-remaining", remaining.to_str()))
@@ -157,10 +171,8 @@ fn stats(db: Db, s: shortlinks::Settings, slug: Str) -> Result<router::Response,
   Ok(router::json(200, shortlinks::link_json(s, l)))
 }
 
-// DELETE /api/links/:slug: an admin's token only.
-fn delete(db: Db, c: Option<Caller>, slug: Str) -> Result<router::Response, router::Response> {
-  let Some(who) = c else { return Err(router::unauthorized("shortlinks")); };
-  if !who.admin { return Err(router::error(403, "deleting a link needs a token with role `admin`")); }
+// DELETE /api/links/:slug: `protected`, so only an admin's token gets here.
+fn delete(db: Db, slug: Str) -> Result<router::Response, router::Response> {
   if !shortlinks::remove(db, slug).map_err(dberr)? { return Err(router::error(404, "no link `" + slug + "`")); }
   Ok(router::no_content())
 }

@@ -233,6 +233,21 @@ fn bad_creates_are_refused(e: Env, conf: Dir) {
   assert_eq(router::problems(site::routes()), []);
 }
 
+// The router refuses a `protected` route without an admin, whatever its handler does: a route
+// added here with no check of its own is refused the same, and an open one is not.
+#[test]
+fn a_new_protected_route_is_refused_without_an_admin(e: Env) {
+  let table = [router::get("/api/ping", site::Act::Stats), router::protected(router::post("/api/purge", site::Act::Delete))];
+  let purge = req("POST", "/api/purge", "");
+  let client = Some(site::Caller { sub: "app", admin: false });
+  let admin = Some(site::Caller { sub: "ops", admin: true });
+  assert_eq(err_of(site::matched(table, purge, e.hits, None).unwrap_err()), "401 a valid bearer token is required");
+  assert_eq(err_of(site::matched(table, purge, e.hits, client).unwrap_err()), "403 deleting a link needs a token with role `admin`");
+  assert_eq(site::matched(table, purge, e.hits, admin).unwrap().protected, true);
+  assert_eq(site::matched(table, req("GET", "/api/ping", ""), e.hits, None).unwrap().protected, false);
+  assert_eq(err_of(site::matched(table, req("GET", "/api/purge", ""), e.hits, admin).unwrap_err()), "405 method not allowed");
+}
+
 #[test]
 fn only_an_admin_deletes(e: Env, conf: Dir) {
   migrated(e.db);
@@ -241,6 +256,7 @@ fn only_an_admin_deletes(e: Env, conf: Dir) {
   let _ = call(e, st, req("POST", "/api/links", "{\"url\": \"http://a.example/\", \"slug\": \"gone\"}"));
   let anon = call(e, st, req("DELETE", "/api/links/gone", ""));
   assert_eq(err_of(anon), "401 a valid bearer token is required");
+  assert_eq(call(e, st, req("GET", "/gone", "")).status, 301);
   assert_eq(router::res_header(anon, "www-authenticate"), Some("Bearer realm=\"shortlinks\""));
   assert_eq(err_of(call(e, st, authed("DELETE", "/api/links/gone", token(e.key, e.clock, s, "app", "client")))), "403 deleting a link needs a token with role `admin`");
   let admin = token(e.key, e.clock, s, "ops", "admin");

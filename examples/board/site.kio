@@ -24,10 +24,10 @@ pub enum Act { Index, Style, Feed, Thread, Start, Reply, LoginForm, Login, Logou
 
 pub fn routes() -> List<router::Route<Act>> {
   [router::get("/", Act::Index), router::get("/style.css", Act::Style), router::get("/feed.xml", Act::Feed),
-   router::get("/t/:id", Act::Thread), router::post("/t", Act::Start), router::post("/t/:id", Act::Reply),
-   router::get("/login", Act::LoginForm), router::post("/login", Act::Login), router::post("/logout", Act::Logout),
-   router::get("/p/:id/edit", Act::EditForm), router::post("/p/:id/edit", Act::Edit), router::post("/p/:id/delete", Act::Delete),
-   router::post("/p/:id/hide", Act::Hide), router::post("/p/:id/unhide", Act::Unhide)]
+   router::get("/t/:id", Act::Thread), router::protected(router::post("/t", Act::Start)), router::protected(router::post("/t/:id", Act::Reply)),
+   router::get("/login", Act::LoginForm), router::post("/login", Act::Login), router::protected(router::post("/logout", Act::Logout)),
+   router::get("/p/:id/edit", Act::EditForm), router::protected(router::post("/p/:id/edit", Act::Edit)), router::protected(router::post("/p/:id/delete", Act::Delete)),
+   router::protected(router::post("/p/:id/hide", Act::Hide)), router::protected(router::post("/p/:id/unhide", Act::Unhide))]
 }
 
 // A form is at most `posts.max_body` (4,000 at most) bytes of text, three times that encoded.
@@ -160,14 +160,26 @@ fn from_site(st: Startup, r: router::Request) -> Result<(), router::Response> {
   from.map_err(|e| refused(st, e))
 }
 
-// Every POST but /login: from the site, with a live session and that session's form token.
-pub fn guard(key: Hmac, clock: Clock, st: Startup, loaded: session::Loaded, r: router::Request) -> Result<Posted, router::Response> {
+// The check for every `protected` route (every POST but /login): from the site, with a live session.
+fn live_session(st: Startup, loaded: session::Loaded, r: router::Request) -> Result<(), router::Response> {
   from_site(st, r)?;
-  let x = match loaded {
-    session::Loaded::Live(x) => x,
-    session::Loaded::Refused => return Err(fail(st, 403, "your session has ended; load the page again")),
-    session::Loaded::None => return Err(fail(st, 403, "no session: load the form first")),
-  };
+  match loaded {
+    session::Loaded::Live(_) => Ok(()),
+    session::Loaded::Refused => Err(fail(st, 403, "your session has ended; load the page again")),
+    session::Loaded::None => Err(fail(st, 403, "no session: load the form first")),
+  }
+}
+
+// The route `r` matches in `table`; a `protected` one only from the site with a live session,
+// before its handler runs. `sessions` is handed to the guard, which needs none of it: the session
+// was loaded by `handle` (`session::load` needs a `Clock`, which `dispatch_as` cannot pass).
+pub fn matched(table: List<router::Route<Act>>, r: router::Request, sessions: Kv, st: Startup, loaded: session::Loaded) -> Result<router::Matched<Act>, router::Response> {
+  router::dispatch_as(table, r, sessions, |k: Kv, q: router::Request| live_session(st, loaded, q))
+}
+
+// A protected POST's form and its session's form token (`matched` found the session live).
+pub fn guard(key: Hmac, clock: Clock, st: Startup, loaded: session::Loaded, r: router::Request) -> Result<Posted, router::Response> {
+  let session::Loaded::Live(x) = loaded else { return Err(fail(st, 403, "no session: load the form first")); };
   let f = if r.body.len() == 0 { [] } else { router::form(r)? };
   csrf::check(key, x.id, csrf::submitted(r, f).unwrap_or(""), clock.now_ms(), st.s.csrf_max_age_s * 1000).map_err(|e| refused(st, e))?;
   Ok(Posted { x: x, f: f })
@@ -228,18 +240,18 @@ pub fn handle(env: Env, st: Startup, r: router::Request, peer: Str) -> Served {
     Err(early) => early,
     Ok(r2) => match per_address(env.hits, env.clock, st, peer) {
       Err(x) => x,
-      Ok(_) => match router::route(routes(), r2) {
-        Err(x) => x,
-        Ok(m) => match m.action {
-          Act::Style => router::with_header(router::respond(200, "text/css; charset=utf-8", st.css.to_bytes()), "cache-control", "public, max-age=3600"),
-          _ => match session::load(env.sessions, store(st.s), env.clock, router::cookies(r2)) {
-            Err(e) => store_err(st, e),
-            Ok(loaded) => {
-              if let Some(u) = user_of(loaded) { client = u; }
-              match serve(env, st, loaded, m, r2) { Ok(x) => x, Err(x) => x }
-            }
-          },
-        },
+      Ok(_) => match session::load(env.sessions, store(st.s), env.clock, router::cookies(r2)) {
+        Err(e) => store_err(st, e),
+        Ok(loaded) => {
+          if let Some(u) = user_of(loaded) { client = u; }
+          match matched(routes(), r2, env.sessions, st, loaded) {
+            Err(x) => x,
+            Ok(m) => match m.action {
+              Act::Style => router::with_header(router::respond(200, "text/css; charset=utf-8", st.css.to_bytes()), "cache-control", "public, max-age=3600"),
+              _ => match serve(env, st, loaded, m, r2) { Ok(x) => x, Err(x) => x },
+            },
+          }
+        }
       },
     },
   };
