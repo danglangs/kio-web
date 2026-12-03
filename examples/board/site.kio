@@ -183,8 +183,14 @@ fn too_many(st: Startup, d: ratelimit::Decision) -> router::Response {
   router::with_header(fail(st, 429, "too many requests; try again in " + secs + " s"), "retry-after", secs)
 }
 
+// A bucket others changed under each of libs/ratelimit's tries (`Busy`) is a key taking many
+// requests at once: a 429 to retry in a second, not a 503 (A1 load: 64 clients behind one address).
 fn spend(hits: Kv, clock: Clock, st: Startup, l: ratelimit::Limit, key: Str) -> Result<(), router::Response> {
-  let d = ratelimit::allow(hits, clock, l, key).map_err(|e| fail(st, 503, "rate limit store: " + ratelimit::err_to_str(e)))?;
+  let d = match ratelimit::allow(hits, clock, l, key) {
+    Ok(d) => d,
+    Err(ratelimit::RlErr::Busy) => return Err(router::with_header(fail(st, 429, "too many requests at once; try again in 1 s"), "retry-after", "1")),
+    Err(e) => return Err(fail(st, 503, "rate limit store: " + ratelimit::err_to_str(e))),
+  };
   if d.ok { Ok(()) } else { Err(too_many(st, d)) }
 }
 

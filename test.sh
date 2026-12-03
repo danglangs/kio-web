@@ -36,4 +36,5 @@ KIO="$KIO" examples/agent-tools/test.sh
 KIO="$KIO" examples/shortlinks/test.sh
 KIO="$KIO" examples/filedrop/test.sh
 KIO="$KIO" examples/board/test.sh
+KIO="$KIO" examples/board/load.sh 8 3 4 >/dev/null 2>&1 || { KIO="$KIO" examples/board/load.sh 8 3 4 | tail -5; exit 1; }
 echo ok
