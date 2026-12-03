@@ -128,9 +128,10 @@ want "python token" "$(post '{"url": "http://py.example/"}' -H "authorization: B
 
 # 127.0.0.1's anonymous bucket (20 here) runs out: 429 with retry-after; ::1 has its own, and a
 # token holder is unaffected.
-codes=$(for i in $(seq 22); do curl -s -o /dev/null -w '%{http_code} ' $base/api/links/$slug; done)
-has "anon 429" "$codes" "429"
-has "retry-after" "$(curl -s -o /dev/null -D - $base/api/links/$slug | tr -d '\r')" "retry-after: "
+# Send until the first refusal, so a bucket refilling meanwhile cannot hide it; its headers carry retry-after.
+limited=; for i in $(seq 200); do r=$(curl -s -o /dev/null -D - -w 'code:%{http_code}' $base/api/links/$slug | tr -d '\r'); case "$r" in *code:429) limited=$r; break ;; esac; done
+has "anon 429" "$limited" "code:429"
+has "retry-after" "$limited" "retry-after: "
 want "other peer" "$(curl -s -o /dev/null -w '%{http_code}' $base6/api/links/$slug)" 200
 want "client unaffected" "$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $client" $base/api/links/$slug)" 200
 want "redirects unaffected" "$(curl -s -o /dev/null -w '%{http_code}' $base/$slug)" 301

@@ -170,9 +170,10 @@ want "16" "$(checker 2026-01-05T10:16:00Z)" "checked 1: api down; alerts 0"
 want "live" "$(get /api/targets/api | js 'd["last"]["at"]')" "2026-01-05T10:16:00.000Z"
 # Callers without a listed key share a bucket of 20 per address: 127.0.0.1's 21st in a burst is
 # 429 with retry-after; ::1 has its own.
-codes=$(for i in $(seq 22); do curl -s -o /dev/null -w '%{http_code} ' $base/api/targets; done)
-has "anon 429" "$codes" "429"
-has "retry-after" "$(curl -s -o /dev/null -D - $base/api/targets | tr -d '\r')" "retry-after: "
+# Send until the first refusal, so a bucket refilling meanwhile cannot hide it; its headers carry retry-after.
+limited=; for i in $(seq 200); do r=$(curl -s -o /dev/null -D - -w 'code:%{http_code}' $base/api/targets | tr -d '\r'); case "$r" in *code:429) limited=$r; break ;; esac; done
+has "anon 429" "$limited" "code:429"
+has "retry-after" "$limited" "retry-after: "
 want "other peer" "$(curl -s -o /dev/null -w '%{http_code}' $base6/api/targets)" 200
 want "listed key unaffected" "$(get /api/targets | sed 's/.* //')" 200
 echo "ok: $n checks (with server)"

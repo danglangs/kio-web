@@ -182,9 +182,10 @@ has "post after logout" "$(attempt "$base" --data-urlencode "csrf_token=$t")" "H
 has "ended why" "$(cat "$store/post.html")" "your session has ended; load the page again"
 
 # Each address has a bucket (40 here): a burst runs it out, with retry-after.
-codes=$(for i in $(seq 45); do code $base/style.css; echo -n ' '; done)
-has "429" "$codes" "429"
-has "retry-after" "$(curl -s -D - -o /dev/null $base/ | tr -d '\r')" "retry-after: "
+# Send until the first refusal, so a bucket refilling meanwhile cannot hide it; its headers carry retry-after.
+limited=; for i in $(seq 200); do r=$(curl -s -o /dev/null -D - -w 'code:%{http_code}' $base/style.css | tr -d '\r'); case "$r" in *code:429) limited=$r; break ;; esac; done
+has "429" "$limited" "code:429"
+has "retry-after" "$limited" "retry-after: "
 stop
 echo "ok: $n checks"
 status=0

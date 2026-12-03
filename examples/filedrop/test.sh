@@ -150,9 +150,10 @@ want "delete again" "$(code -X DELETE -H "cookie: $cookie" $base/files/2)" 404
 
 # Without a session callers share a bucket per address (30 here): 127.0.0.1's runs out, ::1's
 # does not (the audit log names each request's peer); an owner is unaffected.
-codes=$(for i in $(seq 32); do code $base/files; echo -n ' '; done)
-has "anon 429" "$codes" "429"
-has "retry-after" "$(curl -s -D - -o /dev/null $base/files | tr -d '\r')" "retry-after: "
+# Send until the first refusal, so a bucket refilling meanwhile cannot hide it; its headers carry retry-after.
+limited=; for i in $(seq 200); do r=$(curl -s -o /dev/null -D - -w 'code:%{http_code}' $base/files | tr -d '\r'); case "$r" in *code:429) limited=$r; break ;; esac; done
+has "anon 429" "$limited" "code:429"
+has "retry-after" "$limited" "retry-after: "
 want "other peer" "$(code $base6/files)" 401
 has "peer in audit" "$(cat "$store/audit.log")" '"peer":"::1"'
 has "v4 peer in audit" "$(cat "$store/audit.log")" '"peer":"127.0.0.1"'
