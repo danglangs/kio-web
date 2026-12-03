@@ -166,7 +166,7 @@ pub fn guard(key: Hmac, clock: Clock, st: Startup, loaded: session::Loaded, r: r
 pub fn login_guard(key: Hmac, clock: Clock, st: Startup, r: router::Request) -> Result<List<url::Param>, router::Response> {
   from_site(st, r)?;
   let f = if r.body.len() == 0 { [] } else { router::form(r)? };
-  let cookies = router::header(r, "cookie").unwrap_or("");
+  let cookies = router::cookies(r);
   csrf::check_pre(key, cookies, csrf::submitted(r, f).unwrap_or(""), clock.now_ms(), st.s.csrf_max_age_s * 1000).map_err(|e| refused(st, e))?;
   Ok(f)
 }
@@ -214,7 +214,7 @@ pub fn handle(env: Env, st: Startup, r: router::Request, peer: Str) -> Served {
         Err(x) => x,
         Ok(m) => match m.action {
           Act::Style => router::with_header(router::respond(200, "text/css; charset=utf-8", st.css.to_bytes()), "cache-control", "public, max-age=3600"),
-          _ => match session::load(env.sessions, store(st.s), env.clock, router::header(r2, "cookie").unwrap_or("")) {
+          _ => match session::load(env.sessions, store(st.s), env.clock, router::cookies(r2)) {
             Err(e) => store_err(st, e),
             Ok(loaded) => {
               if let Some(u) = user_of(loaded) { client = u; }
@@ -237,11 +237,10 @@ fn serve(env: Env, st: Startup, loaded: session::Loaded, m: router::Matched<Act>
       Act::Thread => thread(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::param_int(m, "id")?, r)?,
       _ => index(env.db, st, reader(env.csrf, env.clock, st, loaded)?, r)?,
     };
-    // A cookie naming no live session (expired, logged out) is cleared, and the page shown anonymously.
+    // A cookie naming no live session (expired, logged out) is cleared, and the page shown
+    // anonymously; beside the login form's `__Host-csrf` cookie, as a second `set-cookie`.
     return Ok(match loaded {
-      session::Loaded::Refused => if router::res_header(res, "set-cookie").is_none() {
-        router::with_header(res, "set-cookie", session::clear_cookie(store(st.s)).map_err(|e| store_err(st, e))?)
-      } else { res },
+      session::Loaded::Refused => router::add_header(res, "set-cookie", session::clear_cookie(store(st.s)).map_err(|e| store_err(st, e))?),
       _ => res,
     });
   }

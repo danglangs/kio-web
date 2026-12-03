@@ -118,6 +118,9 @@ has "host cookie" "$heads" "set-cookie: $c; Path=/; Secure; HttpOnly; SameSite=L
 has "key is the hash" "$(cat "$store/audit.log")" "\"session:$(printf '%s' "${c#__Host-session=}" | openssl dgst -sha256 -r | cut -c1-64)\""
 want "no id in audit" "$(grep -c -e "${c#__Host-session=}" -e "$nonce" "$store/audit.log" || true)" 0
 
+# Cookies split across headers, as a proxy forwarding HTTP/2 crumbs unjoined sends them.
+has "split cookie headers" "$(curl -s -H 'cookie: theme=dark' -H "cookie: $c" $base/)" "<span>alice</span>"
+
 # A thread whose title and post are XSS payloads, then a reply.
 page=$(curl -s -H "cookie: $c" $base/)
 has "logged in" "$page" "<span>alice</span> <button>Log out</button>"
@@ -178,6 +181,11 @@ has "logout clears" "$heads" "set-cookie: __Host-session=; Path=/; Max-Age=0;"
 heads=$(curl -s -D - -o "$store/after.html" -H "cookie: $c" $base/ | tr -d '\r')
 has "anonymous after" "$(cat "$store/after.html")" '<a href="/login">Log in</a> to post.'
 has "cookie cleared" "$heads" "set-cookie: __Host-session=; Path=/; Max-Age=0;"
+# The login form with the dead cookie: two set-cookie in one response, the form's and the clearing.
+heads=$(curl -s -D - -o /dev/null -H "cookie: $c" $base/login | tr -d '\r')
+want "login form cookies" "$(echo "$heads" | grep -c '^set-cookie: ')" 2
+has "login form csrf cookie" "$heads" "set-cookie: __Host-csrf="
+has "login form clears" "$heads" "set-cookie: __Host-session=; Path=/; Max-Age=0;"
 has "post after logout" "$(attempt "$base" --data-urlencode "csrf_token=$t")" "HTTP/1.1 403"
 has "ended why" "$(cat "$store/post.html")" "your session has ended; load the page again"
 

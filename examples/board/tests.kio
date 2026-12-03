@@ -330,10 +330,31 @@ fn logout_ends_the_session(env: site::Env, conf: Dir) {
   let again = post(env, st, c, "/t", "csrf_token=" + t + "&title=hi&body=there");
   assert_eq(again.status, 403);
   assert(body(again).contains("your session has ended; load the page again"), body(again));
+  // The login form with the dead cookie: the form's `__Host-csrf` and the clearing value, two
+  // `set-cookie` in one response.
+  let lf = get(env, st, c, "/login");
+  let sets = lf.headers.filter(|h| h.name == "set-cookie").map(|h| h.value);
+  assert_eq(sets.len(), 2);
+  assert(sets[0].starts_with("__Host-csrf="), sets[0]);
+  assert_eq(sets[1], "__Host-session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax");
   // Logout is a form post too: no token, no logout.
   let d = login(env, st, "bob");
   assert_eq(post(env, st, d, "/logout", "").status, 403);
   assert_eq(env.sessions.keys("").unwrap().len(), 1);
+}
+
+#[test]
+fn cookies_split_across_headers(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  // A proxy forwarding HTTP/2 cookie crumbs unjoined: each cookie the board reads in a second header.
+  let f = get(env, st, "", "/login");
+  let r = req("POST", "/login", ["origin", "cookie", "cookie", "content-type"], [APP, "theme=dark", jar(f), FORM],
+    "csrf_token=" + token_in(f) + "&login_token=" + jwt_for(env, "alice"));
+  let res = call(env, st, r);
+  assert_eq(res.status, 303);
+  let page = call(env, st, req("GET", "/", ["cookie", "cookie"], ["theme=dark", jar(res)], ""));
+  assert(body(page).contains("<span>alice</span>"), body(page));
 }
 
 #[test]

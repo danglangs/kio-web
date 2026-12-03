@@ -7,7 +7,7 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 
 | File | From |
 |---|---|
-| router.kio | kiolang `libs/router/router.kio` (LIB2); re-copied at LIB40, where it declares `mod url;`; re-copied at LIB42 (`redirect`, `unauthorized_because`); examples/filedrop; re-copied at LIB52 (`form`, `html_error`, `error_message`, `errors_with`) |
+| router.kio | kiolang `libs/router/router.kio` (LIB2); re-copied at LIB40, where it declares `mod url;`; re-copied at LIB42 (`redirect`, `unauthorized_because`); examples/filedrop; re-copied at LIB52 (`form`, `html_error`, `error_message`, `errors_with`); re-copied at LIB56 (`cookies`: every `Cookie` header joined; `add_header` for repeated `set-cookie`) |
 | sqlmigrate.kio | kiolang `libs/sqlmigrate/sqlmigrate.kio` (LIB8), used by examples/flow since F1.4; examples/filedrop |
 | jobqueue.kio | kiolang `libs/jobqueue/jobqueue.kio` (LIB25), the queue under examples/flow |
 | config.kio | kiolang `libs/config/config.kio` (LIB29, LIB32), used by examples/monitor (LIB31) and examples/etl; examples/filedrop; re-copied at LIB46 (`doc_str_list`, `doc_str_list_opt`) |
@@ -27,7 +27,7 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | diff.kio | kiolang `libs/diff/diff.kio` (LIB30), used by examples/etl |
 | cookie.kio | kiolang `libs/cookie/cookie.kio` (LIB43, copied at LIB45, kiolang cb60a66), used by examples/filedrop (declared by session since LIB48); declares `mod datetime;`; re-copied at LIB46 (`sign_until`, `verify_at`, kiolang 6ad9930) |
 | session.kio | kiolang `libs/session/session.kio` (LIB48, kiolang 21fbaae), used by examples/filedrop and examples/board; declares `mod cookie;`; re-copied at LIB49 (`load` returns `Loaded`, `ends_at`, kiolang c2d0b7c) |
-| csrf.kio | kiolang `libs/csrf/csrf.kio` (LIB50, copied at LIB51, kiolang 5ae8f23), used by examples/board; declares `mod router;` and `mod url;`; re-copied at LIB52 (`same_origin_host`; `submitted(r, form)` takes the parsed fields); re-copied at LIB54 (`pre_token`, `check_pre`: a login form without a session; declares `mod cookie;` too) |
+| csrf.kio | kiolang `libs/csrf/csrf.kio` (LIB50, copied at LIB51, kiolang 5ae8f23), used by examples/board; declares `mod router;` and `mod url;`; re-copied at LIB52 (`same_origin_host`; `submitted(r, form)` takes the parsed fields); re-copied at LIB54 (`pre_token`, `check_pre`: a login form without a session; declares `mod cookie;` too); re-copied at LIB56 (`token`/`pre_token` refuse a `now_ms` of 16 digits or more) |
 | multipart.kio | kiolang `libs/multipart/multipart.kio` (LIB44 with P21, copied at LIB45, kiolang cb60a66), used by examples/filedrop |
 
 Every file copied at kiolang 65dcd5a (LIB32-LIB34, L37-L39), every `kio.deps` re-pinned. What

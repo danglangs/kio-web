@@ -46,7 +46,7 @@ pub struct Caller { session: session::Session, owner: Str }
 
 pub fn caller(sessions: Kv, clock: Clock, s: filedrop::Settings, r: router::Request) -> Result<Option<Caller>, router::Response> {
   let st = store(s);
-  let loaded = session::load(sessions, st, clock, router::header(r, "cookie").unwrap_or("")).map_err(store_err)?;
+  let loaded = session::load(sessions, st, clock, router::cookies(r)).map_err(store_err)?;
   let x = match loaded {
     session::Loaded::None => return Ok(None),
     session::Loaded::Refused => return Err(refused("session refused: unknown or expired; log in again")),
@@ -124,7 +124,7 @@ fn limited(hits: Kv, clock: Clock, s: filedrop::Settings, owner: Option<Str>, pe
 // bucket has room (looked at here, spent by a refused cookie in `serve`), so forged ids reach the
 // store no faster than `anon_per_s`. An owner on an address sending them waits too.
 fn gate(hits: Kv, clock: Clock, s: filedrop::Settings, r: router::Request, peer: Str) -> Result<(), router::Response> {
-  let Some(_) = cookie::get(cookie::parse(router::header(r, "cookie").unwrap_or("")), store(s).name) else { return Ok(()); };
+  let Some(_) = cookie::get(cookie::parse(router::cookies(r)), store(s).name) else { return Ok(()); };
   let l = refused_limit(s);
   let k = l.prefix + ratelimit::peer_key(peer);
   let state = hits.get(k).map_err(|e| router::error(503, "rate limit store: " + e.to_str()))?;
