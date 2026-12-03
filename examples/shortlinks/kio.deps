@@ -7,5 +7,5 @@ encoding    ../../vendor/encoding.kio  sha256:ae870d586e7af2575877100f0d03e256a5
 jsonschema  ../../vendor/jsonschema.kio  sha256:c1e209e632bc3fac31eed9f0e08804eac546821d33d7a01c8dcbb4d3458faa89
 router      ../../vendor/router.kio  sha256:1629e1fa4dfc7a54c9bbf64e4b01e4677e44663ff41c9734a410a608261eccac
 jwt         ../../vendor/jwt.kio  sha256:cf6df96888f7c436842178bd5772e7e21a8ee31be28aa1dfe1aca4871c423d61
-ratelimit   ../../vendor/ratelimit.kio  sha256:7ce3eb05d485027ea4f45b0e393a6716c6094c37e3d338e29985661c9fcdf71b
+ratelimit   ../../vendor/ratelimit.kio  sha256:84b9b4065e2d0ee30976a64ae418e1c5f2f7732ec3ac1bcf2d9a54149cddb45b
 log         ../../vendor/log.kio  sha256:b33d9e691a80678efc65ed06718c22243d917c8b5471ab67677e8777eaeaf6ab

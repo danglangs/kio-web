@@ -76,7 +76,7 @@ jwt::verify            : key verify, clock now_ms
 jwt::verify_at         : key verify
 log::request_id        : rng bytes
 log::request_id_of     : rng bytes
-ratelimit::allow       : kv get swap, clock now_ms
+ratelimit::allow_or_refuse : kv get swap, clock now_ms
 router::request        : req body header_names header_values method target
 router::send           : res send
 session::create        : kv swap, clock now_ms, rng bytes
@@ -162,7 +162,7 @@ A1 (kiolang 371e0b0, Apple M3 Max, 16 cores; three runs each, ranges):
 | 128 x 5, open | 2,196-2,241 | 0.43-0.45 s | 8-14 | 0-1 | 0 | 23.8-25.4 / 28.0-28.8 / 31.8-34.9 | 22.4-24.2 / 27.0-27.9 / 30.1-32.3 |
 | 16 x 10, shipped | 545 | 0.09 s | 488 | 0 | 0 | 2.7-2.8 / 4.7-4.8 / 5.8-6.2 | 2.3-2.4 / 3.8-4.1 / 4.7-6.0 |
 
-Fuel per request (median, from the audit log's `fuel_used`, matched to the access line by `req N`): `GET /login` 0.58 M, `POST /login` 0.71 M (0.89 M with the sweep, A1 step 5), `GET /` 0.69 M, a one-line reply 0.67 M, `GET /t/:id` with 20 short posts 1.64 M, an edit 0.68 M, a delete 0.66 M, a 429 0.52-0.58 M. The open runs' 429s are libs/ratelimit's `Busy` (the one address's bucket changed under each of its 8 tries), which the board answers as a 429 with `retry-after: 1`; before A1 they were 503s (14-25 of 2,100 at 64 clients). The raced post ended deleted once in every open run, the other racers 404 or 409 (an edit that lost to the delete between its check and its write).
+Fuel per request (median, from the audit log's `fuel_used`, matched to the access line by `req N`): `GET /login` 0.58 M, `POST /login` 0.71 M (0.89 M with the sweep, A1 step 5), `GET /` 0.69 M, a one-line reply 0.67 M, `GET /t/:id` with 20 short posts 1.64 M, an edit 0.68 M, a delete 0.66 M, a 429 0.52-0.58 M. The open runs' 429s are libs/ratelimit's `Busy` (the one address's bucket changed under each of its 8 tries), which the board answers with `allow_or_refuse` as a 429 with `retry-after: 1`; before A1 they were 503s (14-25 of 2,100 at 64 clients). The raced post ended deleted once in every open run, the other racers 404 or 409 (an edit that lost to the delete between its check and its write).
 
 ## Failures
 
