@@ -237,8 +237,8 @@ fn serve(env: Env, st: Startup, loaded: session::Loaded, m: router::Matched<Act>
   if csrf::safe(r.method) {
     let res = match m.action {
       Act::LoginForm => login_form(env.clock, env.rng, env.csrf, st, loaded)?,
-      Act::Thread => thread(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::param_int(m, "id")?, r, 200, blank(board::reply_form(st.s)))?,
-      Act::EditForm => edit_form(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::param_int(m, "id")?)?,
+      Act::Thread => thread(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::path_int(m, "id")?, r, 200, blank(board::reply_form(st.s)))?,
+      Act::EditForm => edit_form(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::path_int(m, "id")?)?,
       _ => index(env.db, st, reader(env.csrf, env.clock, st, loaded)?, r, 200, blank(board::thread_form(st.s)))?,
     };
     // A cookie naming no live session (expired, logged out) is cleared, and the page shown
@@ -258,23 +258,23 @@ fn serve(env: Env, st: Startup, loaded: session::Loaded, m: router::Matched<Act>
     _ => {
       let Some(user) = p.x.data.get_str("user") else { return Err(fail(st, 403, "log in to post")); };
       match m.action {
-        Act::Delete => return delete(env.db, env.clock, st, user, router::param_int(m, "id")?),
-        Act::Hide => return moderate(env.db, st, user, router::param_int(m, "id")?, true),
-        Act::Unhide => return moderate(env.db, st, user, router::param_int(m, "id")?, false),
+        Act::Delete => return delete(env.db, env.clock, st, user, router::path_int(m, "id")?),
+        Act::Hide => return moderate(env.db, st, user, router::path_int(m, "id")?, true),
+        Act::Unhide => return moderate(env.db, st, user, router::path_int(m, "id")?, false),
         _ => {}
       }
       per_poster(env.hits, env.clock, st, user)?;
       match m.action {
         Act::Start => start(env.db, env.clock, env.csrf, st, p.x, user, p.f, r),
-        Act::Edit => edit(env.db, env.clock, env.csrf, st, p.x, user, router::param_int(m, "id")?, p.f),
-        _ => reply(env.db, env.clock, env.csrf, st, p.x, user, router::param_int(m, "id")?, p.f, r),
+        Act::Edit => edit(env.db, env.clock, env.csrf, st, p.x, user, router::path_int(m, "id")?, p.f),
+        _ => reply(env.db, env.clock, env.csrf, st, p.x, user, router::path_int(m, "id")?, p.f, r),
       }
     }
   }
 }
 
 fn page_of(q: Map<Str, List<Str>>, last: Int) -> Result<Int, router::Response> {
-  router::query_int(q, "page", 1, 1, last.max(1))
+  router::query_int(q, "page", 1, last.max(1), 1)
 }
 
 fn pages(page: Int, last: Int) -> Json {
