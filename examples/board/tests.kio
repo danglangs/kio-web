@@ -728,3 +728,31 @@ fn a_full_database_saves_nothing(env: site::Env, conf: Dir) {
   assert_eq(env.db.query("SELECT posts FROM threads", []).unwrap()[0][0].as_int(), Some(n + 1));
   assert_eq(get(env, st, c, "/t/" + id.to_str()).status, 200);
 }
+
+// ---- abandoned sessions
+
+// 40 sessions abandoned (their browsers never come back), then, past the idle timeout, logins:
+// each removes the expired among SWEEP records from a random point, so the store shrinks to the
+// live ones, and no live session is ever removed.
+#[test]
+fn logins_sweep_abandoned_sessions(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  for i in 0..40 { let _ = login(env, st, "gone" + i.to_str()); }
+  assert_eq(env.sessions.keys("session:").unwrap().len(), 40);
+  wait(env.clock, st.s.idle_s * 1000);
+  let mut live: List<Str> = [];
+  for i in 0..20 {
+    live.push(login(env, st, "u" + i.to_str()));
+    // Every session made since the wait still loads.
+    for c in live { assert(body(get(env, st, c, "/")).contains("<span>u"), "live " + i.to_str()); }
+  }
+  let left = env.sessions.keys("session:").unwrap().len();
+  assert(left < 30, "left " + left.to_str());
+  // An unreadable record is removed too, a live one never.
+  env.sessions.set("session:" + "0".repeat(64), "not json".to_bytes()).unwrap();
+  for i in 0..40 { live.push(login(env, st, "v" + i.to_str())); }
+  assert_eq(env.sessions.get("session:" + "0".repeat(64)).unwrap(), None);
+  for c in live { assert_eq(get(env, st, c, "/").status, 200); }
+  assert_eq(env.sessions.keys("session:").unwrap().len(), live.len());
+}

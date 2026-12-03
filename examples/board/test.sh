@@ -28,7 +28,7 @@ mac() { printf "$2" | openssl dgst -sha256 -hmac "$(head -1 "$1")" -binary | ope
 # What each program may do: the server verifies login tokens (token.kio signs them), signs and
 # checks form tokens, and writes posts only through transactions.
 want "server authority" "$("$KIO" check server.kio --grants server.grants | grep '^main ' | sed 's/^main *: //')" \
-    "req body header_names header_values method peer target, res send, db exec query transaction_rows, sessions delete get swap, hits get swap, clock now_ms, login verify, csrf sign verify, rng bytes, out write"
+    "req body header_names header_values method peer target, res send, db exec query transaction_rows, sessions delete get scan swap, hits get swap, clock now_ms, login verify, csrf sign verify, rng bytes, out write"
 want "server init" "$("$KIO" check server.kio --grants server.grants | grep '^init ' | sed 's/^init *: //')" "conf read"
 want "token authority" "$("$KIO" check token.kio --grants token.grants --value sub=x | grep '^main ' | sed 's/^main *: //')" \
     "conf read, login sign, clock now_ms, sub get"

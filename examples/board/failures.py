@@ -141,9 +141,8 @@ check("re-run", migrate(st)[:2] == (0, "applied 2"))
 check("then serves", call(base, "/")[0] == 200)
 p.terminate(); p.wait()
 
-# The session store full (--kv-mb 1): a login is a 503 naming the store; pages and logged-in
-# users go on. libs/session deletes a record only when its cookie comes back expired, so
-# abandoned sessions fill the store (A1 step 5's sweep).
+# The session store full of live sessions (--kv-mb 1): a login is a 503 naming the store; pages
+# and logged-in users go on. (Expired ones are swept at login: tests.kio.)
 st = setup(); migrate(st)
 p, base = start(st, "--kv-mb", "1")
 T, res = tok(st, "u"), None

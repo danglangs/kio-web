@@ -465,7 +465,37 @@ fn login(sessions: Kv, clock: Clock, rng: Rng, key: Hmac, st: Startup, loaded: s
   if sub == "" { return Err(fail(st, 401, "token refused: no `sub`")); }
   if let session::Loaded::Live(x) = loaded { let _ = session::destroy(sessions, store(st.s), x).map_err(|e| store_err(st, e))?; }
   let c = session::create(sessions, store(st.s), clock, rng, Json::obj().with("user", Json::Str(sub))).map_err(|e| store_err(st, e))?;
+  let _ = sweep(sessions, clock, rng, st);
   Ok(router::with_header(router::redirect(303, "/"), "set-cookie", c.set_cookie))
+}
+
+// How many records a login looks at for expired sessions.
+pub const SWEEP: Int = 16;
+
+// libs/session deletes a record only when its cookie comes back expired, so sessions a browser
+// abandons stay; a Kv file has one writer process, so no job beside the server can remove them.
+// Each login (the only writer of new records) removes the expired among SWEEP records from a
+// random point of the store (keys are SHA-256 hex, so uniform; past the last, from the first), and records that do not read as
+// libs/session writes them (`{"c": created, "s": seen, "d": ..}`; its format, not its API: A1
+// FRICTION). An expired session cannot come back to life, so deleting one races with nothing.
+// The records removed.
+fn sweep(kv: Kv, clock: Clock, rng: Rng, st: Startup) -> Result<Int, KvErr> {
+  let s = store(st.s);
+  let now = clock.now_ms();
+  let mut n = 0;
+  // Past the last key, on from the first, so every record is as likely to be looked at.
+  let mut page = kv.scan(s.prefix, Some(s.prefix + rng.bytes(4).to_hex()), SWEEP)?;
+  if page.len() < SWEEP { page.extend(kv.scan(s.prefix, None, SWEEP - page.len())?); }
+  for e in page {
+    let j = e.value.try_to_str().and_then(|t| t.parse_json().ok());
+    let c = j.and_then(|x| x.get_int("c")).unwrap_or(-1);
+    let seen = j.and_then(|x| x.get_int("s")).unwrap_or(-1);
+    if c < 0 || seen < 0 || now - c >= s.absolute_ms || now - seen >= s.idle_ms {
+      kv.delete(e.key)?;
+      n += 1;
+    }
+  }
+  Ok(n)
 }
 
 // POST /logout: the session is deleted, so its cookie, wherever copied, is refused from now on.
