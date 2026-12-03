@@ -38,6 +38,7 @@ def start(st, *extra):
         time.sleep(0.05)
     return p, None
 def call(base, path, c="", f=None, timeout=30):
+    if f is not None and re.fullmatch(r"/t(/\d+)?", path) and "idem" not in f: f = {**f, "idem": os.urandom(16).hex()}  # each post a new form key
     r = urllib.request.Request(base + path, data=urllib.parse.urlencode(f).encode() if f is not None else None, headers={"origin": base, "cookie": c})
     t0 = time.monotonic()
     try: x = op.open(r, timeout=timeout)
@@ -103,14 +104,16 @@ print("locked: a reply waited %.1f s, then 503" % dt)
 
 # SIGKILL while 16 clients post 3.6 KB replies, restarted on the same files: every reply answered
 # 303 is there, the counts match, the file is sound, the session outlives the process. A reply
-# whose answer the kill cut off may be saved too: its client cannot tell, and posting again duplicates it.
+# whose answer the kill cut off may be saved too: its client cannot tell, so it posts again, the
+# same form with the same key, and the reply is there once whether or not the first was saved.
 st = setup(); migrate(st)
 p, base = start(st); s, c, _ = login(st, base, "alice"); t = token(base, c)
 call(base, "/t", c, {"csrf_token": t, "title": "x", "body": "x"})
 ok, cut = [], []
+def key(k, i): return "%032x" % (k * 1000 + i)
 def writer(k):
     for i in range(400):
-        s, b, h, dt = call(base, "/t/1", c, {"csrf_token": t, "body": "w%d-%d %s" % (k, i, "- a\n" * 900)}, timeout=10)
+        s, b, h, dt = call(base, "/t/1", c, {"csrf_token": t, "idem": key(k, i), "body": "w%d-%d %s" % (k, i, "- a\n" * 900)}, timeout=10)
         if s == 303: ok.append("w%d-%d" % (k, i))
         elif s == 0: cut.append("w%d-%d" % (k, i)); return
 ws = [threading.Thread(target=writer, args=(k,)) for k in range(16)]
@@ -125,8 +128,12 @@ p, base = start(st)
 s, b, h, dt = call(base, "/", c)
 check("restart: session kept", s == 200 and "<span>alice</span>" in b, s)
 check("restart: post", call(base, "/t/1", c, {"csrf_token": t, "body": "again"})[0] == 303)
+again = [call(base, "/t/1", c, {"csrf_token": t, "idem": key(int(x[1:].split("-")[0]), int(x.split("-")[1])), "body": "w%s %s" % (x[1:], "- a\n" * 900)}) for x in cut + ok[:3]]
+check("resubmitted: answered as saved", all(a[0] == 303 and a[2].get("location", "").startswith("/t/1?page=") for a in again), [a[:2] for a in again if a[0] != 303][:3])
+db = sqlite3.connect(st + "/board.db"); bodies = [r[0].split(" ")[0] for r in db.execute("SELECT body FROM posts")]; db.close()
+check("resubmitted: no duplicate", len(bodies) == len(set(bodies)) and all(x in bodies for x in cut + ok) and len(bodies) == 1 + len(ok) + len(cut) + 1, (len(bodies), len(set(bodies)), len(ok), len(cut)))
 p.terminate(); p.wait()
-print("killed after %d replies: %d cut off, %d of them saved anyway" % (len(ok), len(cut), len([x for x in cut if x in saved])))
+print("killed after %d replies: %d cut off, %d of them saved anyway; all %d posted again, none twice" % (len(ok), len(cut), len([x for x in cut if x in saved]), len(cut)))
 
 # migrate.kio stopped after migration 1 (--calls 2): the server answers 503 "behind" on every
 # page; a re-run applies 2 and the board serves again.
@@ -137,7 +144,7 @@ check("interrupted migrate", rc == 1 and vs == [1], (rc, out, err, vs))
 p, base = start(st)
 s, b, h, dt = call(base, "/")
 check("server behind", s == 503 and "behind this program" in why(b), (s, why(b)))
-check("re-run", migrate(st)[:2] == (0, "applied 2"))
+check("re-run", migrate(st)[:2] == (0, "applied 2, 3"))
 check("then serves", call(base, "/")[0] == 200)
 p.terminate(); p.wait()
 

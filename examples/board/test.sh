@@ -69,7 +69,7 @@ set_cookie() { tr -d '\r' | sed -n 's/^set-cookie: \([^;]*\).*/\1/p'; }
 
 start 0
 want "unmigrated" "$(code $base/)" 503
-want "migrate" "$("$KIO" run migrate.kio --db db="$db" 2>>"$store/stderr")" 'applied 1, 2'
+want "migrate" "$("$KIO" run migrate.kio --db db="$db" 2>>"$store/stderr")" 'applied 1, 2, 3'
 
 # Every page: no script allowed, no framing, no sniffing, not cached.
 heads=$(curl -s -D - -o "$store/index.html" $base/ | tr -d '\r')
@@ -126,12 +126,18 @@ has "split cookie headers" "$(curl -s -H 'cookie: theme=dark' -H "cookie: $c" $b
 page=$(curl -s -H "cookie: $c" $base/)
 has "logged in" "$page" "<span>alice</span> <button>Log out</button>"
 t=$(echo "$page" | csrf_of)
-heads=$(form "$c" "$base" /t --data-urlencode "csrf_token=$t" --data-urlencode "title=<script>alert('t')</script>" \
+k1=$(openssl rand -hex 16); k2=$(openssl rand -hex 16)
+heads=$(form "$c" "$base" /t --data-urlencode "csrf_token=$t" --data-urlencode "idem=$k1" --data-urlencode "title=<script>alert('t')</script>" \
     --data-urlencode $'body=Hello **world** <script>alert(1)</script>\n\n<img src=x onerror=alert(1)> [x](javascript:alert(1)) [ok](https://kio.example/)')
 has "thread 303" "$heads" "HTTP/1.1 303"
 has "thread location" "$heads" "location: /t/1"
-heads=$(form "$c" "$base" /t/1 --data-urlencode "csrf_token=$t" --data-urlencode $'body=A `reply` with "><svg onload=alert(1)> and [y](JaVaScRiPt:alert(1))\r\n\r\n```\n</div><script>alert(2)</script>\n```')
+# The same form posted again (its answer lost): the same 303, no second thread.
+has "thread again" "$(form "$c" "$base" /t --data-urlencode "csrf_token=$t" --data-urlencode "idem=$k1" --data-urlencode "title=again" --data-urlencode "body=again")" "location: /t/1"
+want "one thread" "$(curl -s $base/ | grep -c '<tr><td><a href="/t/')" 1
+want "no key" "$(code -H "cookie: $c" -H "origin: $base" --data-urlencode "csrf_token=$t" --data-urlencode "title=nokey" --data-urlencode "body=x" $base/t)" 400
+heads=$(form "$c" "$base" /t/1 --data-urlencode "csrf_token=$t" --data-urlencode "idem=$k2" --data-urlencode $'body=A `reply` with "><svg onload=alert(1)> and [y](JaVaScRiPt:alert(1))\r\n\r\n```\n</div><script>alert(2)</script>\n```')
 has "reply 303" "$heads" "location: /t/1?page=1#p2"
+has "reply again" "$(form "$c" "$base" /t/1 --data-urlencode "csrf_token=$t" --data-urlencode "idem=$k2" --data-urlencode "body=again")" "location: /t/1?page=1#p2"
 page=$(curl -s $base/t/1)
 has "title escaped" "$page" "<h1>&lt;script&gt;alert(&#39;t&#39;)&lt;/script&gt;</h1>"
 # /feed.xml: the latest threads as Atom, served to anyone; the XSS title is escaped, absolute links
@@ -153,8 +159,8 @@ want "no handler in a tag" "$(echo "$low" | grep -o '<[^>]*>' | grep -c -e 'oner
 has "two posts" "$page" "2 posts."
 # The costliest Markdown libs/markdown names (tabbed list items with lines after, about 6,200 fuel a
 # byte; its bound is 8,000), 4,000 bytes of it, fits server.grants' --fuel (8,000 x 4,000 + the rest).
-want "largest post" "$(code -H "cookie: $c" -H "origin: $base" --data-urlencode "csrf_token=$t" --data-urlencode "body=$(for i in $(seq 300); do printf -- '\t- _\n\t*\n_\n+ `\n'; done | head -c 4000)" $base/t/1)" 303
-want "over max_body" "$(code -H "cookie: $c" -H "origin: $base" --data-urlencode "csrf_token=$t" --data-urlencode "body=$(head -c 4001 /dev/zero | tr '\0' x)" $base/t/1)" 400
+want "largest post" "$(code -H "cookie: $c" -H "origin: $base" --data-urlencode "csrf_token=$t" --data-urlencode "idem=$(openssl rand -hex 16)" --data-urlencode "body=$(for i in $(seq 300); do printf -- '\t- _\n\t*\n_\n+ `\n'; done | head -c 4000)" $base/t/1)" 303
+want "over max_body" "$(code -H "cookie: $c" -H "origin: $base" --data-urlencode "csrf_token=$t" --data-urlencode "idem=$(openssl rand -hex 16)" --data-urlencode "body=$(head -c 4001 /dev/zero | tr '\0' x)" $base/t/1)" 400
 
 # CSRF: the user's cookie from another site, by Origin or Referer, `Origin: null`, without the
 # token, with a token not this session's (a fresh /login's): each 403, nothing posted.
@@ -172,7 +178,7 @@ has "another session why" "$(cat "$store/post.html")" "csrf: the token was not i
 has "forged mac" "$(attempt "$base" --data-urlencode "csrf_token=${t%%.*}.$(mac "$store/other.key" "csrf\\n${t%%.*}\\n${c#__Host-session=}")")" "HTTP/1.1 403"
 has "json body" "$(attempt "$base" -H 'content-type: application/json' -H "x-csrf-token: $t")" "HTTP/1.1 415"
 # From the site by Referer alone (a browser that sends no Origin): taken.
-want "same-site referer" "$(code -H "cookie: $c" -H "referer: $base/" --data-urlencode "csrf_token=$t" --data-urlencode title=second --data-urlencode body=ok $base/t)" 303
+want "same-site referer" "$(code -H "cookie: $c" -H "referer: $base/" --data-urlencode "csrf_token=$t" --data-urlencode "idem=$(openssl rand -hex 16)" --data-urlencode title=second --data-urlencode body=ok $base/t)" 303
 want "threads" "$(curl -s $base/ | grep -c '<tr><td><a href="/t/')" 2
 hasnt "nothing forged" "$(curl -s $base/)" "forged"
 

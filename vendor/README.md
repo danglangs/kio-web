@@ -29,7 +29,7 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | session.kio | kiolang `libs/session/session.kio` (LIB48, kiolang 21fbaae), used by examples/filedrop and examples/board; declares `mod cookie;`; re-copied at LIB49 (`load` returns `Loaded`, `ends_at`, kiolang c2d0b7c); re-copied at LIB60 (`sweep`) |
 | csrf.kio | kiolang `libs/csrf/csrf.kio` (LIB50, copied at LIB51, kiolang 5ae8f23), used by examples/board; declares `mod router;` and `mod url;`; re-copied at LIB52 (`same_origin_host`; `submitted(r, form)` takes the parsed fields); re-copied at LIB54 (`pre_token`, `check_pre`: a login form without a session; declares `mod cookie;` too); re-copied at LIB56 (`token`/`pre_token` refuse a `now_ms` of 16 digits or more) |
 | multipart.kio | kiolang `libs/multipart/multipart.kio` (LIB44 with P21, copied at LIB45, kiolang cb60a66), used by examples/filedrop |
-| form.kio | kiolang `libs/form/form.kio` (LIB57), used by examples/board (its new-thread and reply forms); re-copied at LIB58 (`max_bytes`); declares `mod url;` and `mod jsonschema;` |
+| form.kio | kiolang `libs/form/form.kio` (LIB57), used by examples/board (its new-thread and reply forms); re-copied at LIB58 (`max_bytes`); re-copied at LIB65 (`idem_key`, `idem_of`: a form key, so a post sent twice is saved once; examples/board); declares `mod url;` and `mod jsonschema;` |
 | feed.kio | kiolang `libs/feed/feed.kio` (LIB59), used by examples/board (`GET /feed.xml`); declares `mod datetime;` and `mod url;` |
 
 Every file copied at kiolang 65dcd5a (LIB32-LIB34, L37-L39), every `kio.deps` re-pinned. What

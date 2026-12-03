@@ -2,7 +2,7 @@
 # (index, reply to thread 1, thread page); then K sessions of one user racing to edit and
 # delete one post. Prints one JSON object: every status, latencies by route, and the posts the
 # server said it took. Standard library only. Usage: python3 load.py BASE TOKENS_FILE M K
-import json, re, sys, threading, time, urllib.parse, urllib.request, urllib.error
+import json, os, re, sys, threading, time, urllib.parse, urllib.request, urllib.error
 
 base, tokens_file, rounds, racers = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 tokens = [l.split(" ", 1) for l in open(tokens_file).read().splitlines() if l]
@@ -14,6 +14,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 opener = urllib.request.build_opener(NoRedirect)
 
 def call(kind, method, path, cookie="", form=None):
+    if form is not None and re.fullmatch(r"/t(/\d+)?", path): form = {**form, "idem": os.urandom(16).hex()}  # a new form key per post
     data = urllib.parse.urlencode(form).encode() if form is not None else None
     req = urllib.request.Request(base + path, data=data, method=method)
     req.add_header("origin", base)

@@ -38,9 +38,12 @@ fn get(env: site::Env, st: site::Startup, cookie: Str, target: Str) -> router::R
   call(env, st, req("GET", target, ["cookie"], [cookie], ""))
 }
 
-// A form post as a browser on the site sends it.
+// A form post as a browser on the site sends it. A new thread or a reply carries a new form key
+// unless the test sends one (`idem=`): each call is a form the page rendered once.
 fn post(env: site::Env, st: site::Startup, cookie: Str, target: Str, form: Str) -> router::Response {
-  call(env, st, req("POST", target, ["origin", "cookie", "content-type"], [APP, cookie, FORM], form))
+  let posting = target == "/t" || target.strip_prefix("/t/").is_some();
+  let sent = if posting && !form.contains("idem=") { form + "&idem=" + form::idem_key(env.rng) } else { form };
+  call(env, st, req("POST", target, ["origin", "cookie", "content-type"], [APP, cookie, FORM], sent))
 }
 
 fn body(res: router::Response) -> Str { res.body.to_str() }
@@ -194,7 +197,7 @@ fn the_feed_lists_the_latest_threads(env: site::Env, conf: Dir) {
   assert(body(empty).contains("<updated>1970-01-01T00:00:00Z</updated>") && !body(empty).contains("<entry>"), body(empty));
   let mut i = 1;
   while i <= 25 {
-    board::start(env.db, "ann", "T<" + i.to_str() + ">", "b", "<p>b</p>", i * 60000).unwrap();
+    board::start(env.db, "ann", "T<" + i.to_str() + ">", "b", "<p>b</p>", i * 60000, "feed" + i.to_str()).unwrap();
     i += 1;
   }
   let res = call(env, st, req("GET", "/feed.xml", ["host"], ["b.example"], ""));
@@ -326,7 +329,7 @@ fn forms_need_the_site_origin_and_the_session_token(env: site::Env, conf: Dir) {
   let st = startup(conf);
   let c = login(env, st, "alice");
   let t = token_in(get(env, st, c, "/"));
-  let form = "csrf_token=" + t + "&title=hi&body=there";
+  let form = "csrf_token=" + t + "&idem=" + "a".repeat(32) + "&title=hi&body=there";
   // Another site posting with the user's cookie: its Origin gives it away, or its Referer.
   let evil = call(env, st, req("POST", "/t", ["origin", "cookie", "content-type"], ["https://evil.example", c, FORM], form));
   assert_eq(evil.status, 403);
@@ -481,7 +484,7 @@ fn without_origins_the_host_decides(env: site::Env, conf: Dir) {
   let st = site::Startup { s: board::Settings { origins: [], ..x.s }, ..x };
   let c = login(env, x, "alice");
   let t = token_in(get(env, st, c, "/"));
-  let form = "csrf_token=" + t + "&title=hi&body=there";
+  let form = "csrf_token=" + t + "&idem=" + "a".repeat(32) + "&title=hi&body=there";
   let names = ["host", "origin", "cookie", "content-type"];
   // A server on port 0 learns its port only after it listens: the Host names it.
   assert_eq(call(env, st, req("POST", "/t", names, ["127.0.0.1:54321", "http://127.0.0.1:1", c, FORM], form)).status, 403);
@@ -642,15 +645,22 @@ fn any_wrong_csrf_token_is_403(env: site::Env, conf: Dir, sent: Str, at: Int) {
 // ---- editing, deleting and hiding posts
 
 #[test]
-fn migration_2_keeps_existing_posts(env: site::Env) {
+fn migrations_2_and_3_keep_existing_posts(env: site::Env) {
   assert_eq(sqlmigrate::migrate(env.db, [board::migrations()[0]]).unwrap(), [1]);
   assert(!board::ready(env.db), "a database at version 1 is not this program's");
-  let id = board::start(env.db, "alice", "Old", "old *text*", "<p>old <em>text</em></p>\n", 5).unwrap();
-  let _ = board::reply(env.db, id, "bob", "re", "<p>re</p>\n", 6).unwrap();
-  assert_eq(sqlmigrate::migrate(env.db, board::migrations()).unwrap(), [2]);
-  assert(board::ready(env.db), "ready after 2");
+  let id = 1;
+  let _ = env.db.exec("INSERT INTO threads (title, author, created_ms, last_ms, posts) VALUES ('Old', 'alice', 5, 6, 2)", []).unwrap();
+  let _ = env.db.exec("INSERT INTO posts (thread_id, author, body, html, created_ms) VALUES (1, 'alice', 'old *text*', '<p>old <em>text</em></p>\n', 5)", []).unwrap();
+  let _ = env.db.exec("INSERT INTO posts (thread_id, author, body, html, created_ms) VALUES (1, 'bob', 're', '<p>re</p>\n', 6)", []).unwrap();
+  assert_eq(sqlmigrate::migrate(env.db, board::migrations()).unwrap(), [2, 3]);
+  assert(board::ready(env.db), "ready after 3");
+  // Existing posts have no key (any number of NULLs), new ones are unique.
+  assert_eq(env.db.query("SELECT count(*) FROM posts WHERE idem IS NULL", []).unwrap()[0][0].as_int().unwrap(), 2);
+  assert_eq(board::saved(env.db, "k").unwrap().is_none(), true);
+  let _ = board::reply(env.db, id, "cy", "new", "<p>new</p>\n", 7, "k").unwrap();
+  assert_eq(board::saved(env.db, "k").unwrap().unwrap().thread_id, 1);
   let ps = board::posts(env.db, id, 10, 0).unwrap();
-  assert_eq(ps.map(|p| p.author + ":" + p.html + ":" + p.edited_ms.to_str() + p.deleted_ms.to_str() + p.hidden_by), ["alice:<p>old <em>text</em></p>\n:00", "bob:<p>re</p>\n:00"]);
+  assert_eq(ps.map(|p| p.author + ":" + p.html + ":" + p.edited_ms.to_str() + p.deleted_ms.to_str() + p.hidden_by), ["alice:<p>old <em>text</em></p>\n:00", "bob:<p>re</p>\n:00", "cy:<p>new</p>\n:00"]);
   let f = board::post(env.db, ps[1].id).unwrap().unwrap();
   assert_eq([f.p.body, f.n.to_str()], ["re", "2"]);
   assert_eq(sqlmigrate::migrate(env.db, board::migrations()).unwrap().len(), 0);
@@ -742,10 +752,10 @@ fn a_schema_not_this_programs_says_which_way(env: site::Env, conf: Dir) {
   assert_eq(sqlmigrate::migrate(env.db, [board::migrations()[0]]).unwrap(), [1]);
   let behind = get(env, st, "", "/");
   assert(behind.status == 503 && body(behind).contains("the database schema is behind this program&#39;s; run migrate.kio first"), body(behind));
-  let next = sqlmigrate::Migration { version: 3, name: "a newer version's", sql: ["CREATE TABLE later (id INTEGER PRIMARY KEY)"] };
+  let next = sqlmigrate::Migration { version: 4, name: "a newer version's", sql: ["CREATE TABLE later (id INTEGER PRIMARY KEY)"] };
   let mut newer = board::migrations();
   newer.push(next);
-  assert_eq(sqlmigrate::migrate(env.db, newer).unwrap(), [2, 3]);
+  assert_eq(sqlmigrate::migrate(env.db, newer).unwrap(), [2, 3, 4]);
   let ahead = get(env, st, "", "/t/1");
   assert(ahead.status == 503 && body(ahead).contains("a newer version ran migrate.kio"), body(ahead));
 }
@@ -804,11 +814,76 @@ fn logins_sweep_abandoned_sessions(env: site::Env, conf: Dir) {
 fn a_newer_database_is_not_ready(env: site::Env) {
   assert(!board::ready(env.db), "no table: behind");
   assert(board::not_ready(env.db).contains("behind this program's; run migrate.kio first"), board::not_ready(env.db));
-  assert_eq(sqlmigrate::migrate(env.db, board::migrations()).unwrap(), [1, 2]);
+  assert_eq(sqlmigrate::migrate(env.db, board::migrations()).unwrap(), [1, 2, 3]);
   assert(board::ready(env.db), "current");
   let mut newer = board::migrations();
-  newer.push(sqlmigrate::Migration { version: 3, name: "later", sql: ["ALTER TABLE posts ADD COLUMN note TEXT"] });
-  assert_eq(sqlmigrate::migrate(env.db, newer).unwrap(), [3]);
+  newer.push(sqlmigrate::Migration { version: 4, name: "later", sql: ["ALTER TABLE posts ADD COLUMN note TEXT"] });
+  assert_eq(sqlmigrate::migrate(env.db, newer).unwrap(), [4]);
   assert(!board::ready(env.db), "ahead and not tolerated");
-  assert(board::not_ready(env.db).contains("(3; a newer version ran migrate.kio); run that version"), board::not_ready(env.db));
+  assert(board::not_ready(env.db).contains("(4; a newer version ran migrate.kio); run that version"), board::not_ready(env.db));
+}
+
+// The form key the page carries (its first hidden idem field's value).
+fn idem_in(res: router::Response) -> Str {
+  let b = body(res);
+  let at = b.find("name=\"idem\" value=\"").unwrap() + 19;
+  let rest = b.slice(at, b.len());
+  rest.slice(0, rest.find("\"").unwrap())
+}
+
+// A form post sent again (its answer was lost) is answered as the first was, and saved once; a
+// second, deliberate post is from a new page, with a new key.
+#[test]
+fn a_post_sent_twice_is_saved_once(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let page = get(env, st, c, "/");
+  let k = idem_in(page);
+  assert_eq(k.to_bytes().len(), 32);
+  assert(k != idem_in(get(env, st, c, "/")), "a page, a key");
+  let t = token_in(page);
+  let form = "csrf_token=" + t + "&idem=" + k + "&title=once&body=hello";
+  let first = post(env, st, c, "/t", form);
+  let again = post(env, st, c, "/t", form);
+  assert_eq([first.status, again.status], [303, 303]);
+  assert_eq(router::res_header(again, "location"), router::res_header(first, "location"));
+  assert_eq([threads(env), posts(env)], [1, 1]);
+  // A reply likewise: the same thread and post, one row.
+  let rpage = get(env, st, c, "/t/1");
+  let rk = idem_in(rpage);
+  assert(rk != k, "each form its own key");
+  let rform = "csrf_token=" + token_in(rpage) + "&idem=" + rk + "&body=reply";
+  let r1 = post(env, st, c, "/t/1", rform);
+  let r2 = post(env, st, c, "/t/1", rform);
+  assert_eq([r1.status, r2.status], [303, 303]);
+  assert_eq(router::res_header(r1, "location"), Some("/t/1?page=1#p2"));
+  assert_eq(router::res_header(r2, "location"), router::res_header(r1, "location"));
+  assert_eq([threads(env), posts(env)], [1, 2]);
+  assert_eq(env.db.query("SELECT posts FROM threads", []).unwrap()[0][0].as_int().unwrap(), 2);
+  // The same text from a new page is a new post.
+  let fresh = get(env, st, c, "/t/1");
+  let third = post(env, st, c, "/t/1", "csrf_token=" + token_in(fresh) + "&idem=" + idem_in(fresh) + "&body=reply");
+  assert_eq([third.status, posts(env)], [303, 3]);
+  // A key already used, sent to another form, finds the post it made.
+  assert_eq(post(env, st, c, "/t", "csrf_token=" + t + "&idem=" + rk + "&title=x&body=y").status, 303);
+  assert_eq([threads(env), posts(env)], [1, 3]);
+}
+
+#[test]
+fn a_post_without_a_good_key_is_refused(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let t = token_in(get(env, st, c, "/"));
+  for k in ["", "&idem=", "&idem=abc", "&idem=" + "G".repeat(32), "&idem=" + "a".repeat(33)] {
+    let res = call(env, st, req("POST", "/t", ["origin", "cookie", "content-type"], [APP, c, FORM], "csrf_token=" + t + "&title=x&body=y" + k));
+    assert_eq(res.status, 400);
+    assert(body(res).contains("reload it and post again"), body(res));
+  }
+  assert_eq([threads(env), posts(env)], [0, 0]);
+  // A refused post's form keeps its key, so the corrected post is still one post.
+  let bad = post(env, st, c, "/t", "csrf_token=" + t + "&idem=" + "a".repeat(32) + "&title=&body=y");
+  assert_eq(bad.status, 400);
+  assert_eq(idem_in(bad), "a".repeat(32));
 }

@@ -121,6 +121,13 @@ pub fn migrations() -> List<sqlmigrate::Migration> {
       "ALTER TABLE posts ADD COLUMN deleted_ms INTEGER",
       "ALTER TABLE posts ADD COLUMN hidden_by TEXT",
     ] },
+    // The key of the form a post came from (libs/form `idem_key`), so a post sent twice is saved
+    // once. Nullable: existing posts have none, and a unique index allows any number of NULLs
+    // (SQLite cannot add a UNIQUE column to a table, only an index).
+    sqlmigrate::Migration { version: 3, name: "one post per form key", sql: [
+      "ALTER TABLE posts ADD COLUMN idem TEXT",
+      "CREATE UNIQUE INDEX posts_idem ON posts (idem)",
+    ] },
   ]
 }
 
@@ -217,14 +224,25 @@ pub fn hide(db: Db, id: Int, by: Str) -> Result<Bool, DbErr> {
   Ok(db.exec("UPDATE posts SET hidden_by = ? WHERE id = ? AND deleted_ms IS NULL", [who, SqlValue::Int(id)])? == 1)
 }
 
-// A new thread and its first post, in one transaction: the thread's id.
-pub fn start(db: Db, author: Str, title: Str, body: Str, html: Str, now: Int) -> Result<Int, DbErr> {
+// The post saved from the form with key `idem`: its id and thread, `None` when no post has it.
+pub struct Saved { id: Int, thread_id: Int }
+
+pub fn saved(db: Db, idem: Str) -> Result<Option<Saved>, DbErr> {
+  let rows = db.query("SELECT id, thread_id FROM posts WHERE idem = ?", [SqlValue::Text(idem)])?;
+  if rows.len() == 0 { return Ok(None); }
+  Ok(Some(Saved { id: int(rows[0][0]), thread_id: int(rows[0][1]) }))
+}
+
+// A new thread and its first post, in one transaction: the thread's id. The post stores the
+// form's key `idem` (libs/form), so the same form sent again is a `Constraint` error (`saved`
+// finds the first post) and nothing is written twice.
+pub fn start(db: Db, author: Str, title: Str, body: Str, html: Str, now: Int, idem: Str) -> Result<Int, DbErr> {
   let rows = db.transaction_rows([
     "INSERT INTO threads (title, author, created_ms, last_ms, posts) VALUES (?, ?, ?, ?, 1)",
-    "INSERT INTO posts (thread_id, author, body, html, created_ms) VALUES (last_insert_rowid(), ?, ?, ?, ?) RETURNING thread_id",
+    "INSERT INTO posts (thread_id, author, body, html, created_ms, idem) VALUES (last_insert_rowid(), ?, ?, ?, ?, ?) RETURNING thread_id",
   ], [
     [SqlValue::Text(title), SqlValue::Text(author), SqlValue::Int(now), SqlValue::Int(now)],
-    [SqlValue::Text(author), SqlValue::Text(body), SqlValue::Text(html), SqlValue::Int(now)],
+    [SqlValue::Text(author), SqlValue::Text(body), SqlValue::Text(html), SqlValue::Int(now), SqlValue::Text(idem)],
   ])?;
   Ok(int(rows[0][0]))
 }
@@ -233,12 +251,13 @@ pub fn start(db: Db, author: Str, title: Str, body: Str, html: Str, now: Int) ->
 // the thread (from 1). A thread that does not exist is a foreign key error.
 pub struct Replied { id: Int, n: Int }
 
-pub fn reply(db: Db, thread_id: Int, author: Str, body: Str, html: Str, now: Int) -> Result<Replied, DbErr> {
+// The form's key `idem` is stored as in `start`.
+pub fn reply(db: Db, thread_id: Int, author: Str, body: Str, html: Str, now: Int, idem: Str) -> Result<Replied, DbErr> {
   let rows = db.transaction_rows([
-    "INSERT INTO posts (thread_id, author, body, html, created_ms) VALUES (?, ?, ?, ?, ?)",
+    "INSERT INTO posts (thread_id, author, body, html, created_ms, idem) VALUES (?, ?, ?, ?, ?, ?)",
     "UPDATE threads SET posts = posts + 1, last_ms = ? WHERE id = ? RETURNING last_insert_rowid(), posts",
   ], [
-    [SqlValue::Int(thread_id), SqlValue::Text(author), SqlValue::Text(body), SqlValue::Text(html), SqlValue::Int(now)],
+    [SqlValue::Int(thread_id), SqlValue::Text(author), SqlValue::Text(body), SqlValue::Text(html), SqlValue::Int(now), SqlValue::Text(idem)],
     [SqlValue::Int(now), SqlValue::Int(thread_id)],
   ])?;
   Ok(Replied { id: int(rows[0][0]), n: int(rows[0][1]) })

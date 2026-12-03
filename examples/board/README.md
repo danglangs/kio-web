@@ -26,8 +26,8 @@ browser ── GET /login ──────────────> server.kio
 | `GET /t/:id` (`?page=`) | the thread's posts, oldest first, 20 a page; a reply form when logged in |
 | `GET /login` | the login form, its token bound to a nonce in a `__Host-csrf` cookie (`set-cookie`; libs/csrf `pre_token`); no session is stored |
 | `POST /login` (`login_token`) | 303 to `/` with a new session holding the user (a session the browser had is destroyed first); 401 naming why the token was refused |
-| `POST /t` (`title`, `body`) | 303 to the new thread; refused, 400 and the threads page with the form as typed and each field's message |
-| `POST /t/:id` (`body`) | 303 to the reply (`/t/1?page=2#p7`); refused, 400 and the thread's last page, as `POST /t` |
+| `POST /t` (`title`, `body`, `idem`) | 303 to the new thread (the same 303 when this form's key was already posted); refused, 400 and the threads page with the form as typed and each field's message; no or a malformed key, 400 |
+| `POST /t/:id` (`body`, `idem`) | 303 to the reply (`/t/1?page=2#p7`; the same 303 when this form's key was already posted); refused, 400 and the thread's last page, as `POST /t` |
 | `POST /logout` | 303 to `/`, the session deleted and the cookie cleared |
 | `GET /p/:id/edit` | the post's author: a form holding its Markdown; 403 for anyone else, or once a moderator hid it; 404 once deleted |
 | `POST /p/:id/edit` (`body`) | its author: rendered again, marked edited; 303 to the post (`/t/1?page=1#p2`); refused as `POST /t/:id`, on the edit page |
@@ -43,6 +43,7 @@ browser ── GET /login ──────────────> server.kio
 - **Sessions and login.** libs/session in the `sessions` `Kv` (a file, so sessions outlive a restart). The `__Host-session` cookie (`Secure; HttpOnly; SameSite=Lax`, no `Max-Age`) is a random 128-bit id; the store key is its SHA-256, so the audit log never holds one. A login creates a new session, its id never seen before login (so an id an attacker planted is worthless), and destroys one the browser already had. Login CSRF (a forged post logging the victim in as the attacker) is refused by `Origin` and by the login form's token: it is bound to a nonce in a `__Host-csrf` cookie (`Secure; HttpOnly; SameSite=Strict; Max-Age=3600`), which only this origin can set and a cross-site post does not carry, so an attacker's own form token fails in the victim's browser. The login token is HS256, checked by `jwt::verify` with the settings' `iss` and `aud` and `exp` required; the server's `login` grant is `:verify`, so it cannot mint one. Sessions end 30 minutes idle or 12 hours after they began, and at logout. libs/session deletes an expired record when its cookie comes back or a `session::sweep` passes it, and a `Kv` file has one writer process (a second `kio run` on it is refused), so no job beside the server can remove abandoned ones: each login has `session::sweep` remove the expired (and unreadable) among 16 records from a random point of the store (`site::sweep`, `sessions scan delete`; about 0.18 M fuel), so the store holds about the live sessions, not every login since it began. A cookie naming no live session shows pages anonymously and is cleared (on the login form, a second `set-cookie` beside the `__Host-csrf` one: `router::add_header`); a post with it is a 403. Cookies are read from every `Cookie` header (`router::cookies`), so a proxy forwarding HTTP/2 cookie crumbs unjoined does not hide the session's or the form's.
 - **Rendering.** Templates escape every value (`&<>"'`); a thread's title is text, never Markdown. A post is stored as written and as the HTML libs/markdown renders, once, when it is posted; pages insert that HTML unescaped (`{{{html}}}`), so libs/markdown is the one renderer of user markup. No page has a script: `content-security-policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`, with `x-content-type-options: nosniff`, `x-frame-options: DENY`, `referrer-policy: same-origin` and `cache-control: no-store` on every response.
 - **Posts.** The new-thread and reply forms are libs/form declarations (`board::thread_form`, `reply_form`): a title is 1 to 120 characters, one line without control characters; a post 1 to 4,000 characters of Markdown, CR LF read as LF, no control character but LF and tab, and at most 4,000 bytes (the renderer's cost is per byte; checked once the rest passes). A refused post is a 400 showing the same page again: the form as typed (escaped), each field's message beside it, a new token. A thread and its first post are one `transaction_rows`, a reply and the thread's count and time another.
+- **Resubmitting** (migration 3: `posts.idem`, nullable, with a unique index; existing posts keep `NULL`). Each page that shows the new-thread or reply form has its own key (libs/form `idem_key`, a hidden `idem` field); the post is saved with it in the same transaction. A request killed after its transaction committed but before its answer leaves the post saved, and the browser posts the same form again: the unique index refuses the second insert (a `Constraint` error, nothing written), `board::saved` finds the first post by the key, and the answer is the 303 the first would have been. A second, deliberate post is from a new page, with a new key. A refused post (400) shows its form with the key it came with, so the corrected post is still one post.
 - **Edits, deletions and hiding** (migration 2, which adds `edited_ms`, `deleted_ms` and `hidden_by` to `posts`, existing posts kept as they were). Only a post's author edits or deletes it, only while it is not deleted and (for an edit) not hidden; only a user named in `auth.moderators` hides or shows one. Each is a form post under the same guard as a reply, and an edit counts against the poster's limit (it renders Markdown). Each write is one `UPDATE` whose `WHERE` repeats the check (author, not deleted, not hidden), so a request that lost a race changes nothing and is a 409. A deleted post's text is cleared from the database. A hidden post's HTML never reaches a page anyone but a moderator loads, its author's included. Who may do what is the app's own check, not a grant: `kio check` shows the three writes (`board::edit`, `delete`, `hide`, each `db exec`), not who reaches them.
 - **Limits.** Each client address (`ratelimit::peer_key(req.peer())`; an IPv6 client by its /64): 60, then 10 a second, every route. Each user's posts: 5, then one every 10 seconds. State in a `:memory:` `Kv`. Only a login stores a session (`GET /login` stores nothing), so the store grows with logins, not visitors. Behind a proxy `req.peer()` is the proxy's address.
 - **Access lines**: `level=info msg=request request_id=.. client=alice method=GET path=/t/1 status=200`, warn for a 4xx, error for a 5xx; the path without its query.
@@ -53,67 +54,74 @@ browser ── GET /login ──────────────> server.kio
 
 ```
 $ kio check server.kio --grants server.grants
-init                   : conf read
-main                   : req body header_names header_values method peer target, res send, db exec query transaction_rows, sessions delete get scan swap, hits get swap, clock now_ms, login verify, csrf sign verify, rng bytes, out write
-board::delete          : db exec
-board::edit            : db exec
-board::find            : db query
-board::hide            : db exec
-board::load            : conf read
-board::not_ready       : db query
-board::post            : db query
-board::posts           : db query
-board::ready           : db query
-board::reply           : db transaction_rows
-board::start           : db transaction_rows
-board::thread_count    : db query
-board::threads         : db query
-csrf::check            : key verify
-csrf::check_pre        : key verify
-csrf::pre_token        : key sign, rng bytes
-csrf::token            : key sign
-jwt::verify            : key verify, clock now_ms
-jwt::verify_at         : key verify
-log::request_id        : rng bytes
-log::request_id_of     : rng bytes
+init                       : conf read
+main                       : req body header_names header_values method peer target, res send, db exec query transaction_rows, sessions delete get scan swap, hits get swap, clock now_ms, login verify, csrf sign verify, rng bytes, out write
+board::delete              : db exec
+board::edit                : db exec
+board::find                : db query
+board::hide                : db exec
+board::load                : conf read
+board::not_ready           : db query
+board::post                : db query
+board::posts               : db query
+board::ready               : db query
+board::reply               : db transaction_rows
+board::saved               : db query
+board::start               : db transaction_rows
+board::thread_count        : db query
+board::threads             : db query
+csrf::check                : key verify
+csrf::check_pre            : key verify
+csrf::pre_token            : key sign, rng bytes
+csrf::token                : key sign
+form::idem_key             : rng bytes
+jwt::verify                : key verify, clock now_ms
+jwt::verify_at             : key verify
+log::request_id            : rng bytes
+log::request_id_of         : rng bytes
+ratelimit::allow           : kv get swap, clock now_ms
 ratelimit::allow_or_refuse : kv get swap, clock now_ms
-router::request        : req body header_names header_values method target
-router::send           : res send
-session::create        : kv swap, clock now_ms, rng bytes
-session::destroy       : kv delete
-session::load          : kv delete get swap, clock now_ms
-session::put_new       : kv swap, clock now_ms, rng bytes
-site::changeable       : db query
-site::delete           : db exec query, clock now_ms
-site::edit             : db exec query, clock now_ms, key sign
-site::edit_form        : db query
-site::edit_page        : db query
-site::editable         : db query
-site::guard            : key verify, clock now_ms
-site::handle           : env.db exec query transaction_rows, env.sessions delete get scan swap, env.hits get swap, env.clock now_ms, env.login verify, env.csrf sign verify, env.rng bytes
-site::index            : db query
-site::login            : sessions delete scan swap, clock now_ms, rng bytes, key verify
-site::login_form       : clock now_ms, rng bytes, key sign
-site::login_guard      : key verify, clock now_ms
-site::logout           : sessions delete
-site::moderate         : db exec query
-site::page_file        : conf read
-site::per_address      : hits get swap, clock now_ms
-site::per_poster       : hits get swap, clock now_ms
-site::reader           : key sign, clock now_ms
-site::reply            : db query transaction_rows, clock now_ms, key sign
-site::serve            : env.db exec query transaction_rows, env.sessions delete scan swap, env.hits get swap, env.clock now_ms, env.login verify, env.csrf sign verify, env.rng bytes
-site::spend            : hits get swap, clock now_ms
-site::start            : db query transaction_rows, clock now_ms, key sign
-site::startup          : conf read
-site::sweep            : kv delete scan, clock now_ms, rng bytes
-site::thread           : db query
-site::viewer           : key sign, clock now_ms
-sqlmigrate::applied : db query
-sqlmigrate::compat  : db query
-sqlmigrate::ready   : db query
+router::request            : req body header_names header_values method target
+router::send               : res send
+session::create            : kv swap, clock now_ms, rng bytes
+session::destroy           : kv delete
+session::load              : kv delete get swap, clock now_ms
+session::put_new           : kv swap, clock now_ms, rng bytes
+session::sweep             : kv delete scan, clock now_ms
+site::again                : db query
+site::blank                : rng bytes
+site::changeable           : db query
+site::delete               : db exec query, clock now_ms
+site::edit                 : db exec query, clock now_ms, key sign
+site::edit_form            : db query
+site::edit_page            : db query
+site::editable             : db query
+site::feed                 : db query
+site::guard                : key verify, clock now_ms
+site::handle               : env.db exec query transaction_rows, env.sessions delete get scan swap, env.hits get swap, env.clock now_ms, env.login verify, env.csrf sign verify, env.rng bytes
+site::index                : db query
+site::login                : sessions delete scan swap, clock now_ms, rng bytes, key verify
+site::login_form           : clock now_ms, rng bytes, key sign
+site::login_guard          : key verify, clock now_ms
+site::logout               : sessions delete
+site::moderate             : db exec query
+site::page_file            : conf read
+site::per_address          : hits get swap, clock now_ms
+site::per_poster           : hits get swap, clock now_ms
+site::reader               : key sign, clock now_ms
+site::reply                : db query transaction_rows, clock now_ms, key sign
+site::serve                : env.db exec query transaction_rows, env.sessions delete scan swap, env.hits get swap, env.clock now_ms, env.login verify, env.csrf sign verify, env.rng bytes
+site::spend                : hits get swap, clock now_ms
+site::start                : db query transaction_rows, clock now_ms, key sign
+site::startup              : conf read
+site::sweep                : kv delete scan, clock now_ms, rng bytes
+site::thread               : db query
+site::viewer               : key sign, clock now_ms
+sqlmigrate::applied        : db query
+sqlmigrate::compat         : db query
+sqlmigrate::ready          : db query
 
-386 more use no capability, 193 are unreached (16 use a capability); --all lists every function
+409 more use no capability, 194 are unreached (20 use a capability); --all lists every function
 ```
 
 ```
@@ -145,9 +153,9 @@ BOARD_LOGIN_KEY=... kio run token.kio --grants token.grants --value sub=alice   
 
 ## Tests
 
-`kio test suite.kio --grants tests.grants`: 28 tests, 2 of them properties (100 cases each). Settings and their errors at line and column; the new-thread and reply forms (libs/form: every failing field, lengths in characters, a line break in a title, a post's byte cap); every page's security headers and no script or inline style; login through the form (`GET /login` storing nothing, its `__Host-csrf` cookie's attributes; refused without the cookie or with another visitor's, nothing stored; a new session after; the form's token not a session's; a login over a user's session making a new one, the page's logout form keeping the session's token); refused login tokens (none, a changed signature, the wrong audience, a form token); a thread and a reply, Markdown rendered, the title escaped, the index ordered by activity; pages of posts and threads; CSRF refusals (another `Origin`, a cross-site `Referer`, neither, `Origin: null`, no token, another session's token, no session) with nothing written, a same-site `Referer` taken; without `site.origins`, the request's `Host` deciding (another port, scheme or site refused); a form left open past the token's hour; logout (the copied cookie shown pages anonymously and cleared, its posts refused, the login form with it sending two `set-cookie`; logout itself needs the token); login and a page with each cookie in a second `Cookie` header; the login form's token cannot post (no session); bad forms shown again (400: the input escaped beside each field's message, a new token that posts the corrected form; a reply on the thread's last page), bad percent-encoding, a JSON body, a body over 32 KB); error pages (503 before migrating, 404, 405 with `allow`, 400, the message escaped); both rate limits; access lines; 13 XSS payloads (script, img, svg, `javascript:` in any case and with a tab, an HTML link, a closing `</div>` inside a code block) rendered inert. Migration 2 over a version-1 database with posts (kept, none edited; the server 503 until it runs); an author's edit (the form with the Markdown escaped, a refused edit shown again, the new HTML and `edited` time) and deletion (its place kept, its text gone from the page and the database, then 404); another user's edit or deletion refused; a moderator's hide (anyone else refused; the HTML missing from the anonymous and the author's pages, the author's edit refused, shown and marked to the moderator) and unhide; a deleted post cannot be hidden; a database behind or ahead of the program (a 503 saying which); a full database (every test's is capped at 1 MB in tests.grants: a 503, nothing saved, counts matching); 40 abandoned sessions swept by 20 logins past the idle timeout (and an unreadable record), no live session removed. Properties: any post text, with `~`, `^` and `|` made a script tag, an image and a `javascript:` link, renders so that every `<` in the post's HTML begins a tag libs/markdown writes and no `javascript:` link, and any title shows as escaped text; any form token other than the session's own (whatever was sent, the good one with a character changed or one appended, none) is a 403 on each of the eight POST routes, and nothing is written.
+`kio test suite.kio --grants tests.grants`: 32 tests, 2 of them properties (100 cases each). Settings and their errors at line and column; the new-thread and reply forms (libs/form: every failing field, lengths in characters, a line break in a title, a post's byte cap); every page's security headers and no script or inline style; login through the form (`GET /login` storing nothing, its `__Host-csrf` cookie's attributes; refused without the cookie or with another visitor's, nothing stored; a new session after; the form's token not a session's; a login over a user's session making a new one, the page's logout form keeping the session's token); refused login tokens (none, a changed signature, the wrong audience, a form token); a thread and a reply, Markdown rendered, the title escaped, the index ordered by activity; pages of posts and threads; CSRF refusals (another `Origin`, a cross-site `Referer`, neither, `Origin: null`, no token, another session's token, no session) with nothing written, a same-site `Referer` taken; without `site.origins`, the request's `Host` deciding (another port, scheme or site refused); a form left open past the token's hour; logout (the copied cookie shown pages anonymously and cleared, its posts refused, the login form with it sending two `set-cookie`; logout itself needs the token); login and a page with each cookie in a second `Cookie` header; the login form's token cannot post (no session); bad forms shown again (400: the input escaped beside each field's message, a new token that posts the corrected form; a reply on the thread's last page), bad percent-encoding, a JSON body, a body over 32 KB); error pages (503 before migrating, 404, 405 with `allow`, 400, the message escaped); both rate limits; access lines; 13 XSS payloads (script, img, svg, `javascript:` in any case and with a tab, an HTML link, a closing `</div>` inside a code block) rendered inert. A post sent twice (a thread, a reply, a key already used: 303 to the first, one row, the thread's count right; the same text from a new page a new post) and a post without or with a malformed key (400, nothing saved; a refused form keeps its key). Migrations 2 and 3 over a version-1 database with posts (kept, none edited; the server 503 until it runs); an author's edit (the form with the Markdown escaped, a refused edit shown again, the new HTML and `edited` time) and deletion (its place kept, its text gone from the page and the database, then 404); another user's edit or deletion refused; a moderator's hide (anyone else refused; the HTML missing from the anonymous and the author's pages, the author's edit refused, shown and marked to the moderator) and unhide; a deleted post cannot be hidden; a database behind or ahead of the program (a 503 saying which); a full database (every test's is capped at 1 MB in tests.grants: a 503, nothing saved, counts matching); 40 abandoned sessions swept by 20 logins past the idle timeout (and an unreadable record), no live session removed. Properties: any post text, with `~`, `^` and `|` made a script tag, an image and a `javascript:` link, renders so that every `<` in the post's HTML begins a tag libs/markdown writes and no `javascript:` link, and any title shows as escaped text; any form token other than the session's own (whatever was sent, the good one with a character changed or one appended, none) is a 403 on each of the eight POST routes, and nothing is written.
 
-`KIO=path/to/kio ./test.sh`: the checks, the tests, the authority lines and two refusals (token.kio on a `:verify` `login`, the server on a `:verify` `csrf`), then the server under `--listen` (on port 0, `site.origins` left out so the `Host` decides; the 503 before migrating, then migrate.kio while it runs): security headers; the login form's token checked by `openssl dgst -hmac` against the nonce in its `__Host-csrf` cookie (independently of kio), and the audit log showing no `sessions` write for `GET /login`, token.kio's token too; login refused without an `Origin`, from another origin, without a form token, without the cookie, with another visitor's cookie (no `sessions` write yet), with a login token signed by another key; then taken (303, a session written); the store's key in the audit log is openssl's SHA-256 of the id, and no id appears there; the session cookie read from a second `Cookie` header; a thread whose title and post are XSS payloads and a reply (an `<svg onload>`, a mixed-case `javascript:` link, a `</div><script>` in a code block): escaped text, no `<script`, `<img`, `<svg` or `javascript:` link, no tag with an event handler; the largest post (4,000 bytes of tabbed list items, the costliest Markdown found) within `--fuel`, a longer one 400; CSRF from another origin, a cross-site `Referer`, `Origin: null`, another port, no token, a token not this session's (a fresh `/login`'s), a token MAC'd by another key, a JSON body with the token in a header (415), each refused and nothing posted, and a same-site `Referer` taken; access lines with the id and user and never the query; logout refused without its token, then the session deleted, the copied cookie shown pages anonymously and cleared, the login form with it answered with two `set-cookie` (the form's `__Host-csrf` and the clearing one), and its post refused; an author's edit (303 to the post, the new HTML) and deletion, a moderator's hide (the post gone from an anonymous page, shown to the moderator), a non-moderator's hide and cross-origin edit and delete refused; the per-address limit's 429 with `retry-after`. 92 checks.
+`KIO=path/to/kio ./test.sh`: the checks, the tests, the authority lines and two refusals (token.kio on a `:verify` `login`, the server on a `:verify` `csrf`), then the server under `--listen` (on port 0, `site.origins` left out so the `Host` decides; the 503 before migrating, then migrate.kio while it runs): security headers; the login form's token checked by `openssl dgst -hmac` against the nonce in its `__Host-csrf` cookie (independently of kio), and the audit log showing no `sessions` write for `GET /login`, token.kio's token too; login refused without an `Origin`, from another origin, without a form token, without the cookie, with another visitor's cookie (no `sessions` write yet), with a login token signed by another key; then taken (303, a session written); the store's key in the audit log is openssl's SHA-256 of the id, and no id appears there; the session cookie read from a second `Cookie` header; a thread whose title and post are XSS payloads and a reply (an `<svg onload>`, a mixed-case `javascript:` link, a `</div><script>` in a code block): escaped text, no `<script`, `<img`, `<svg` or `javascript:` link, no tag with an event handler; the largest post (4,000 bytes of tabbed list items, the costliest Markdown found) within `--fuel`, a longer one 400; CSRF from another origin, a cross-site `Referer`, `Origin: null`, another port, no token, a token not this session's (a fresh `/login`'s), a token MAC'd by another key, a JSON body with the token in a header (415), each refused and nothing posted, and a same-site `Referer` taken; access lines with the id and user and never the query; logout refused without its token, then the session deleted, the copied cookie shown pages anonymously and cleared, the login form with it answered with two `set-cookie` (the form's `__Host-csrf` and the clearing one), and its post refused; an author's edit (303 to the post, the new HTML) and deletion, a moderator's hide (the post gone from an anonymous page, shown to the moderator), a non-moderator's hide and cross-origin edit and delete refused; the per-address limit's 429 with `retry-after`; a thread and a reply posted again with their key (the same 303, one thread, no second reply) and a post without a key refused. 101 checks.
 
 ## Load
 
@@ -172,7 +180,7 @@ Fuel per request (median, from the audit log's `fuel_used`, matched to the acces
 |---|---|---|
 | The database at its `--db-mb` (1 MB: 125 replies of 4 KB) | a reply: 503 "the board's database is full; nothing was saved (its operator raises --db-mb)"; pages load | a deletion clears a post's text, and replies are taken again |
 | Another process holds the database 4 s | pages load (WAL); a reply waits the host's 2 s, then 503 "the database is busy; nothing was saved", `retry-after: 5` | replies taken once it lets go |
-| SIGKILL under 16 clients posting 3.6 KB replies | 16 connections cut | restarted on the same files: every reply answered 303 is there, thread counts match rows, `integrity_check` ok, sessions kept (a file `Kv`); a reply whose answer was cut may be saved too (1 of 16), and posting it again duplicates it |
+| SIGKILL under 16 clients posting 3.6 KB replies | 16 connections cut | restarted on the same files: every reply answered 303 is there, thread counts match rows, `integrity_check` ok, sessions kept (a file `Kv`); a reply whose answer was cut may be saved too (1 of 16); every cut reply is posted again with its form's key, and none is there twice |
 | migrate.kio stopped after migration 1 (`--calls 2`) | every page 503 "the database schema is behind this program's; run migrate.kio first" | the re-run applies 2; pages served at once (each request checks) |
 | A newer version migrated the database while this one runs | every page 503 "the database has migrations this program does not know (a newer version ran migrate.kio); run that version" (a kio test; before A1 it said "run migrate.kio first") | |
 | The session store full (`--kv-mb 1`: 8,300 logins) | a login: 503 "session store: store full"; pages and logged-in users go on | these are live sessions, so the store's size (`--kv-mb`) is the cap on users logged in at once; abandoned ones are swept at login (Rules) |

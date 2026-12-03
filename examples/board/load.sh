@@ -41,7 +41,7 @@ for u in $(seq "$N"); do
 done
 # Thread 1, by u1, for everyone to reply to.
 python3 - "$base" "$store/tokens" <<'PY'
-import sys, re, urllib.parse, urllib.request
+import sys, re, os, urllib.parse, urllib.request
 base, tok = sys.argv[1], open(sys.argv[2]).readline().split(" ", 1)[1].strip()
 class N(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a): return None
@@ -55,7 +55,7 @@ b, h = call("/login"); pre = h["set-cookie"].split(";")[0]
 _, h = call("/login", pre, {"csrf_token": re.findall('name="csrf_token" value="([^"]*)"', b)[-1], "login_token": tok})
 c = h["set-cookie"].split(";")[0]
 b, _ = call("/", c)
-call("/t", c, {"csrf_token": re.findall('name="csrf_token" value="([^"]*)"', b)[0], "title": "load", "body": "start"})
+call("/t", c, {"csrf_token": re.findall('name="csrf_token" value="([^"]*)"', b)[0], "idem": os.urandom(16).hex(), "title": "load", "body": "start"})
 PY
 python3 load.py "$base" "$store/tokens" "$M" "$K" >"$store/result.json"
 kill $server; wait $server 2>/dev/null || true; server=

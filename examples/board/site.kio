@@ -265,9 +265,9 @@ fn serve(env: Env, st: Startup, loaded: session::Loaded, m: router::Matched<Act>
     let res = match m.action {
       Act::LoginForm => login_form(env.clock, env.rng, env.csrf, st, loaded)?,
       Act::Feed => feed(env.db, st, r)?,
-      Act::Thread => thread(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::param_int(m, "id")?, r, 200, blank(board::reply_form(st.s)))?,
+      Act::Thread => thread(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::param_int(m, "id")?, r, 200, blank(env.rng, board::reply_form(st.s)))?,
       Act::EditForm => edit_form(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::param_int(m, "id")?)?,
-      _ => index(env.db, st, reader(env.csrf, env.clock, st, loaded)?, r, 200, blank(board::thread_form(st.s)))?,
+      _ => index(env.db, st, reader(env.csrf, env.clock, st, loaded)?, r, 200, blank(env.rng, board::thread_form(st.s)))?,
     };
     // A cookie naming no live session (expired, logged out) is cleared, and the page shown
     // anonymously; beside the login form's `__Host-csrf` cookie, as a second `set-cookie`.
@@ -314,17 +314,22 @@ fn last_page(n: Int, per: Int) -> Int { ((n + per - 1) / per).max(1) }
 
 // A page's form: its fields as typed (`form.<name>`, raw: the template escapes) and each failing
 // field's message (`errors.<name>`, libs/form).
-pub struct Filled { typed: Json, errors: Json }
+// `idem`: the form's key (libs/form `idem_key`), a hidden field.
+pub struct Filled { typed: Json, errors: Json, idem: Str }
 
 fn filled(sent: List<url::Param>, fields: List<form::Field>, e: form::Errors) -> Filled {
   let mut typed = Json::obj();
   for f in fields { typed = typed.with(f.name, Json::Str(form::echo(sent, f.name))); }
-  Filled { typed: typed, errors: form::errors_json(e) }
+  Filled { typed: typed, errors: form::errors_json(e), idem: form::idem_of(sent).unwrap_or("") }
 }
 
-fn blank(fields: List<form::Field>) -> Filled { filled([], fields, form::Errors { list: [] }) }
+// A form not yet posted, with a new key: one per page shown, so a post sent twice keeps its key
+// and a second, deliberate post is from a new page.
+fn blank(rng: Rng, fields: List<form::Field>) -> Filled {
+  Filled { idem: form::idem_key(rng), ..filled([], fields, form::Errors { list: [] }) }
+}
 
-fn with_form(data: Json, f: Filled) -> Json { data.with("form", f.typed).with("errors", f.errors) }
+fn with_form(data: Json, f: Filled) -> Json { data.with("form", f.typed).with("errors", f.errors).with("idem", Json::Str(f.idem)) }
 
 // GET /feed.xml: the 20 most recently active threads as an Atom feed (libs/feed). Links and ids
 // are absolute: from `site.origins`' first origin, else the request's own Host at `scheme` (a
@@ -432,7 +437,7 @@ fn edit_page(db: Db, st: Startup, v: Viewer, f: board::Found, status: Int, form:
 fn edit_form(db: Db, st: Startup, v: Viewer, id: Int) -> Result<router::Response, router::Response> {
   let Some(user) = v.user else { return Err(fail(st, 403, "log in to edit a post")); };
   let f = editable(db, st, user, id)?;
-  edit_page(db, st, v, f, 200, Filled { typed: Json::obj().with("body", Json::Str(f.p.body)), errors: Json::obj() })
+  edit_page(db, st, v, f, 200, Filled { typed: Json::obj().with("body", Json::Str(f.p.body)), errors: Json::obj(), idem: "" })
 }
 
 // POST /p/:id/edit (`body`): the post rendered again, marked edited; 303 to it. Refused, the edit
@@ -523,32 +528,54 @@ fn logout(sessions: Kv, st: Startup, x: session::Session) -> Result<router::Resp
   Ok(router::with_header(router::redirect(303, "/"), "set-cookie", set))
 }
 
-// POST /t (`title`, `body`): a thread and its first post; 303 to it. Refused, the threads page
+// The post already saved from this form, when `e` is the key's `UNIQUE` constraint: the request
+// is a repeat (the first answer was lost), answered as for success. `None` for any other error.
+fn again(db: Db, st: Startup, e: DbErr, idem: Str) -> Result<Option<board::Saved>, router::Response> {
+  match e {
+    DbErr::Constraint(_) => board::saved(db, idem).map_err(|e2| dberr(st, e2)),
+    _ => Ok(None),
+  }
+}
+
+// POST /t (`title`, `body`, `idem`): a thread and its first post; 303 to it. Refused, the threads page
 // again (400) with the form as typed and each field's message, and a new form token.
 fn start(db: Db, clock: Clock, key: Hmac, st: Startup, x: session::Session, user: Str, sent: List<url::Param>, r: router::Request) -> Result<router::Response, router::Response> {
+  let idem = form::idem_of(sent).map_err(|m| fail(st, 400, m))?;
   let fields = board::thread_form(st.s);
   let v = match board::posted(fields, sent) {
     Ok(v) => v,
     Err(e) => return index(db, st, viewer(key, clock, st, x)?, r, 400, filled(sent, fields, e)),
   };
   let body = form::text(v, "body");
-  let id = board::start(db, user, form::text(v, "title"), body, markdown::to_html(body), clock.now_ms()).map_err(|e| dberr(st, e))?;
+  let id = match board::start(db, user, form::text(v, "title"), body, markdown::to_html(body), clock.now_ms(), idem) {
+    Ok(id) => id,
+    Err(e) => match again(db, st, e, idem)? { Some(s) => s.thread_id, None => return Err(dberr(st, e)) },
+  };
   Ok(router::redirect(303, "/t/" + id.to_str()))
 }
 
-// POST /t/:id (`body`): a reply; 303 to it, on the thread's last page. Refused, that last page
+// POST /t/:id (`body`, `idem`): a reply; 303 to it, on the thread's last page. Refused, that last page
 // again (400), as `start`.
 fn reply(db: Db, clock: Clock, key: Hmac, st: Startup, x: session::Session, user: Str, id: Int, sent: List<url::Param>, r: router::Request) -> Result<router::Response, router::Response> {
   let Some(_) = board::find(db, id).map_err(|e| dberr(st, e))? else { return Err(fail(st, 404, "no thread " + id.to_str())); };
+  let idem = form::idem_of(sent).map_err(|m| fail(st, 400, m))?;
   let fields = board::reply_form(st.s);
   let v = match board::posted(fields, sent) {
     Ok(v) => v,
     Err(e) => return thread(db, st, viewer(key, clock, st, x)?, id, r, 400, filled(sent, fields, e)),
   };
   let body = form::text(v, "body");
-  let p = board::reply(db, id, user, body, markdown::to_html(body), clock.now_ms()).map_err(|e| dberr(st, e))?;
-  let page = last_page(p.n, st.s.posts_per_page);
-  Ok(router::redirect(303, "/t/" + id.to_str() + "?page=" + page.to_str() + "#p" + p.id.to_str()))
+  match board::reply(db, id, user, body, markdown::to_html(body), clock.now_ms(), idem) {
+    Ok(p) => Ok(router::redirect(303, "/t/" + id.to_str() + "?page=" + last_page(p.n, st.s.posts_per_page).to_str() + "#p" + p.id.to_str())),
+    Err(e) => match again(db, st, e, idem)? {
+      Some(s) => {
+        let t = board::find(db, s.thread_id).map_err(|e| dberr(st, e))?;
+        let n = match t { Some(x) => x.posts, None => 1 };
+        Ok(router::redirect(303, "/t/" + s.thread_id.to_str() + "?page=" + last_page(n, st.s.posts_per_page).to_str() + "#p" + s.id.to_str()))
+      }
+      None => Err(dberr(st, e)),
+    },
+  }
 }
 
 // The request's access line under its request id and user: warn for a 4xx, error for a 5xx.
