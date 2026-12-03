@@ -461,8 +461,7 @@ fn errors_are_pages(env: site::Env, conf: Dir) {
   assert(body(nope).contains("<h1>404 Not found</h1>"), body(nope));
   let put = call(env, st, req("PUT", "/t", [], [], ""));
   assert_eq([put.status.to_str(), router::res_header(put, "allow").unwrap()], ["405", "POST"]);
-  // A path id that is no integer names nothing (libs/router path_int): 404.
-  assert_eq([get(env, st, "", "/t/x").status, get(env, st, "", "/p/x/edit").status], [404, 404]);
+  assert_eq(get(env, st, "", "/t/x").status, 400);
   // An error page escapes its message.
   assert(body(site::fail(st, 400, "<b>&")).contains("<p class=\"error\">&lt;b&gt;&amp;</p>"), "escaped");
 }

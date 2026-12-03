@@ -30,7 +30,6 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | csrf.kio | kiolang `libs/csrf/csrf.kio` (LIB50, copied at LIB51, kiolang 5ae8f23), used by examples/board; declares `mod router;` and `mod url;`; re-copied at LIB52 (`same_origin_host`; `submitted(r, form)` takes the parsed fields); re-copied at LIB54 (`pre_token`, `check_pre`: a login form without a session; declares `mod cookie;` too); re-copied at LIB56 (`token`/`pre_token` refuse a `now_ms` of 16 digits or more) |
 | multipart.kio | kiolang `libs/multipart/multipart.kio` (LIB44 with P21, copied at LIB45, kiolang cb60a66), used by examples/filedrop |
 | form.kio | kiolang `libs/form/form.kio` (LIB57), used by examples/board (its new-thread and reply forms); re-copied at LIB58 (`max_bytes`); declares `mod url;` and `mod jsonschema;` |
-| router2.kio | **Not from kiolang**: A1's simulated upstream release of router.kio, breaking on purpose (`param_int` renamed `path_int`, which answers a non-integer id 404, not 400; `query_int(q, name, lo, hi, default)`, the default moved last). Used by examples/board only; the other examples keep router.kio |
 
 Every file copied at kiolang 65dcd5a (LIB32-LIB34, L37-L39), every `kio.deps` re-pinned. What
 changed for callers: csv `parse_rows`, `record`, `write_lf`; datetime `parse_local`,

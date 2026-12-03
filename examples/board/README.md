@@ -34,7 +34,7 @@ browser ── GET /login ──────────────> server.kio
 | `POST /p/:id/delete` | its author: its text cleared, its place kept ("Deleted by its author."); 303 to it |
 | `POST /p/:id/hide`, `/unhide` | a moderator (`auth.moderators`): hidden, its HTML sent to moderators only (marked "hidden by NAME"), or shown again; 303 to it |
 | `GET /style.css` | the style sheet, cacheable |
-| anything else | an HTML page: 400 (a form body that does not decode), 401, 403 (each CSRF refusal, its own message), 404 (a path id that is no integer too), 409 (a post changed by another request between the check and the write), 405 with `allow`, 413 over 32 KB, 415 not a urlencoded form, 429 with `retry-after` (`retry-after: 1` when the rate-limit store is too contended to decide), 503 before migrate.kio or when a store fails |
+| anything else | an HTML page: 400 (a form body that does not decode), 401, 403 (each CSRF refusal, its own message), 404, 409 (a post changed by another request between the check and the write), 405 with `allow`, 413 over 32 KB, 415 not a urlencoded form, 429 with `retry-after` (`retry-after: 1` when the rate-limit store is too contended to decide), 503 before migrate.kio or when a store fails |
 
 ## Rules
 
@@ -180,7 +180,7 @@ So a deploy has a window of 503s between migrate.kio and the new server (each ve
 
 ## Size and cost
 
-Code lines (no blanks or comments): board.kio 169, site.kio 384, the three mains 24, so **577** of app (429 before A1), and 78 lines of templates; tests.kio 618; the fifteen libraries loaded, 5,307 (config 665, sqlmigrate 152, router 327 (router2.kio, ../../vendor/README.md), url 383, jwt 94, session 119, cookie 178, datetime 455, csrf 135, template 265, markdown 822, ratelimit 154, log 209, form 162, jsonschema 1,187); test.sh 224 lines.
+Code lines (no blanks or comments): board.kio 169, site.kio 384, the three mains 24, so **577** of app (429 before A1), and 78 lines of templates; tests.kio 618; the fifteen libraries loaded, 5,307 (config 665, sqlmigrate 152, router 327, url 383, jwt 94, session 119, cookie 178, datetime 455, csrf 135, template 265, markdown 822, ratelimit 154, log 209, form 162, jsonschema 1,187); test.sh 224 lines.
 
 Fuel per request (the audit log's `fuel_used`), at kiolang 476eca6 (the post rows; the others as at 94dc727; the 3.9 KB post is generated Markdown, about 1,200 fuel a byte):
 
