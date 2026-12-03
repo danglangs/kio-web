@@ -171,10 +171,10 @@ fn live_session(st: Startup, loaded: session::Loaded, r: router::Request) -> Res
 }
 
 // The route `r` matches in `table`; a `protected` one only from the site with a live session,
-// before its handler runs. `sessions` is handed to the guard, which needs none of it: the session
-// was loaded by `handle` (`session::load` needs a `Clock`, which `dispatch_as` cannot pass).
-pub fn matched(table: List<router::Route<Act>>, r: router::Request, sessions: Kv, st: Startup, loaded: session::Loaded) -> Result<router::Matched<Act>, router::Response> {
-  router::dispatch_as(table, r, sessions, |k: Kv, q: router::Request| live_session(st, loaded, q))
+// before its handler runs. The guard is a closure over the session `handle` loaded first
+// (`session::load` needs a `Clock`, which the router cannot name).
+pub fn matched(table: List<router::Route<Act>>, r: router::Request, st: Startup, loaded: session::Loaded) -> Result<router::Matched<Act>, router::Response> {
+  router::dispatch_checked(table, r, |q: router::Request| live_session(st, loaded, q))
 }
 
 // A protected POST's form and its session's form token (`matched` found the session live).
@@ -244,7 +244,7 @@ pub fn handle(env: Env, st: Startup, r: router::Request, peer: Str) -> Served {
         Err(e) => store_err(st, e),
         Ok(loaded) => {
           if let Some(u) = user_of(loaded) { client = u; }
-          match matched(routes(), r2, env.sessions, st, loaded) {
+          match matched(routes(), r2, st, loaded) {
             Err(x) => x,
             Ok(m) => match m.action {
               Act::Style => router::with_header(router::respond(200, "text/css; charset=utf-8", st.css.to_bytes()), "cache-control", "public, max-age=3600"),

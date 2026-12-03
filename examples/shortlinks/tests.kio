@@ -241,11 +241,11 @@ fn a_new_protected_route_is_refused_without_an_admin(e: Env) {
   let purge = req("POST", "/api/purge", "");
   let client = Some(site::Caller { sub: "app", admin: false });
   let admin = Some(site::Caller { sub: "ops", admin: true });
-  assert_eq(err_of(site::matched(table, purge, e.hits, None).unwrap_err()), "401 a valid bearer token is required");
-  assert_eq(err_of(site::matched(table, purge, e.hits, client).unwrap_err()), "403 deleting a link needs a token with role `admin`");
-  assert_eq(site::matched(table, purge, e.hits, admin).unwrap().protected, true);
-  assert_eq(site::matched(table, req("GET", "/api/ping", ""), e.hits, None).unwrap().protected, false);
-  assert_eq(err_of(site::matched(table, req("GET", "/api/purge", ""), e.hits, admin).unwrap_err()), "405 method not allowed");
+  assert_eq(err_of(site::matched(table, purge, None).unwrap_err()), "401 a valid bearer token is required");
+  assert_eq(err_of(site::matched(table, purge, client).unwrap_err()), "403 deleting a link needs a token with role `admin`");
+  assert_eq(site::matched(table, purge, admin).unwrap().protected, true);
+  assert_eq(site::matched(table, req("GET", "/api/ping", ""), None).unwrap().protected, false);
+  assert_eq(err_of(site::matched(table, req("GET", "/api/purge", ""), admin).unwrap_err()), "405 method not allowed");
 }
 
 #[test]

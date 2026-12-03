@@ -425,14 +425,14 @@ fn a_new_protected_route_is_refused_without_a_session(env: site::Env, conf: Dir)
   }
   let table = [router::get("/open", site::Act::Index), router::protected(router::post("/purge", site::Act::Delete))];
   let r = req("POST", "/purge", ["origin"], [APP], "");
-  let none = site::matched(table, r, env.sessions, st, session::Loaded::None);
+  let none = site::matched(table, r, st, session::Loaded::None);
   assert_eq(none.unwrap_err().status, 403);
   assert(body(none.unwrap_err()).contains("no session: load the form first"), "no session");
-  let ended = site::matched(table, r, env.sessions, st, session::Loaded::Refused);
+  let ended = site::matched(table, r, st, session::Loaded::Refused);
   assert(body(ended.unwrap_err()).contains("your session has ended"), "ended");
   let elsewhere = req("POST", "/purge", ["origin"], ["http://evil.example"], "");
-  assert(body(site::matched(table, elsewhere, env.sessions, st, session::Loaded::None).unwrap_err()).contains("origin"), "origin");
-  assert_eq(site::matched(table, req("GET", "/open", [], [], ""), env.sessions, st, session::Loaded::None).unwrap().protected, false);
+  assert(body(site::matched(table, elsewhere, st, session::Loaded::None).unwrap_err()).contains("origin"), "origin");
+  assert_eq(site::matched(table, req("GET", "/open", [], [], ""), st, session::Loaded::None).unwrap().protected, false);
 }
 
 #[test]

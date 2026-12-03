@@ -80,10 +80,10 @@ fn admin_only(c: Option<Caller>) -> Result<(), router::Response> {
 }
 
 // The route `r` matches in `table`; a `protected` one only for an admin, before its handler runs.
-// `hits` is handed to the guard, which needs none of it: the token was verified by `caller`
-// (a `Hmac` and a `Clock`, which `dispatch_as` cannot pass).
-pub fn matched(table: List<router::Route<Act>>, r: router::Request, hits: Kv, c: Option<Caller>) -> Result<router::Matched<Act>, router::Response> {
-  router::dispatch_as(table, r, hits, |k: Kv, q: router::Request| admin_only(c))
+// The guard is a closure over the caller `caller` verified first (a `Hmac` and a `Clock`, which
+// the router cannot name).
+pub fn matched(table: List<router::Route<Act>>, r: router::Request, c: Option<Caller>) -> Result<router::Matched<Act>, router::Response> {
+  router::dispatch_checked(table, r, |q: router::Request| admin_only(c))
 }
 
 fn dberr(e: DbErr) -> router::Response { router::error(500, "database: " + e.to_str()) }
@@ -110,7 +110,7 @@ pub fn handle(db: Db, st: Startup, hits: Kv, clock: Clock, key: Hmac, rng: Rng, 
 }
 
 fn serve(db: Db, st: Startup, hits: Kv, clock: Clock, rng: Rng, c: Option<Caller>, r: router::Request, peer: Str) -> Result<router::Response, router::Response> {
-  let m = matched(routes(), r, hits, c)?;
+  let m = matched(routes(), r, c)?;
   if !shortlinks::ready(db) { return Err(router::error(503, "the database schema is not this program's; run migrate.kio first")); }
   let s = st.s;
   match m.action {
