@@ -109,9 +109,9 @@ site::startup          : conf read
 site::sweep            : kv delete scan, clock now_ms, rng bytes
 site::thread           : db query
 site::viewer           : key sign, clock now_ms
-sqlmigrate::applied    : db query
-sqlmigrate::is_current : db query
-sqlmigrate::status     : db query
+sqlmigrate::applied : db query
+sqlmigrate::compat  : db query
+sqlmigrate::ready   : db query
 
 386 more use no capability, 193 are unreached (16 use a capability); --all lists every function
 ```

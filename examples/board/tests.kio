@@ -778,3 +778,17 @@ fn logins_sweep_abandoned_sessions(env: site::Env, conf: Dir) {
   for c in live { assert_eq(get(env, st, c, "/").status, 200); }
   assert_eq(env.sessions.keys("session:").unwrap().len(), live.len());
 }
+
+// `ready` and `not_ready` tell behind from ahead, and the tolerate list is empty today.
+#[test]
+fn a_newer_database_is_not_ready(env: site::Env) {
+  assert(!board::ready(env.db), "no table: behind");
+  assert(board::not_ready(env.db).contains("behind this program's; run migrate.kio first"), board::not_ready(env.db));
+  assert_eq(sqlmigrate::migrate(env.db, board::migrations()).unwrap(), [1, 2]);
+  assert(board::ready(env.db), "current");
+  let mut newer = board::migrations();
+  newer.push(sqlmigrate::Migration { version: 3, name: "later", sql: ["ALTER TABLE posts ADD COLUMN note TEXT"] });
+  assert_eq(sqlmigrate::migrate(env.db, newer).unwrap(), [3]);
+  assert(!board::ready(env.db), "ahead and not tolerated");
+  assert(board::not_ready(env.db).contains("(3; a newer version ran migrate.kio); run that version"), board::not_ready(env.db));
+}

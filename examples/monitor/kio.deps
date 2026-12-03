@@ -4,7 +4,7 @@ config      ../../vendor/config.kio  sha256:1cb13b05eef0f98a6b5215a7e9504e0e9cb0
 cron        ../../vendor/cron.kio  sha256:b12c9491569ba95508f9a8dde587b505893b1064bdbcb6f398f049051d88f62a
 httpjson    ../../vendor/httpjson.kio  sha256:7d5f746a8b1a53dcc38dcdee4229093235b0af6b71ecc0eb1716a508300d52db
 retry       ../../vendor/retry.kio  sha256:9ac1168ba61aebfa311ef59d8b86bfc80a37a5298a2ed0e27c9c58f911d2e7ad
-sqlmigrate  ../../vendor/sqlmigrate.kio  sha256:af93bf7e43fc2e4627accd6caaaaaccc1144bb58c263989a3cd0d3613aac8b03
+sqlmigrate  ../../vendor/sqlmigrate.kio  sha256:f7d9507045c555ce35f2d026988859e2c8a18e95153fb7241e49b878bf2e4987
 jobqueue    ../../vendor/jobqueue.kio  sha256:63dc3c228365d4f715fc39bf55d5dbebfefd4b28082060832a75080a6f2ce2fd
 jwt         ../../vendor/jwt.kio  sha256:cf6df96888f7c436842178bd5772e7e21a8ee31be28aa1dfe1aca4871c423d61
 template    ../../vendor/template.kio  sha256:8280cce9f672aa931b0a5f4d3c2abc10f9a938dd6d208fbe9bb44f8c4bafb90a

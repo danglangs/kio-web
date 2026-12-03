@@ -124,18 +124,23 @@ pub fn migrations() -> List<sqlmigrate::Migration> {
   ]
 }
 
-// Whether the database has exactly this program's migrations (two queries; per request).
-pub fn ready(db: Db) -> Bool { sqlmigrate::is_current(db, migrations()).unwrap_or(false) }
+// The later migrations this program runs beside (a newer version's, such as one that only adds
+// a nullable column); none today. A release that tolerates a newer additive migration lists its
+// version here, so the old server keeps serving between `migrate.kio` and the restart.
+fn tolerate() -> List<Int> { [] }
+
+// Whether the database is this program's, or ahead of it only by migrations it tolerates (two
+// queries; per request).
+pub fn ready(db: Db) -> Bool { sqlmigrate::ready(db, migrations(), tolerate()).unwrap_or(false) }
 
 // Why the database is not ready (once `ready` said so): behind this program (run migrate.kio),
-// ahead of it (a newer version migrated it: run that version), or unreadable.
+// ahead of it (a newer version migrated it: run that version), diverged, or unreadable.
 pub fn not_ready(db: Db) -> Str {
-  match sqlmigrate::status(db, migrations()) {
-    Ok(rows) => if rows.any(|r| r.state == sqlmigrate::State::Unknown) {
-      "the database has migrations this program does not know (a newer version ran migrate.kio); run that version"
-    } else if rows.any(|r| r.state == sqlmigrate::State::Pending) {
-      "the database schema is behind this program's; run migrate.kio first"
-    } else { "the database schema is not this program's: " + sqlmigrate::status_str(rows) },
+  match sqlmigrate::compat(db, migrations()) {
+    Ok(sqlmigrate::Compat::Behind(_)) => "the database schema is behind this program's; run migrate.kio first",
+    Ok(sqlmigrate::Compat::Ahead(ids)) => "the database has migrations this program does not know (" + ids.map(|v| v.to_str()).join(", ") + "; a newer version ran migrate.kio); run that version",
+    Ok(sqlmigrate::Compat::Diverged(why)) => "the database schema is not this program's: " + why,
+    Ok(sqlmigrate::Compat::Current) => "the database schema is this program's",
     Err(e) => "the database schema cannot be read: " + sqlmigrate::err_to_str(e),
   }
 }
