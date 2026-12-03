@@ -3,3 +3,5 @@
 # A signing login key (the server's is :verify), so tests can mint tokens as token.kio does.
 --hmac login=file:testdata/login.key
 --hmac csrf=file:testdata/csrf.key
+# Every test's database is capped at 1 MB, so a_full_database_saves_nothing can fill one.
+--db-mb 1

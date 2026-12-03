@@ -87,7 +87,7 @@ fn render(st: Startup, v: Viewer, title: Str, t: template::Template, data: Json)
 fn reason(status: Int) -> Str {
   match status {
     400 => "Bad request", 401 => "Not logged in", 403 => "Forbidden", 404 => "Not found", 405 => "Method not allowed",
-    409 => "Conflict", 413 => "Too large", 415 => "Unsupported form", 429 => "Too many requests", 503 => "Unavailable", _ => "Error",
+    409 => "Conflict", 413 => "Too large", 415 => "Unsupported form", 429 => "Too many requests", 500 => "Server error", 503 => "Unavailable", _ => "Error",
   }
 }
 
@@ -101,7 +101,15 @@ pub fn fail(st: Startup, status: Int, message: Str) -> router::Response {
   }
 }
 
-fn dberr(st: Startup, e: DbErr) -> router::Response { fail(st, 500, "database: " + e.to_str()) }
+// A database another process holds past the host's 2 s, or one at its --db-mb, changed nothing:
+// a 503 that says so (busy: retry in a few seconds). Anything else is the program's bug, a 500.
+fn dberr(st: Startup, e: DbErr) -> router::Response {
+  match e {
+    DbErr::Busy => router::with_header(fail(st, 503, "the database is busy; nothing was saved; try again in a few seconds"), "retry-after", "5"),
+    DbErr::TooLarge => fail(st, 503, "the board's database is full; nothing was saved (its operator raises --db-mb)"),
+    _ => fail(st, 500, "database: " + e.to_str()),
+  }
+}
 
 fn store_err(st: Startup, e: session::SessionErr) -> router::Response { fail(st, 503, session::err_to_str(e)) }
 
@@ -239,7 +247,7 @@ pub fn handle(env: Env, st: Startup, r: router::Request, peer: Str) -> Served {
 }
 
 fn serve(env: Env, st: Startup, loaded: session::Loaded, m: router::Matched<Act>, r: router::Request) -> Result<router::Response, router::Response> {
-  if !board::ready(env.db) { return Err(fail(st, 503, "the database schema is not this program's; run migrate.kio first")); }
+  if !board::ready(env.db) { return Err(fail(st, 503, board::not_ready(env.db))); }
   if csrf::safe(r.method) {
     let res = match m.action {
       Act::LoginForm => login_form(env.clock, env.rng, env.csrf, st, loaded)?,

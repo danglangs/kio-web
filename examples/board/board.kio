@@ -127,6 +127,19 @@ pub fn migrations() -> List<sqlmigrate::Migration> {
 // Whether the database has exactly this program's migrations (two queries; per request).
 pub fn ready(db: Db) -> Bool { sqlmigrate::is_current(db, migrations()).unwrap_or(false) }
 
+// Why the database is not ready (once `ready` said so): behind this program (run migrate.kio),
+// ahead of it (a newer version migrated it: run that version), or unreadable.
+pub fn not_ready(db: Db) -> Str {
+  match sqlmigrate::status(db, migrations()) {
+    Ok(rows) => if rows.any(|r| r.state == sqlmigrate::State::Unknown) {
+      "the database has migrations this program does not know (a newer version ran migrate.kio); run that version"
+    } else if rows.any(|r| r.state == sqlmigrate::State::Pending) {
+      "the database schema is behind this program's; run migrate.kio first"
+    } else { "the database schema is not this program's: " + sqlmigrate::status_str(rows) },
+    Err(e) => "the database schema cannot be read: " + sqlmigrate::err_to_str(e),
+  }
+}
+
 pub struct Thread { id: Int, title: Str, author: Str, created_ms: Int, last_ms: Int, posts: Int }
 
 // `edited_ms` and `deleted_ms` 0 when never; `hidden_by` "" when shown. `body` only from `post`.

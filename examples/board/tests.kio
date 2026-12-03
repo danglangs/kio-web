@@ -689,3 +689,42 @@ fn moderators_hide_and_show_posts(env: site::Env, conf: Dir) {
   assert_eq(act(env, st, m, "/p/1/hide", "").status, 404);
   assert_eq(act(env, st, m, "/p/9/hide", "").status, 404);
 }
+
+// ---- failures
+
+// A database behind this program (a migration interrupted) or ahead of it (a newer version
+// migrated it while this one still runs): a 503 saying which, and nothing else served.
+#[test]
+fn a_schema_not_this_programs_says_which_way(env: site::Env, conf: Dir) {
+  let st = startup(conf);
+  assert_eq(sqlmigrate::migrate(env.db, [board::migrations()[0]]).unwrap(), [1]);
+  let behind = get(env, st, "", "/");
+  assert(behind.status == 503 && body(behind).contains("the database schema is behind this program&#39;s; run migrate.kio first"), body(behind));
+  let next = sqlmigrate::Migration { version: 3, name: "a newer version's", sql: ["CREATE TABLE later (id INTEGER PRIMARY KEY)"] };
+  let mut newer = board::migrations();
+  newer.push(next);
+  assert_eq(sqlmigrate::migrate(env.db, newer).unwrap(), [2, 3]);
+  let ahead = get(env, st, "", "/t/1");
+  assert(ahead.status == 503 && body(ahead).contains("a newer version ran migrate.kio"), body(ahead));
+}
+
+// The database at its --db-mb (tests.grants: 1 MB): a reply is a 503 saying nothing was saved,
+// and the thread's count still matches its rows.
+#[test]
+fn a_full_database_saves_nothing(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let id = start(env, st, c, "big", "x");
+  let t = token_in(get(env, st, c, "/"));
+  let mut res = post(env, st, c, "/t/" + id.to_str(), "csrf_token=" + t + "&body=" + "y".repeat(3990));
+  let mut n = 0;
+  while res.status == 303 && n < 400 {
+    n += 1;
+    res = post(env, st, c, "/t/" + id.to_str(), "csrf_token=" + t + "&body=" + "y".repeat(3990) + n.to_str());
+  }
+  assert(res.status == 503 && body(res).contains("the board&#39;s database is full; nothing was saved"), body(res));
+  assert_eq(posts(env), n + 1);
+  assert_eq(env.db.query("SELECT posts FROM threads", []).unwrap()[0][0].as_int(), Some(n + 1));
+  assert_eq(get(env, st, c, "/t/" + id.to_str()).status, 200);
+}
