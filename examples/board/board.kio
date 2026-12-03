@@ -2,6 +2,8 @@
 // the rules for what a post may hold.
 mod config;
 mod sqlmigrate;
+mod form;
+mod url;
 
 pub struct Settings {
   title: Str, origins: List<Str>, scheme: Str, issuer: Str, audience: Str,
@@ -79,26 +81,30 @@ pub fn load(conf: Dir) -> Result<Settings, Str> {
   settings(bytes.try_to_str().ok_or("conf/board.toml is not UTF-8")?)
 }
 
-// ---- what a post may hold ----
+// ---- what a post may hold (libs/form) ----
 
-fn control(b: Int) -> Bool { b < 32 || b == 127 }
-
-// A thread's title: trimmed, 1 to `max_title` bytes, one line without control characters.
-pub fn title(s: Settings, sent: Str) -> Result<Str, Str> {
-  let t = sent.trim();
-  if t == "" { return Err("the title is empty"); }
-  if t.len() > s.max_title { return Err("the title is " + t.len().to_str() + " bytes; at most " + s.max_title.to_str()); }
-  if t.to_bytes().any(control) { return Err("the title holds a line break or control character"); }
-  Ok(t)
-}
+// A thread's title: trimmed, one line without control characters, 1 to `max_title` characters.
+fn title_field(s: Settings) -> form::Field { form::Field { max_len: s.max_title, ..form::field("title", form::Kind::Text) } }
 
 // A post's Markdown: line ends as LF (a browser sends a textarea's as CRLF), trimmed, 1 to
-// `max_body` bytes.
-pub fn body(s: Settings, sent: Str) -> Result<Str, Str> {
-  let t = sent.replace("\r\n", "\n").replace("\r", "\n").trim();
-  if t == "" { return Err("the post is empty"); }
-  if t.len() > s.max_body { return Err("the post is " + t.len().to_str() + " bytes; at most " + s.max_body.to_str()); }
-  Ok(t)
+// `max_body` characters.
+fn body_field(s: Settings) -> form::Field { form::Field { max_len: s.max_body, ..form::field("body", form::Kind::Lines) } }
+
+// The new-thread form (POST /t) and the reply form (POST /t/:id).
+pub fn thread_form(s: Settings) -> List<form::Field> { [title_field(s), body_field(s)] }
+
+pub fn reply_form(s: Settings) -> List<form::Field> { [body_field(s)] }
+
+// `fields` read from `sent`, or each failing field's message. The Markdown renderer's cost is
+// bounded per byte, so a post of more than `max_body` bytes (up to 4 a character) is refused
+// too, once the form is otherwise valid.
+pub fn posted(s: Settings, fields: List<form::Field>, sent: List<url::Param>) -> Result<form::Values, form::Errors> {
+  let v = form::validate(fields, sent)?;
+  let n = form::text(v, "body").len();
+  if n > s.max_body {
+    return Err(form::Errors { list: [form::FieldError { name: "body", message: "must be at most " + s.max_body.to_str() + " bytes, not " + n.to_str() }] });
+  }
+  Ok(v)
 }
 
 // ---- database ----

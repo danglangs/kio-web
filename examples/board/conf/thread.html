@@ -7,7 +7,9 @@
 {{#user}}<h2>Reply</h2>
 <form method="post" action="/t/{{id}}">
 <input type="hidden" name="csrf_token" value="{{csrf}}">
-<label>Post (Markdown) <textarea name="body" rows="6" maxlength="{{max_body}}" required></textarea></label>
+<label>Post (Markdown) <textarea name="body" rows="6" maxlength="{{max_body}}" required>{{form.body}}</textarea></label>
+{{#errors.body}}<p class="error">{{errors.body}}</p>
+{{/errors.body}}
 <button>Reply</button>
 </form>
 {{/user}}{{^user}}<p><a href="/login">Log in</a> to reply.</p>

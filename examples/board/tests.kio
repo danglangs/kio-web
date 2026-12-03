@@ -11,6 +11,7 @@ mod session;
 mod template;
 mod board;
 mod site;
+mod form;
 
 const APP: Str = "http://127.0.0.1:8080";
 const FORM: Str = "application/x-www-form-urlencoded";
@@ -130,13 +131,19 @@ fn bad_settings_name_the_key_and_line() {
 #[test]
 fn titles_and_posts_are_checked(conf: Dir) {
   let s = site::startup(conf).unwrap().s;
-  assert_eq(board::title(s, "  Hello  "), Ok("Hello"));
-  assert_eq(board::title(s, "   "), Err("the title is empty"));
-  assert_eq(board::title(s, "x".repeat(121)), Err("the title is 121 bytes; at most 120"));
-  assert_eq(board::title(s, "a\nb"), Err("the title holds a line break or control character"));
-  assert_eq(board::body(s, "line\r\nnext\r\n\r\n"), Ok("line\nnext"));
-  assert_eq(board::body(s, "\r\n"), Err("the post is empty"));
-  assert_eq(board::body(s, "x".repeat(4001)), Err("the post is 4001 bytes; at most 4000"));
+  let new = |title: Str, text: Str| board::posted(s, board::thread_form(s), [url::Param { name: "title", value: title }, url::Param { name: "body", value: text }])
+    .map(|v| form::text(v, "title") + "|" + form::text(v, "body")).map_err(|e| e.list.map(|x| x.name + ": " + x.message).join("; "));
+  assert_eq(new("  Hello  ", "line\r\nnext\r\n\r\n"), Ok("Hello|line\nnext"));
+  assert_eq(new("   ", "\r\n"), Err("title: required; body: required"));
+  // Characters, not bytes: 120 of 2 bytes pass, 121 do not.
+  assert_eq(new("é".repeat(120), "x").is_ok(), true);
+  assert_eq(new("é".repeat(121), "x"), Err("title: must be at most 120 characters, not 121"));
+  assert_eq(new("a\nb", "x".repeat(4001)), Err("title: holds a line break or control character; body: must be at most 4000 characters, not 4001"));
+  // A post's bytes are bounded too (the renderer's cost is per byte): 4,000 characters of 2 bytes are refused.
+  assert_eq(new("t", "é".repeat(2000)).is_ok(), true);
+  assert_eq(new("t", "é".repeat(2001)), Err("body: must be at most 4000 bytes, not 4002"));
+  let reply = board::posted(s, board::reply_form(s), [url::Param { name: "title", value: "\n" }, url::Param { name: "body", value: "ok" }]);
+  assert_eq(reply.map(|v| form::text(v, "body")), Ok("ok"));
 }
 
 // ---- the service
@@ -373,11 +380,27 @@ fn bad_forms_say_why(env: site::Env, conf: Dir) {
   let st = startup(conf);
   let c = login(env, st, "alice");
   let t = token_in(get(env, st, c, "/"));
-  let empty = post(env, st, c, "/t", "csrf_token=" + t + "&title=+&body=x");
+  // A refused post shows the form again: what was typed (escaped), each field's message, a token.
+  let empty = post(env, st, c, "/t", "csrf_token=" + t + "&title=+&body=%3Cb%3Ekeep+me%3C%2Fb%3E");
   assert_eq(empty.status, 400);
-  assert(body(empty).contains("<p class=\"error\">the title is empty</p>"), body(empty));
-  assert(body(post(env, st, c, "/t", "csrf_token=" + t + "&title=x&body=" + "y".repeat(4001))).contains("the post is 4001 bytes; at most 4000"), "long");
-  assert(body(post(env, st, c, "/t", "csrf_token=" + t + "&title=a%0Ab&body=y")).contains("the title holds a line break"), "line break");
+  assert(body(empty).contains("value=\" \"></label>\n<p class=\"error\">required</p>"), body(empty));
+  assert(body(empty).contains(">&lt;b&gt;keep me&lt;/b&gt;</textarea>"), body(empty));
+  assert(!body(empty).contains("<b>keep"), body(empty));
+  let both = post(env, st, c, "/t", "csrf_token=" + token_in(empty) + "&title=a%0Ab&body=" + "y".repeat(4001));
+  assert_eq(both.status, 400);
+  assert(body(both).contains("<p class=\"error\">holds a line break or control character</p>"), body(both));
+  assert(body(both).contains("<p class=\"error\">must be at most 4000 characters, not 4001</p>"), body(both));
+  // Its token posts the corrected form.
+  assert_eq(post(env, st, c, "/t", "csrf_token=" + token_in(both) + "&title=fixed&body=y").status, 303);
+  assert_eq([threads(env), posts(env)], [1, 1]);
+  // A refused reply: the thread's last page again, the reply as typed and its message.
+  let t2 = token_in(get(env, st, c, "/t/1"));
+  let r = post(env, st, c, "/t/1", "csrf_token=" + t2 + "&body=%00x");
+  assert_eq(r.status, 400);
+  assert(body(r).contains("<h1>fixed</h1>"), body(r));
+  assert(body(r).contains("<p class=\"error\">holds a control character</p>"), body(r));
+  assert_eq(post(env, st, c, "/t/1", "csrf_token=" + token_in(r) + "&body=y").status, 303);
+  assert_eq([threads(env), posts(env)], [1, 2]);
   let enc = post(env, st, c, "/t", "csrf_token=" + t + "&title=%zz&body=y");
   assert_eq(enc.status, 400);
   assert(body(enc).contains("form parameter `title`"), body(enc));
@@ -387,7 +410,7 @@ fn bad_forms_say_why(env: site::Env, conf: Dir) {
   let big = post(env, st, c, "/t", "csrf_token=" + t + "&body=" + "x".repeat(40000));
   assert_eq(big.status, 413);
   assert_eq(router::res_header(big, "content-type"), Some("text/html; charset=utf-8"));
-  assert_eq([threads(env), posts(env)], [0, 0]);
+  assert_eq([threads(env), posts(env)], [1, 2]);
 }
 
 #[test]
@@ -514,12 +537,13 @@ fn xss_payloads_render_inert(env: site::Env, conf: Dir) {
 
 // Any post text renders with every `<` one the Markdown renderer wrote, and any title as text.
 // Markup characters are made common: `~` is a script tag, `^` an image, `|` a javascript: link.
+// A NUL is a space (a post refuses control characters but LF and tab).
 #[test]
 fn any_post_renders_without_unescaped_lt(env: site::Env, conf: Dir, text: Str, title: Str) {
   migrated(env);
   let st = startup(conf);
   let c = login(env, st, "p");
-  let post = ("a " + text).replace("~", "<script>alert(1)</script>").replace("^", "<img src=x onerror=alert(1)>").replace("|", "[x](javascript:alert(1))");
+  let post = ("a " + text.replace("\0", " ")).replace("~", "<script>alert(1)</script>").replace("^", "<img src=x onerror=alert(1)>").replace("|", "[x](javascript:alert(1))");
   let head = "<i>" + title.replace("\n", " ").replace("\r", " ").replace("\t", " ").replace("\0", " ");
   let id = start(env, st, c, head, post);
   let page = body(get(env, st, c, "/t/" + id.to_str()));

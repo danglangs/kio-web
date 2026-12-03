@@ -17,6 +17,7 @@ mod template;
 mod markdown;
 mod ratelimit;
 mod log;
+mod form;
 
 pub enum Act { Index, Style, Thread, Start, Reply, LoginForm, Login, Logout }
 
@@ -234,8 +235,8 @@ fn serve(env: Env, st: Startup, loaded: session::Loaded, m: router::Matched<Act>
   if csrf::safe(r.method) {
     let res = match m.action {
       Act::LoginForm => login_form(env.clock, env.rng, env.csrf, st, loaded)?,
-      Act::Thread => thread(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::param_int(m, "id")?, r)?,
-      _ => index(env.db, st, reader(env.csrf, env.clock, st, loaded)?, r)?,
+      Act::Thread => thread(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::param_int(m, "id")?, r, 200, blank(board::reply_form(st.s)))?,
+      _ => index(env.db, st, reader(env.csrf, env.clock, st, loaded)?, r, 200, blank(board::thread_form(st.s)))?,
     };
     // A cookie naming no live session (expired, logged out) is cleared, and the page shown
     // anonymously; beside the login form's `__Host-csrf` cookie, as a second `set-cookie`.
@@ -255,8 +256,8 @@ fn serve(env: Env, st: Startup, loaded: session::Loaded, m: router::Matched<Act>
       let Some(user) = p.x.data.get_str("user") else { return Err(fail(st, 403, "log in to post")); };
       per_poster(env.hits, env.clock, st, user)?;
       match m.action {
-        Act::Start => start(env.db, env.clock, st, user, p.f),
-        _ => reply(env.db, env.clock, st, user, router::param_int(m, "id")?, p.f),
+        Act::Start => start(env.db, env.clock, env.csrf, st, p.x, user, p.f, r),
+        _ => reply(env.db, env.clock, env.csrf, st, p.x, user, router::param_int(m, "id")?, p.f, r),
       }
     }
   }
@@ -273,8 +274,23 @@ fn pages(page: Int, last: Int) -> Json {
 
 fn last_page(n: Int, per: Int) -> Int { ((n + per - 1) / per).max(1) }
 
-// GET /: the threads, most recently active first; a form for a new one when logged in.
-fn index(db: Db, st: Startup, v: Viewer, r: router::Request) -> Result<router::Response, router::Response> {
+// A page's form: its fields as typed (`form.<name>`, raw: the template escapes) and each failing
+// field's message (`errors.<name>`, libs/form).
+pub struct Filled { typed: Json, errors: Json }
+
+fn filled(sent: List<url::Param>, fields: List<form::Field>, e: form::Errors) -> Filled {
+  let mut typed = Json::obj();
+  for f in fields { typed = typed.with(f.name, Json::Str(form::echo(sent, f.name))); }
+  Filled { typed: typed, errors: form::errors_json(e) }
+}
+
+fn blank(fields: List<form::Field>) -> Filled { filled([], fields, form::Errors { list: [] }) }
+
+fn with_form(data: Json, f: Filled) -> Json { data.with("form", f.typed).with("errors", f.errors) }
+
+// GET /: the threads, most recently active first; a form for a new one when logged in (as a
+// refused post left it, under `status`).
+fn index(db: Db, st: Startup, v: Viewer, r: router::Request, status: Int, f: Filled) -> Result<router::Response, router::Response> {
   let q = router::query(r)?;
   let per = st.s.threads_per_page;
   let last = last_page(board::thread_count(db).map_err(|e| dberr(st, e))?, per);
@@ -284,16 +300,17 @@ fn index(db: Db, st: Startup, v: Viewer, r: router::Request) -> Result<router::R
     .with("author", Json::Str(t.author)).with("posts", Json::Num(t.posts)).with("last", Json::Str(board::when(t.last_ms))));
   let data = pages(page, last).with("threads", Json::Arr(rows))
     .with("max_title", Json::Num(st.s.max_title)).with("max_body", Json::Num(st.s.max_body));
-  Ok(html(200, render(st, v, "Threads", st.pages.index, data)?))
+  Ok(html(status, render(st, v, "Threads", st.pages.index, with_form(data, f))?))
 }
 
-// GET /t/:id: a page of the thread's posts, their HTML as rendered when posted; a reply form when logged in.
-fn thread(db: Db, st: Startup, v: Viewer, id: Int, r: router::Request) -> Result<router::Response, router::Response> {
+// GET /t/:id: a page of the thread's posts, their HTML as rendered when posted; a reply form when
+// logged in. A refused reply (`status` not 200) shows the last page, its form as `f` left it.
+fn thread(db: Db, st: Startup, v: Viewer, id: Int, r: router::Request, status: Int, f: Filled) -> Result<router::Response, router::Response> {
   let Some(t) = board::find(db, id).map_err(|e| dberr(st, e))? else { return Err(fail(st, 404, "no thread " + id.to_str())); };
   let q = router::query(r)?;
   let per = st.s.posts_per_page;
   let last = last_page(t.posts, per);
-  let page = page_of(q, last)?;
+  let page = if status == 200 { page_of(q, last)? } else { last };
   let ps = board::posts(db, id, per, (page - 1) * per).map_err(|e| dberr(st, e))?;
   let mut rows: List<Json> = [];
   for i in 0..ps.len() {
@@ -304,7 +321,7 @@ fn thread(db: Db, st: Startup, v: Viewer, id: Int, r: router::Request) -> Result
   let data = pages(page, last).with("id", Json::Num(t.id)).with("title", Json::Str(t.title)).with("author", Json::Str(t.author))
     .with("started", Json::Str(board::when(t.created_ms))).with("count", Json::Num(t.posts)).with("posts", Json::Arr(rows))
     .with("max_body", Json::Num(st.s.max_body));
-  Ok(html(200, render(st, v, t.title, st.pages.thread, data)?))
+  Ok(html(status, render(st, v, t.title, st.pages.thread, with_form(data, f))?))
 }
 
 // GET /login: the form with a pre-session token (`login_csrf`; libs/csrf `pre_token`: a nonce in
@@ -341,18 +358,29 @@ fn logout(sessions: Kv, st: Startup, x: session::Session) -> Result<router::Resp
   Ok(router::with_header(router::redirect(303, "/"), "set-cookie", set))
 }
 
-// POST /t (`title`, `body`): a thread and its first post; 303 to it.
-fn start(db: Db, clock: Clock, st: Startup, user: Str, f: List<url::Param>) -> Result<router::Response, router::Response> {
-  let title = board::title(st.s, field(f, "title")).map_err(|m| fail(st, 400, m))?;
-  let body = board::body(st.s, field(f, "body")).map_err(|m| fail(st, 400, m))?;
-  let id = board::start(db, user, title, body, markdown::to_html(body), clock.now_ms()).map_err(|e| dberr(st, e))?;
+// POST /t (`title`, `body`): a thread and its first post; 303 to it. Refused, the threads page
+// again (400) with the form as typed and each field's message, and a new form token.
+fn start(db: Db, clock: Clock, key: Hmac, st: Startup, x: session::Session, user: Str, sent: List<url::Param>, r: router::Request) -> Result<router::Response, router::Response> {
+  let fields = board::thread_form(st.s);
+  let v = match board::posted(st.s, fields, sent) {
+    Ok(v) => v,
+    Err(e) => return index(db, st, viewer(key, clock, st, x)?, r, 400, filled(sent, fields, e)),
+  };
+  let body = form::text(v, "body");
+  let id = board::start(db, user, form::text(v, "title"), body, markdown::to_html(body), clock.now_ms()).map_err(|e| dberr(st, e))?;
   Ok(router::redirect(303, "/t/" + id.to_str()))
 }
 
-// POST /t/:id (`body`): a reply; 303 to it, on the thread's last page.
-fn reply(db: Db, clock: Clock, st: Startup, user: Str, id: Int, f: List<url::Param>) -> Result<router::Response, router::Response> {
+// POST /t/:id (`body`): a reply; 303 to it, on the thread's last page. Refused, that last page
+// again (400), as `start`.
+fn reply(db: Db, clock: Clock, key: Hmac, st: Startup, x: session::Session, user: Str, id: Int, sent: List<url::Param>, r: router::Request) -> Result<router::Response, router::Response> {
   let Some(_) = board::find(db, id).map_err(|e| dberr(st, e))? else { return Err(fail(st, 404, "no thread " + id.to_str())); };
-  let body = board::body(st.s, field(f, "body")).map_err(|m| fail(st, 400, m))?;
+  let fields = board::reply_form(st.s);
+  let v = match board::posted(st.s, fields, sent) {
+    Ok(v) => v,
+    Err(e) => return thread(db, st, viewer(key, clock, st, x)?, id, r, 400, filled(sent, fields, e)),
+  };
+  let body = form::text(v, "body");
   let p = board::reply(db, id, user, body, markdown::to_html(body), clock.now_ms()).map_err(|e| dberr(st, e))?;
   let page = last_page(p.n, st.s.posts_per_page);
   Ok(router::redirect(303, "/t/" + id.to_str() + "?page=" + page.to_str() + "#p" + p.id.to_str()))

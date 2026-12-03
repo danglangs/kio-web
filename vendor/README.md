@@ -21,7 +21,7 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | ratelimit.kio | kiolang `libs/ratelimit/ratelimit.kio`, used by examples/monitor and examples/shortlinks; examples/filedrop; re-copied at H64 (`peer_key`, kiolang 6ad9930) |
 | log.kio | kiolang `libs/log/log.kio`, used by examples/monitor, examples/etl and examples/shortlinks; examples/filedrop |
 | csv.kio | kiolang `libs/csv/csv.kio`, used by examples/etl (LIB33) |
-| jsonschema.kio | kiolang `libs/jsonschema/jsonschema.kio`, used by examples/etl, examples/agent-tools and examples/shortlinks; re-copied at L45 (with LIB38: `allOf`, `anyOf`, `oneOf`, `not`, `$ref`, `$defs`, format `email` and `uri`; `enum`/`const` compare objects in any key order); re-copied at P20 (a pattern's states packed into `Int`s: a compiled `Schema` is small enough for an `init` value; examples/shortlinks measured it and keeps the JSON) |
+| jsonschema.kio | kiolang `libs/jsonschema/jsonschema.kio`, used by examples/etl, examples/agent-tools and examples/shortlinks; re-copied at L45 (with LIB38: `allOf`, `anyOf`, `oneOf`, `not`, `$ref`, `$defs`, format `email` and `uri`; `enum`/`const` compare objects in any key order); re-copied at P20 (a pattern's states packed into `Int`s: a compiled `Schema` is small enough for an `init` value; examples/shortlinks measured it and keeps the JSON); re-copied at LIB57 (`is_email` public, for form; declared by form in examples/board) |
 | datetime.kio | kiolang `libs/datetime/datetime.kio`, used by examples/etl and examples/filedrop (declared by cookie) |
 | encoding.kio | kiolang `libs/encoding/encoding.kio` (copied at LIB41, kiolang ab8234b), used by examples/shortlinks |
 | diff.kio | kiolang `libs/diff/diff.kio` (LIB30), used by examples/etl |
@@ -29,6 +29,7 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | session.kio | kiolang `libs/session/session.kio` (LIB48, kiolang 21fbaae), used by examples/filedrop and examples/board; declares `mod cookie;`; re-copied at LIB49 (`load` returns `Loaded`, `ends_at`, kiolang c2d0b7c) |
 | csrf.kio | kiolang `libs/csrf/csrf.kio` (LIB50, copied at LIB51, kiolang 5ae8f23), used by examples/board; declares `mod router;` and `mod url;`; re-copied at LIB52 (`same_origin_host`; `submitted(r, form)` takes the parsed fields); re-copied at LIB54 (`pre_token`, `check_pre`: a login form without a session; declares `mod cookie;` too); re-copied at LIB56 (`token`/`pre_token` refuse a `now_ms` of 16 digits or more) |
 | multipart.kio | kiolang `libs/multipart/multipart.kio` (LIB44 with P21, copied at LIB45, kiolang cb60a66), used by examples/filedrop |
+| form.kio | kiolang `libs/form/form.kio` (LIB57), used by examples/board (its new-thread and reply forms); declares `mod url;` and `mod jsonschema;` |
 
 Every file copied at kiolang 65dcd5a (LIB32-LIB34, L37-L39), every `kio.deps` re-pinned. What
 changed for callers: csv `parse_rows`, `record`, `write_lf`; datetime `parse_local`,
