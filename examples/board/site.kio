@@ -18,11 +18,12 @@ mod markdown;
 mod ratelimit;
 mod log;
 mod form;
+mod feed;
 
-pub enum Act { Index, Style, Thread, Start, Reply, LoginForm, Login, Logout, EditForm, Edit, Delete, Hide, Unhide }
+pub enum Act { Index, Style, Feed, Thread, Start, Reply, LoginForm, Login, Logout, EditForm, Edit, Delete, Hide, Unhide }
 
 pub fn routes() -> List<router::Route<Act>> {
-  [router::get("/", Act::Index), router::get("/style.css", Act::Style),
+  [router::get("/", Act::Index), router::get("/style.css", Act::Style), router::get("/feed.xml", Act::Feed),
    router::get("/t/:id", Act::Thread), router::post("/t", Act::Start), router::post("/t/:id", Act::Reply),
    router::get("/login", Act::LoginForm), router::post("/login", Act::Login), router::post("/logout", Act::Logout),
    router::get("/p/:id/edit", Act::EditForm), router::post("/p/:id/edit", Act::Edit), router::post("/p/:id/delete", Act::Delete),
@@ -251,6 +252,7 @@ fn serve(env: Env, st: Startup, loaded: session::Loaded, m: router::Matched<Act>
   if csrf::safe(r.method) {
     let res = match m.action {
       Act::LoginForm => login_form(env.clock, env.rng, env.csrf, st, loaded)?,
+      Act::Feed => feed(env.db, st, r)?,
       Act::Thread => thread(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::param_int(m, "id")?, r, 200, blank(board::reply_form(st.s)))?,
       Act::EditForm => edit_form(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::param_int(m, "id")?)?,
       _ => index(env.db, st, reader(env.csrf, env.clock, st, loaded)?, r, 200, blank(board::thread_form(st.s)))?,
@@ -311,6 +313,23 @@ fn filled(sent: List<url::Param>, fields: List<form::Field>, e: form::Errors) ->
 fn blank(fields: List<form::Field>) -> Filled { filled([], fields, form::Errors { list: [] }) }
 
 fn with_form(data: Json, f: Filled) -> Json { data.with("form", f.typed).with("errors", f.errors) }
+
+// GET /feed.xml: the 20 most recently active threads as an Atom feed (libs/feed). Links and ids
+// are absolute: from `site.origins`' first origin, else the request's own Host at `scheme` (a
+// loopback --listen takes only localhost names, --host's elsewhere).
+fn feed(db: Db, st: Startup, r: router::Request) -> Result<router::Response, router::Response> {
+  let host = router::header(r, "host").unwrap_or("");
+  let base = if st.s.origins.len() > 0 { st.s.origins[0] } else { st.s.scheme + "://" + host };
+  let ts = board::threads(db, 20, 0).map_err(|e| dberr(st, e))?;
+  let mut newest = 0;
+  for t in ts { if t.last_ms > newest { newest = t.last_ms; } }
+  let f = feed::Feed { id: base + "/", title: st.s.title, link: base + "/", updated_ms: newest, author: Some(st.s.title) };
+  let es = ts.map(|t: board::Thread| feed::Entry {
+    id: base + "/t/" + t.id.to_str(), title: t.title, link: base + "/t/" + t.id.to_str(), updated_ms: t.last_ms,
+    summary: Some("Started by " + t.author + ", " + t.posts.to_str() + (if t.posts == 1 { " post" } else { " posts" })), content_html: None });
+  let xml = feed::atom(f, es).map_err(|e| fail(st, 500, "feed: " + feed::err_text(e)))?;
+  Ok(router::respond(200, "application/atom+xml; charset=utf-8", xml.to_bytes()))
+}
 
 // GET /: the threads, most recently active first; a form for a new one when logged in (as a
 // refused post left it, under `status`).

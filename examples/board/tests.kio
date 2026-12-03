@@ -186,6 +186,29 @@ fn every_page_carries_security_headers(env: site::Env, conf: Dir) {
 }
 
 #[test]
+fn the_feed_lists_the_latest_threads(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let empty = get(env, st, "", "/feed.xml");
+  assert_eq(router::res_header(empty, "content-type"), Some("application/atom+xml; charset=utf-8"));
+  assert(body(empty).contains("<updated>1970-01-01T00:00:00Z</updated>") && !body(empty).contains("<entry>"), body(empty));
+  let mut i = 1;
+  while i <= 25 {
+    board::start(env.db, "ann", "T<" + i.to_str() + ">", "b", "<p>b</p>", i * 60000).unwrap();
+    i += 1;
+  }
+  let res = call(env, st, req("GET", "/feed.xml", ["host"], ["b.example"], ""));
+  let x = body(res);
+  // The shipped board.toml's first origin; the newest thread first, 20 of them.
+  assert(x.contains("<link href=\"" + APP + "/t/25\"/>") && x.contains("T&lt;25&gt;"), x);
+  assert_eq(x.split("<entry>").len(), 21);
+  assert(!x.contains("T&lt;5&gt;") && x.contains("T&lt;6&gt;"), x);
+  assert(x.find("T&lt;25&gt;").unwrap() < x.find("T&lt;24&gt;").unwrap(), x);
+  assert(x.contains("<summary>Started by ann, 1 post</summary>") && x.contains("<updated>1970-01-01T00:25:00Z</updated>"), x);
+  assert(!x.contains("<script") && router::res_header(res, "content-security-policy").is_some(), x);
+}
+
+#[test]
 fn login_makes_the_first_session(env: site::Env, conf: Dir) {
   migrated(env);
   let st = startup(conf);

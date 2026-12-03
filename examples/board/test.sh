@@ -3,7 +3,8 @@
 # driven as a browser would (curl with a cookie and the site's Origin): login through the form, a
 # thread and a reply, CSRF refused cross-origin, by Referer, with `Origin: null` and without a
 # token, form tokens and login tokens checked by openssl independently of kio, XSS payloads
-# rendered inert, the per-address limit, and logout (its copied cookie refused). No Python.
+# rendered inert, the feed parsed as XML (Python's xml.dom.minidom, the only Python), the per-address limit,
+# and logout (its copied cookie refused).
 # KIO=path/to/kio.
 set -euo pipefail
 status=1
@@ -133,6 +134,14 @@ heads=$(form "$c" "$base" /t/1 --data-urlencode "csrf_token=$t" --data-urlencode
 has "reply 303" "$heads" "location: /t/1?page=1#p2"
 page=$(curl -s $base/t/1)
 has "title escaped" "$page" "<h1>&lt;script&gt;alert(&#39;t&#39;)&lt;/script&gt;</h1>"
+# /feed.xml: the latest threads as Atom, served to anyone; the XSS title is escaped, absolute links
+# come from the request's Host, and the document parses.
+curl -s -D "$store/feed.head" -o "$store/feed.xml" $base/feed.xml
+has "feed type" "$(tr -d '\r' <"$store/feed.head")" "content-type: application/atom+xml; charset=utf-8"
+has "feed link" "$(cat "$store/feed.xml")" "<link href=\"$base/t/1\"/>"
+has "feed title escaped" "$(cat "$store/feed.xml")" "<title>&lt;script&gt;alert(&#39;t&#39;)&lt;/script&gt;</title>"
+hasnt "feed has no raw tag" "$(cat "$store/feed.xml")" "<script"
+want "feed parses" "$(python3 -I -c 'import sys, xml.dom.minidom as m; d = m.parse(sys.argv[1]); print(d.documentElement.tagName, len(d.getElementsByTagName("entry")))' "$store/feed.xml")" "feed 1"
 has "post rendered" "$page" "<p>Hello <strong>world</strong> &lt;script&gt;alert(1)&lt;/script&gt;</p>"
 has "img as text" "$page" "<p>&lt;img src=x onerror=alert(1)&gt; x <a href=\"https://kio.example/\">ok</a></p>"
 has "svg as text" "$page" "&quot;&gt;&lt;svg onload=alert(1)&gt;"
