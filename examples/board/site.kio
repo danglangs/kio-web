@@ -362,7 +362,7 @@ fn logout(sessions: Kv, st: Startup, x: session::Session) -> Result<router::Resp
 // again (400) with the form as typed and each field's message, and a new form token.
 fn start(db: Db, clock: Clock, key: Hmac, st: Startup, x: session::Session, user: Str, sent: List<url::Param>, r: router::Request) -> Result<router::Response, router::Response> {
   let fields = board::thread_form(st.s);
-  let v = match board::posted(st.s, fields, sent) {
+  let v = match board::posted(fields, sent) {
     Ok(v) => v,
     Err(e) => return index(db, st, viewer(key, clock, st, x)?, r, 400, filled(sent, fields, e)),
   };
@@ -376,7 +376,7 @@ fn start(db: Db, clock: Clock, key: Hmac, st: Startup, x: session::Session, user
 fn reply(db: Db, clock: Clock, key: Hmac, st: Startup, x: session::Session, user: Str, id: Int, sent: List<url::Param>, r: router::Request) -> Result<router::Response, router::Response> {
   let Some(_) = board::find(db, id).map_err(|e| dberr(st, e))? else { return Err(fail(st, 404, "no thread " + id.to_str())); };
   let fields = board::reply_form(st.s);
-  let v = match board::posted(st.s, fields, sent) {
+  let v = match board::posted(fields, sent) {
     Ok(v) => v,
     Err(e) => return thread(db, st, viewer(key, clock, st, x)?, id, r, 400, filled(sent, fields, e)),
   };

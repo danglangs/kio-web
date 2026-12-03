@@ -13,5 +13,5 @@ template    ../../vendor/template.kio  sha256:8280cce9f672aa931b0a5f4d3c2abc10f9
 markdown    ../../vendor/markdown.kio  sha256:1d75bfdc3eddce0d37f926aac92ee1e38ff81d6d07cd8370c9163afca64ef339
 ratelimit   ../../vendor/ratelimit.kio  sha256:7ce3eb05d485027ea4f45b0e393a6716c6094c37e3d338e29985661c9fcdf71b
 log         ../../vendor/log.kio  sha256:b33d9e691a80678efc65ed06718c22243d917c8b5471ab67677e8777eaeaf6ab
-form        ../../vendor/form.kio  sha256:ed54f949ac5fdefaff3745b216a75fc0cd158dcaeb98c9bdf4a2a15781cb6009
+form        ../../vendor/form.kio  sha256:45a3d0ba0040432d293b804417d09c2d3a752d4b3bffd385bf281b653fb16007
 jsonschema  ../../vendor/jsonschema.kio  sha256:c1e209e632bc3fac31eed9f0e08804eac546821d33d7a01c8dcbb4d3458faa89

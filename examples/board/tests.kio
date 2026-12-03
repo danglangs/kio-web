@@ -131,7 +131,7 @@ fn bad_settings_name_the_key_and_line() {
 #[test]
 fn titles_and_posts_are_checked(conf: Dir) {
   let s = site::startup(conf).unwrap().s;
-  let new = |title: Str, text: Str| board::posted(s, board::thread_form(s), [url::Param { name: "title", value: title }, url::Param { name: "body", value: text }])
+  let new = |title: Str, text: Str| board::posted(board::thread_form(s), [url::Param { name: "title", value: title }, url::Param { name: "body", value: text }])
     .map(|v| form::text(v, "title") + "|" + form::text(v, "body")).map_err(|e| e.list.map(|x| x.name + ": " + x.message).join("; "));
   assert_eq(new("  Hello  ", "line\r\nnext\r\n\r\n"), Ok("Hello|line\nnext"));
   assert_eq(new("   ", "\r\n"), Err("title: required; body: required"));
@@ -142,7 +142,9 @@ fn titles_and_posts_are_checked(conf: Dir) {
   // A post's bytes are bounded too (the renderer's cost is per byte): 4,000 characters of 2 bytes are refused.
   assert_eq(new("t", "é".repeat(2000)).is_ok(), true);
   assert_eq(new("t", "é".repeat(2001)), Err("body: must be at most 4000 bytes, not 4002"));
-  let reply = board::posted(s, board::reply_form(s), [url::Param { name: "title", value: "\n" }, url::Param { name: "body", value: "ok" }]);
+  // ...and reported with the other fields' messages.
+  assert_eq(new("a\nb", "é".repeat(2001)), Err("title: holds a line break or control character; body: must be at most 4000 bytes, not 4002"));
+  let reply = board::posted(board::reply_form(s), [url::Param { name: "title", value: "\n" }, url::Param { name: "body", value: "ok" }]);
   assert_eq(reply.map(|v| form::text(v, "body")), Ok("ok"));
 }
 
