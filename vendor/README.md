@@ -17,7 +17,7 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | retry.kio | kiolang `libs/retry/retry.kio`, used by examples/monitor |
 | jwt.kio | kiolang `libs/jwt/jwt.kio` (LIB28), used by examples/monitor and examples/shortlinks; examples/filedrop |
 | template.kio | kiolang `libs/template/template.kio`, used by examples/monitor; examples/board; re-copied at LIB52 (`render_in`) |
-| markdown.kio | kiolang `libs/markdown/markdown.kio`, used by examples/monitor; examples/board; re-copied at P23 (worst case 4,306 -> 1,455 fuel a byte) and LIB53 (emphasis no longer crosses a link's bounds) |
+| markdown.kio | kiolang `libs/markdown/markdown.kio`, used by examples/monitor; examples/board; re-copied at P23 (worst case 4,306 -> 1,455 fuel a byte) and LIB53 (emphasis no longer crosses a link's bounds); re-copied at P25, LIB55 and P26 (kiolang 476eca6): fuel a byte tested to at most N = 8,000 for any input (costliest found, tabbed list items, about 6,200), nesting capped at 8 levels, lazy lines decided once for all levels |
 | ratelimit.kio | kiolang `libs/ratelimit/ratelimit.kio`, used by examples/monitor and examples/shortlinks; examples/filedrop; re-copied at H64 (`peer_key`, kiolang 6ad9930) |
 | log.kio | kiolang `libs/log/log.kio`, used by examples/monitor, examples/etl and examples/shortlinks; examples/filedrop |
 | csv.kio | kiolang `libs/csv/csv.kio`, used by examples/etl (LIB33) |

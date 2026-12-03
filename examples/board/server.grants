@@ -11,6 +11,7 @@
 --rng rng
 --log out=server.log
 --listen 127.0.0.1:8080
-# A post's Markdown is rendered when it is posted: up to about 3,900 fuel a byte (4,000 bytes of
-# `- - *_` lines: 16.1 M for the whole request), over the default 10 M; 20 M leaves 25%.
---fuel 20000000
+# A post's Markdown is rendered when it is posted: at most N = 8,000 fuel a byte of any input
+# (libs/markdown, Cost), so max_body 4,000 bytes take 32 M, plus the rest of the request (under
+# 1 M): 34 M. (The costliest shape found, tabbed list items, costs about 6,200 a byte.)
+--fuel 34000000

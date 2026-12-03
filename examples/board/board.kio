@@ -58,8 +58,8 @@ fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
     absolute_s: absolute_s,
     csrf_max_age_s: int_in(d, "session.csrf_max_age_s", 3600, 60, 86400)?,
     max_title: int_in(d, "posts.max_title", 120, 1, 1000)?,
-    // A post is rendered once, when it is written: up to about 3,900 fuel a byte of Markdown (long
-    // runs of nested list markers and `*_`), so 4,000 bytes take up to 15.5 M (server.grants' --fuel).
+    // A post is rendered once, when it is written: at most 8,000 fuel a byte of Markdown (libs/markdown's
+    // bound N), so 4,000 bytes take 32 M, and with the rest of the request 34 M (server.grants' --fuel).
     max_body: int_in(d, "posts.max_body", 4000, 1, 4000)?,
     threads_per_page: int_in(d, "posts.threads_per_page", 30, 1, 200)?,
     posts_per_page: int_in(d, "posts.posts_per_page", 20, 1, 100)?,

@@ -142,8 +142,9 @@ for bad in '<script' '<img' '<svg' 'href="javascript'; do hasnt "inert $bad" "$l
 # No tag the page holds carries an event handler: each `onerror=` and `onload=` is text.
 want "no handler in a tag" "$(echo "$low" | grep -o '<[^>]*>' | grep -c -e 'onerror' -e 'onload' || true)" 0
 has "two posts" "$page" "2 posts."
-# The costliest Markdown found (4,000 bytes of `- - *_` lines, 16.1 M fuel) fits server.grants' --fuel.
-want "largest post" "$(code -H "cookie: $c" -H "origin: $base" --data-urlencode "csrf_token=$t" --data-urlencode "body=$(for i in $(seq 600); do printf -- '- - *_\n'; done | head -c 4000)" $base/t/1)" 303
+# The costliest Markdown libs/markdown names (tabbed list items with lines after, about 6,200 fuel a
+# byte; its bound is 8,000), 4,000 bytes of it, fits server.grants' --fuel (8,000 x 4,000 + the rest).
+want "largest post" "$(code -H "cookie: $c" -H "origin: $base" --data-urlencode "csrf_token=$t" --data-urlencode "body=$(for i in $(seq 300); do printf -- '\t- _\n\t*\n_\n+ `\n'; done | head -c 4000)" $base/t/1)" 303
 want "over max_body" "$(code -H "cookie: $c" -H "origin: $base" --data-urlencode "csrf_token=$t" --data-urlencode "body=$(head -c 4001 /dev/zero | tr '\0' x)" $base/t/1)" 400
 
 # CSRF: the user's cookie from another site, by Origin or Referer, `Origin: null`, without the
