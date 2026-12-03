@@ -19,12 +19,14 @@ mod ratelimit;
 mod log;
 mod form;
 
-pub enum Act { Index, Style, Thread, Start, Reply, LoginForm, Login, Logout }
+pub enum Act { Index, Style, Thread, Start, Reply, LoginForm, Login, Logout, EditForm, Edit, Delete, Hide, Unhide }
 
 pub fn routes() -> List<router::Route<Act>> {
   [router::get("/", Act::Index), router::get("/style.css", Act::Style),
    router::get("/t/:id", Act::Thread), router::post("/t", Act::Start), router::post("/t/:id", Act::Reply),
-   router::get("/login", Act::LoginForm), router::post("/login", Act::Login), router::post("/logout", Act::Logout)]
+   router::get("/login", Act::LoginForm), router::post("/login", Act::Login), router::post("/logout", Act::Logout),
+   router::get("/p/:id/edit", Act::EditForm), router::post("/p/:id/edit", Act::Edit), router::post("/p/:id/delete", Act::Delete),
+   router::post("/p/:id/hide", Act::Hide), router::post("/p/:id/unhide", Act::Unhide)]
 }
 
 // A form is at most `posts.max_body` (4,000 at most) bytes of text, three times that encoded.
@@ -35,7 +37,7 @@ pub const CSP: Str = "default-src 'none'; style-src 'self'; form-action 'self'; 
 
 // ---- startup ----
 
-pub struct Pages { layout: template::Template, index: template::Template, thread: template::Template, login: template::Template, error: template::Template }
+pub struct Pages { layout: template::Template, index: template::Template, thread: template::Template, login: template::Template, error: template::Template, edit: template::Template }
 
 // What the server works out once (server.kio's `init`): settings, parsed templates, the style sheet.
 pub struct Startup { s: board::Settings, pages: Pages, css: Str }
@@ -48,7 +50,7 @@ fn page_file(conf: Dir, name: Str) -> Result<template::Template, Str> {
 pub fn startup(conf: Dir) -> Result<Startup, Str> {
   let pages = Pages {
     layout: page_file(conf, "layout.html")?, index: page_file(conf, "index.html")?, thread: page_file(conf, "thread.html")?,
-    login: page_file(conf, "login.html")?, error: page_file(conf, "error.html")?,
+    login: page_file(conf, "login.html")?, error: page_file(conf, "error.html")?, edit: page_file(conf, "edit.html")?,
   };
   let css = conf.read("style.css").map_err(|e| "conf/style.css: " + e.to_str())?.try_to_str().ok_or("conf/style.css is not UTF-8")?;
   Ok(Startup { s: board::load(conf)?, pages: pages, css: css })
@@ -85,7 +87,7 @@ fn render(st: Startup, v: Viewer, title: Str, t: template::Template, data: Json)
 fn reason(status: Int) -> Str {
   match status {
     400 => "Bad request", 401 => "Not logged in", 403 => "Forbidden", 404 => "Not found", 405 => "Method not allowed",
-    413 => "Too large", 415 => "Unsupported form", 429 => "Too many requests", 503 => "Unavailable", _ => "Error",
+    409 => "Conflict", 413 => "Too large", 415 => "Unsupported form", 429 => "Too many requests", 503 => "Unavailable", _ => "Error",
   }
 }
 
@@ -236,6 +238,7 @@ fn serve(env: Env, st: Startup, loaded: session::Loaded, m: router::Matched<Act>
     let res = match m.action {
       Act::LoginForm => login_form(env.clock, env.rng, env.csrf, st, loaded)?,
       Act::Thread => thread(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::param_int(m, "id")?, r, 200, blank(board::reply_form(st.s)))?,
+      Act::EditForm => edit_form(env.db, st, reader(env.csrf, env.clock, st, loaded)?, router::param_int(m, "id")?)?,
       _ => index(env.db, st, reader(env.csrf, env.clock, st, loaded)?, r, 200, blank(board::thread_form(st.s)))?,
     };
     // A cookie naming no live session (expired, logged out) is cleared, and the page shown
@@ -254,9 +257,16 @@ fn serve(env: Env, st: Startup, loaded: session::Loaded, m: router::Matched<Act>
     Act::Logout => logout(env.sessions, st, p.x),
     _ => {
       let Some(user) = p.x.data.get_str("user") else { return Err(fail(st, 403, "log in to post")); };
+      match m.action {
+        Act::Delete => return delete(env.db, env.clock, st, user, router::param_int(m, "id")?),
+        Act::Hide => return moderate(env.db, st, user, router::param_int(m, "id")?, true),
+        Act::Unhide => return moderate(env.db, st, user, router::param_int(m, "id")?, false),
+        _ => {}
+      }
       per_poster(env.hits, env.clock, st, user)?;
       match m.action {
         Act::Start => start(env.db, env.clock, env.csrf, st, p.x, user, p.f, r),
+        Act::Edit => edit(env.db, env.clock, env.csrf, st, p.x, user, router::param_int(m, "id")?, p.f),
         _ => reply(env.db, env.clock, env.csrf, st, p.x, user, router::param_int(m, "id")?, p.f, r),
       }
     }
@@ -314,14 +324,106 @@ fn thread(db: Db, st: Startup, v: Viewer, id: Int, r: router::Request, status: I
   let ps = board::posts(db, id, per, (page - 1) * per).map_err(|e| dberr(st, e))?;
   let mut rows: List<Json> = [];
   for i in 0..ps.len() {
-    let p = ps[i];
-    rows.push(Json::obj().with("id", Json::Num(p.id)).with("n", Json::Num((page - 1) * per + i + 1)).with("author", Json::Str(p.author))
-      .with("when", Json::Str(board::when(p.created_ms))).with("html", Json::Str(p.html)));
+    rows.push(post_row(st, v, ps[i], (page - 1) * per + i + 1));
   }
   let data = pages(page, last).with("id", Json::Num(t.id)).with("title", Json::Str(t.title)).with("author", Json::Str(t.author))
     .with("started", Json::Str(board::when(t.created_ms))).with("count", Json::Num(t.posts)).with("posts", Json::Arr(rows))
     .with("max_body", Json::Num(st.s.max_body));
   Ok(html(status, render(st, v, t.title, st.pages.thread, with_form(data, f))?))
+}
+
+// Whether `v` is a moderator (`auth.moderators`).
+fn moderates(st: Startup, v: Viewer) -> Bool {
+  match v.user { Some(u) => st.s.moderators.any(|m| m == u), None => false }
+}
+
+// A post on a thread page. A deleted post shows that it was; a hidden one only to moderators,
+// marked, and to everyone else as hidden, its HTML not sent. Its author may edit and delete it
+// while it is neither; a moderator may hide or show it.
+fn post_row(st: Startup, v: Viewer, p: board::Post, n: Int) -> Json {
+  let me = v.user.unwrap_or("");
+  let modr = moderates(st, v);
+  let deleted = p.deleted_ms != 0;
+  let hidden = p.hidden_by != "";
+  let shown = !deleted && (!hidden || modr);
+  let mut row = Json::obj().with("id", Json::Num(p.id)).with("n", Json::Num(n)).with("author", Json::Str(p.author))
+    .with("when", Json::Str(board::when(p.created_ms))).with("html", Json::Str(if shown { p.html } else { "" }))
+    .with("deleted", Json::Bool(deleted)).with("withheld", Json::Bool(hidden && !deleted && !modr))
+    .with("mine", Json::Bool(me != "" && me == p.author && !deleted && !hidden));
+  if p.edited_ms != 0 && !deleted { row = row.with("edited", Json::Str(board::when(p.edited_ms))); }
+  if modr && !deleted { row = row.with("hidden_by", Json::Str(p.hidden_by)).with("moderate", Json::Str(if hidden { "unhide" } else { "hide" })); }
+  row
+}
+
+// A post the viewer may change: it exists and is not deleted, and the viewer is logged in.
+fn changeable(db: Db, st: Startup, id: Int) -> Result<board::Found, router::Response> {
+  let Some(f) = board::post(db, id).map_err(|e| dberr(st, e))? else { return Err(fail(st, 404, "no post " + id.to_str())); };
+  if f.p.deleted_ms != 0 { return Err(fail(st, 404, "post " + id.to_str() + " was deleted")); }
+  Ok(f)
+}
+
+// A post its author may edit: theirs, and not hidden.
+fn editable(db: Db, st: Startup, user: Str, id: Int) -> Result<board::Found, router::Response> {
+  let f = changeable(db, st, id)?;
+  if f.p.author != user { return Err(fail(st, 403, "only its author can change post " + id.to_str())); }
+  if f.p.hidden_by != "" { return Err(fail(st, 403, "post " + id.to_str() + " was hidden by a moderator")); }
+  Ok(f)
+}
+
+// Where a post is: its thread's page, at the post.
+fn at_post(st: Startup, f: board::Found) -> router::Response {
+  let page = last_page(f.n, st.s.posts_per_page);
+  router::redirect(303, "/t/" + f.p.thread_id.to_str() + "?page=" + page.to_str() + "#p" + f.p.id.to_str())
+}
+
+fn edit_page(db: Db, st: Startup, v: Viewer, f: board::Found, status: Int, form: Filled) -> Result<router::Response, router::Response> {
+  let Some(t) = board::find(db, f.p.thread_id).map_err(|e| dberr(st, e))? else { return Err(fail(st, 404, "no thread " + f.p.thread_id.to_str())); };
+  let data = Json::obj().with("id", Json::Num(f.p.id)).with("n", Json::Num(f.n)).with("thread", Json::Num(t.id))
+    .with("title", Json::Str(t.title)).with("max_body", Json::Num(st.s.max_body));
+  Ok(html(status, render(st, v, "Edit post", st.pages.edit, with_form(data, form))?))
+}
+
+// GET /p/:id/edit: the author's form with the post's Markdown.
+fn edit_form(db: Db, st: Startup, v: Viewer, id: Int) -> Result<router::Response, router::Response> {
+  let Some(user) = v.user else { return Err(fail(st, 403, "log in to edit a post")); };
+  let f = editable(db, st, user, id)?;
+  edit_page(db, st, v, f, 200, Filled { typed: Json::obj().with("body", Json::Str(f.p.body)), errors: Json::obj() })
+}
+
+// POST /p/:id/edit (`body`): the post rendered again, marked edited; 303 to it. Refused, the edit
+// page again (400), as `start`.
+fn edit(db: Db, clock: Clock, key: Hmac, st: Startup, x: session::Session, user: Str, id: Int, sent: List<url::Param>) -> Result<router::Response, router::Response> {
+  let f = editable(db, st, user, id)?;
+  let fields = board::reply_form(st.s);
+  let v = match board::posted(fields, sent) {
+    Ok(v) => v,
+    Err(e) => return edit_page(db, st, viewer(key, clock, st, x)?, f, 400, filled(sent, fields, e)),
+  };
+  let body = form::text(v, "body");
+  if !board::edit(db, id, user, body, markdown::to_html(body), clock.now_ms()).map_err(|e| dberr(st, e))? {
+    return Err(fail(st, 409, "post " + id.to_str() + " changed meanwhile; load it again"));
+  }
+  Ok(at_post(st, f))
+}
+
+// POST /p/:id/delete: by its author; 303 to where it was.
+fn delete(db: Db, clock: Clock, st: Startup, user: Str, id: Int) -> Result<router::Response, router::Response> {
+  let f = changeable(db, st, id)?;
+  if f.p.author != user { return Err(fail(st, 403, "only its author can change post " + id.to_str())); }
+  if !board::delete(db, id, user, clock.now_ms()).map_err(|e| dberr(st, e))? {
+    return Err(fail(st, 409, "post " + id.to_str() + " changed meanwhile; load it again"));
+  }
+  Ok(at_post(st, f))
+}
+
+// POST /p/:id/hide and /unhide: by a moderator; 303 to the post.
+fn moderate(db: Db, st: Startup, user: Str, id: Int, hide: Bool) -> Result<router::Response, router::Response> {
+  if !st.s.moderators.any(|m| m == user) { return Err(fail(st, 403, "only a moderator can hide or show posts")); }
+  let f = changeable(db, st, id)?;
+  if !board::hide(db, id, if hide { user } else { "" }).map_err(|e| dberr(st, e))? {
+    return Err(fail(st, 409, "post " + id.to_str() + " changed meanwhile; load it again"));
+  }
+  Ok(at_post(st, f))
 }
 
 // GET /login: the form with a pre-session token (`login_csrf`; libs/csrf `pre_token`: a nonce in

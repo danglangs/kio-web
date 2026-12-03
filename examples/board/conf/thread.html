@@ -1,8 +1,13 @@
 <h1>{{title}}</h1>
 <p class="meta">Started by {{author}}, {{started}}; {{count}} posts.</p>
-{{#posts}}<article id="p{{id}}"><p class="meta">#{{n}} {{author}}, {{when}}</p>
-<div class="body">{{{html}}}</div>
-</article>
+{{#posts}}<article id="p{{id}}"><p class="meta">#{{n}} {{author}}, {{when}}{{#edited}}; edited {{edited}}{{/edited}}{{#hidden_by}}; hidden by {{hidden_by}}{{/hidden_by}}</p>
+{{#deleted}}<p class="gone">Deleted by its author.</p>
+{{/deleted}}{{#withheld}}<p class="gone">Hidden by a moderator.</p>
+{{/withheld}}{{#html}}<div class="body">{{{html}}}</div>
+{{/html}}{{#mine}}<div class="actions"><a href="/p/{{id}}/edit">Edit</a>
+<form method="post" action="/p/{{id}}/delete"><input type="hidden" name="csrf_token" value="{{csrf}}"><button>Delete</button></form></div>
+{{/mine}}{{#moderate}}<form class="actions" method="post" action="/p/{{id}}/{{moderate}}"><input type="hidden" name="csrf_token" value="{{csrf}}"><button>{{moderate}}</button></form>
+{{/moderate}}</article>
 {{/posts}}<nav>{{#prev}}<a href="/t/{{id}}?page={{prev}}">Earlier</a> {{/prev}}{{#next}}<a href="/t/{{id}}?page={{next}}">Later</a>{{/next}}</nav>
 {{#user}}<h2>Reply</h2>
 <form method="post" action="/t/{{id}}">

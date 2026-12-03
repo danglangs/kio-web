@@ -28,7 +28,7 @@ mac() { printf "$2" | openssl dgst -sha256 -hmac "$(head -1 "$1")" -binary | ope
 # What each program may do: the server verifies login tokens (token.kio signs them), signs and
 # checks form tokens, and writes posts only through transactions.
 want "server authority" "$("$KIO" check server.kio --grants server.grants | grep '^main ' | sed 's/^main *: //')" \
-    "req body header_names header_values method peer target, res send, db query transaction_rows, sessions delete get swap, hits get swap, clock now_ms, login verify, csrf sign verify, rng bytes, out write"
+    "req body header_names header_values method peer target, res send, db exec query transaction_rows, sessions delete get swap, hits get swap, clock now_ms, login verify, csrf sign verify, rng bytes, out write"
 want "server init" "$("$KIO" check server.kio --grants server.grants | grep '^init ' | sed 's/^init *: //')" "conf read"
 want "token authority" "$("$KIO" check token.kio --grants token.grants --value sub=x | grep '^main ' | sed 's/^main *: //')" \
     "conf read, login sign, clock now_ms, sub get"
@@ -50,7 +50,7 @@ grep -v -e '^--dir ' -e '^--db ' -e '^--kv sessions=' -e '^--log ' -e '^--listen
 grep -v -e '^--dir ' token.grants >"$store/token.grants"
 # No `origins`: a form must come from the request's own Host (csrf::same_origin_host), so the
 # server listens on port 0 and needs no origin before it starts.
-sed -e '/^origins = /d' -e 's|^burst = .*|burst = 40|' -e 's|^post_burst = .*|post_burst = 50|' conf/board.toml >"$store/conf/board.toml"
+sed -e '/^origins = /d' -e 's|^moderators = .*|moderators = ["mod"]|' -e 's|^burst = .*|burst = 80|' -e 's|^post_burst = .*|post_burst = 50|' conf/board.toml >"$store/conf/board.toml"
 start() {
     : >"$store/server.out"
     "$KIO" run server.kio --grants "$store/server.grants" --dir conf="$store/conf:ro" --db db="$db" \
@@ -68,7 +68,7 @@ set_cookie() { tr -d '\r' | sed -n 's/^set-cookie: \([^;]*\).*/\1/p'; }
 
 start 0
 want "unmigrated" "$(code $base/)" 503
-want "migrate" "$("$KIO" run migrate.kio --db db="$db" 2>>"$store/stderr")" 'applied 1'
+want "migrate" "$("$KIO" run migrate.kio --db db="$db" 2>>"$store/stderr")" 'applied 1, 2'
 
 # Every page: no script allowed, no framing, no sniffing, not cached.
 heads=$(curl -s -D - -o "$store/index.html" $base/ | tr -d '\r')
@@ -167,6 +167,30 @@ want "same-site referer" "$(code -H "cookie: $c" -H "referer: $base/" --data-url
 want "threads" "$(curl -s $base/ | grep -c '<tr><td><a href="/t/')" 2
 hasnt "nothing forged" "$(curl -s $base/)" "forged"
 
+# Posts edited and deleted by their author, hidden by a moderator (`mod` here), each a form post.
+login_as() {
+    local h ck tk lt
+    h=$(curl -s -D - -o "$store/l.html" $base/login | tr -d '\r'); ck=$(echo "$h" | set_cookie); tk=$(csrf_of <"$store/l.html")
+    lt=$("$KIO" run token.kio --grants "$store/token.grants" --dir conf="$store/conf:ro" --value sub=$1 2>>"$store/stderr")
+    form "$ck" "$base" /login --data-urlencode "csrf_token=$tk" --data-urlencode "login_token=$lt" | set_cookie
+}
+has "edit form" "$(curl -s -H "cookie: $c" $base/p/2/edit)" '<form method="post" action="/p/2/edit">'
+heads=$(form "$c" "$base" /p/2/edit --data-urlencode "csrf_token=$t" --data-urlencode 'body=edited *reply*')
+has "edit 303" "$heads" "location: /t/1?page=1#p2"
+has "edited" "$(curl -s $base/t/1)" "<p>edited <em>reply</em></p>"
+has "edit cross-origin" "$(form "$c" https://evil.example /p/2/edit --data-urlencode "csrf_token=$t" --data-urlencode 'body=x')" "HTTP/1.1 403"
+cm=$(login_as mod)
+tm=$(curl -s -H "cookie: $cm" $base/ | csrf_of)
+has "alice cannot hide" "$(form "$c" "$base" /p/2/hide --data-urlencode "csrf_token=$t")" "HTTP/1.1 403"
+has "hide 303" "$(form "$cm" "$base" /p/2/hide --data-urlencode "csrf_token=$tm")" "HTTP/1.1 303"
+hasnt "hidden from anonymous" "$(curl -s $base/t/1)" "edited <em>reply</em>"
+has "mod sees it" "$(curl -s -H "cookie: $cm" $base/t/1)" "<p>edited <em>reply</em></p>"
+has "delete cross-origin" "$(form "$c" https://evil.example /p/1/delete --data-urlencode "csrf_token=$t")" "HTTP/1.1 403"
+has "delete 303" "$(form "$c" "$base" /p/1/delete --data-urlencode "csrf_token=$t")" "HTTP/1.1 303"
+page=$(curl -s $base/t/1)
+has "deleted" "$page" "Deleted by its author."
+hasnt "deleted text" "$page" "Hello <strong>world</strong>"
+
 # Access lines: one per request, with its id and user, never the query.
 curl -s -o /dev/null -H 'x-request-id: e2e-1' -H "cookie: $c" "$base/t/1?token=secret"
 has "access log" "$(cat "$store/server.log")" "level=info msg=request request_id=e2e-1 client=alice method=GET path=/t/1 status=200"
@@ -190,7 +214,7 @@ has "login form clears" "$heads" "set-cookie: __Host-session=; Path=/; Max-Age=0
 has "post after logout" "$(attempt "$base" --data-urlencode "csrf_token=$t")" "HTTP/1.1 403"
 has "ended why" "$(cat "$store/post.html")" "your session has ended; load the page again"
 
-# Each address has a bucket (40 here): a burst runs it out, with retry-after.
+# Each address has a bucket (80 here): a burst runs it out, with retry-after.
 # Send until the first refusal, so a bucket refilling meanwhile cannot hide it; its headers carry retry-after.
 limited=; for i in $(seq 200); do r=$(curl -s -o /dev/null -D - -w 'code:%{http_code}' $base/style.css | tr -d '\r'); case "$r" in *code:429) limited=$r; break ;; esac; done
 has "429" "$limited" "code:429"

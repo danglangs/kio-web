@@ -6,7 +6,7 @@ mod form;
 mod url;
 
 pub struct Settings {
-  title: Str, origins: List<Str>, scheme: Str, issuer: Str, audience: Str,
+  title: Str, origins: List<Str>, scheme: Str, issuer: Str, audience: Str, moderators: List<Str>,
   idle_s: Int, absolute_s: Int, csrf_max_age_s: Int,
   max_title: Int, max_body: Int, threads_per_page: Int, posts_per_page: Int,
   burst: Int, per_s: Int, post_burst: Int, post_every_s: Int,
@@ -54,6 +54,8 @@ fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
     scheme: scheme(d, "site.scheme")?,
     issuer: config::doc_str(d, "auth.issuer")?,
     audience: config::doc_str(d, "auth.audience")?,
+    // Users (a login token's `sub`) who may hide and show any post.
+    moderators: config::doc_str_list_opt(d, "auth.moderators")?.unwrap_or([]),
     idle_s: idle_s,
     absolute_s: absolute_s,
     csrf_max_age_s: int_in(d, "session.csrf_max_age_s", 3600, 60, 86400)?,
@@ -112,6 +114,13 @@ pub fn migrations() -> List<sqlmigrate::Migration> {
       "CREATE TABLE posts (id INTEGER PRIMARY KEY, thread_id INTEGER NOT NULL REFERENCES threads (id), author TEXT NOT NULL, body TEXT NOT NULL, html TEXT NOT NULL, created_ms INTEGER NOT NULL)",
       "CREATE INDEX posts_thread ON posts (thread_id, id)",
     ] },
+    // A post edited (when), deleted by its author (when; its text is cleared, its place kept), or
+    // hidden by a moderator (who). Existing posts are none of these.
+    sqlmigrate::Migration { version: 2, name: "edits, deletions and hidden posts", sql: [
+      "ALTER TABLE posts ADD COLUMN edited_ms INTEGER",
+      "ALTER TABLE posts ADD COLUMN deleted_ms INTEGER",
+      "ALTER TABLE posts ADD COLUMN hidden_by TEXT",
+    ] },
   ]
 }
 
@@ -120,7 +129,8 @@ pub fn ready(db: Db) -> Bool { sqlmigrate::is_current(db, migrations()).unwrap_o
 
 pub struct Thread { id: Int, title: Str, author: Str, created_ms: Int, last_ms: Int, posts: Int }
 
-pub struct Post { id: Int, author: Str, html: Str, created_ms: Int }
+// `edited_ms` and `deleted_ms` 0 when never; `hidden_by` "" when shown. `body` only from `post`.
+pub struct Post { id: Int, thread_id: Int, author: Str, body: Str, html: Str, created_ms: Int, edited_ms: Int, deleted_ms: Int, hidden_by: Str }
 
 fn int(v: SqlValue) -> Int { v.as_int().unwrap_or(0) }
 
@@ -146,11 +156,47 @@ pub fn find(db: Db, id: Int) -> Result<Option<Thread>, DbErr> {
   Ok(Some(thread(rows[0])))
 }
 
+fn post_of(r: List<SqlValue>) -> Post {
+  Post { id: int(r[0]), thread_id: int(r[1]), author: text(r[2]), body: text(r[3]), html: text(r[4]), created_ms: int(r[5]),
+    edited_ms: int(r[6]), deleted_ms: int(r[7]), hidden_by: text(r[8]) }
+}
+
 // A page of a thread's posts, oldest first.
 pub fn posts(db: Db, thread_id: Int, limit: Int, offset: Int) -> Result<List<Post>, DbErr> {
-  let rows = db.query("SELECT id, author, html, created_ms FROM posts WHERE thread_id = ? ORDER BY id LIMIT ? OFFSET ?",
+  let rows = db.query("SELECT id, thread_id, author, '', html, created_ms, edited_ms, deleted_ms, hidden_by FROM posts WHERE thread_id = ? ORDER BY id LIMIT ? OFFSET ?",
     [SqlValue::Int(thread_id), SqlValue::Int(limit), SqlValue::Int(offset)])?;
-  Ok(rows.map(|r: List<SqlValue>| Post { id: int(r[0]), author: text(r[1]), html: text(r[2]), created_ms: int(r[3]) }))
+  Ok(rows.map(post_of))
+}
+
+// One post, with its Markdown, and its number in its thread (from 1).
+pub struct Found { p: Post, n: Int }
+
+pub fn post(db: Db, id: Int) -> Result<Option<Found>, DbErr> {
+  let rows = db.query("SELECT id, thread_id, author, body, html, created_ms, edited_ms, deleted_ms, hidden_by, (SELECT count(*) FROM posts q WHERE q.thread_id = p.thread_id AND q.id <= p.id) FROM posts p WHERE id = ?",
+    [SqlValue::Int(id)])?;
+  if rows.len() == 0 { return Ok(None); }
+  Ok(Some(Found { p: post_of(rows[0]), n: int(rows[0][9]) }))
+}
+
+// The writes below change a post only while it is still as the caller found it (its author's,
+// not deleted, not hidden, as each says): `false` when another request changed it first.
+
+// The author's new text: not when deleted or hidden.
+pub fn edit(db: Db, id: Int, author: Str, body: Str, html: Str, now: Int) -> Result<Bool, DbErr> {
+  Ok(db.exec("UPDATE posts SET body = ?, html = ?, edited_ms = ? WHERE id = ? AND author = ? AND deleted_ms IS NULL AND hidden_by IS NULL",
+    [SqlValue::Text(body), SqlValue::Text(html), SqlValue::Int(now), SqlValue::Int(id), SqlValue::Text(author)])? == 1)
+}
+
+// Deleted by its author: the text cleared, the row kept (posts keep their numbers and links).
+pub fn delete(db: Db, id: Int, author: Str, now: Int) -> Result<Bool, DbErr> {
+  Ok(db.exec("UPDATE posts SET body = '', html = '', deleted_ms = ? WHERE id = ? AND author = ? AND deleted_ms IS NULL",
+    [SqlValue::Int(now), SqlValue::Int(id), SqlValue::Text(author)])? == 1)
+}
+
+// Hidden by moderator `by` (`by` "": shown again): not when deleted.
+pub fn hide(db: Db, id: Int, by: Str) -> Result<Bool, DbErr> {
+  let who = if by == "" { SqlValue::Null } else { SqlValue::Text(by) };
+  Ok(db.exec("UPDATE posts SET hidden_by = ? WHERE id = ? AND deleted_ms IS NULL", [who, SqlValue::Int(id)])? == 1)
 }
 
 // A new thread and its first post, in one transaction: the thread's id.

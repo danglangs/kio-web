@@ -10,6 +10,8 @@ origins = ["http://127.0.0.1:8080", "http://localhost:8080"]
 [auth]
 issuer = "board"
 audience = "board-login"
+# Users (a login token's `sub`) who may hide and show any post.
+moderators = []
 
 [session]
 idle_s = 1800             # a session ends after 30 minutes without a request

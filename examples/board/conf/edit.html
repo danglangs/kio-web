@@ -1,0 +1,9 @@
+<h1>Edit post #{{n}}</h1>
+<p class="meta">In <a href="/t/{{thread}}">{{title}}</a></p>
+<form method="post" action="/p/{{id}}/edit">
+<input type="hidden" name="csrf_token" value="{{csrf}}">
+<label>Post (Markdown) <textarea name="body" rows="8" maxlength="{{max_body}}" required>{{form.body}}</textarea></label>
+{{#errors.body}}<p class="error">{{errors.body}}</p>
+{{/errors.body}}
+<button>Save</button>
+</form>

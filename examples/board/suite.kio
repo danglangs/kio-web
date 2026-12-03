@@ -1,3 +1,7 @@
 // The test root: kio test suite.kio --grants tests.grants
 // The tests are in tests.kio, which declares the modules they use; `unwrap` is allowed there.
+// `main` does nothing: it lets `kio review server.kio --entry suite.kio` run these tests as an
+// entry's, so its mutants reach the server's functions (a root without `main` does not check).
 mod tests;
+
+fn main() {}

@@ -85,6 +85,22 @@ fn start(env: site::Env, st: site::Startup, c: Str, title: Str, text: Str) -> In
   router::res_header(res, "location").unwrap().strip_prefix("/t/").unwrap().parse_int().unwrap()
 }
 
+// `startup` with these moderators.
+fn moderated(conf: Dir, mods: List<Str>) -> site::Startup {
+  let x = startup(conf);
+  site::Startup { s: board::Settings { moderators: mods, ..x.s }, ..x }
+}
+
+// Posts edited, deleted or hidden.
+fn touched(env: site::Env) -> Int {
+  env.db.query("SELECT count(*) FROM posts WHERE edited_ms IS NOT NULL OR deleted_ms IS NOT NULL OR hidden_by IS NOT NULL", []).unwrap()[0][0].as_int().unwrap()
+}
+
+// A form post with the cookie's session token (from the index page).
+fn act(env: site::Env, st: site::Startup, c: Str, target: Str, form: Str) -> router::Response {
+  post(env, st, c, target, "csrf_token=" + token_in(get(env, st, c, "/")) + form)
+}
+
 fn threads(env: site::Env) -> Int { env.db.query("SELECT count(*) FROM threads", []).unwrap()[0][0].as_int().unwrap() }
 
 fn posts(env: site::Env) -> Int { env.db.query("SELECT count(*) FROM posts", []).unwrap()[0][0].as_int().unwrap() }
@@ -559,7 +575,7 @@ fn any_post_renders_without_unescaped_lt(env: site::Env, conf: Dir, text: Str, t
 #[test]
 fn any_wrong_csrf_token_is_403(env: site::Env, conf: Dir, sent: Str, at: Int) {
   migrated(env);
-  let st = startup(conf);
+  let st = moderated(conf, ["alice"]);
   let c = login(env, st, "alice");
   let good = token_in(get(env, st, c, "/"));
   let _ = start(env, st, c, "t", "x");
@@ -569,11 +585,104 @@ fn any_wrong_csrf_token_is_403(env: site::Env, conf: Dir, sent: Str, at: Int) {
   let changed = good.slice(0, i) + swap + good.slice(i + 1, good.len());
   for t in [sent, changed, good + "x", ""] {
     assume(t != good);
-    for target in ["/t", "/t/1", "/logout", "/login"] {
+    for target in ["/t", "/t/1", "/logout", "/login", "/p/1/edit", "/p/1/delete", "/p/1/hide", "/p/1/unhide"] {
       let form = if t == "" { "title=x&body=y&login_token=z" } else { "csrf_token=" + url::form_encode(t) + "&title=x&body=y&login_token=z" };
       assert_eq(post(env, st, c, target, form).status, 403);
     }
   }
-  assert_eq([threads(env), posts(env)], [1, 1]);
+  assert_eq([threads(env), posts(env), touched(env)], [1, 1, 0]);
   assert(body(get(env, st, c, "/")).contains("<span>alice</span>"), "still logged in");
+}
+
+// ---- editing, deleting and hiding posts
+
+#[test]
+fn migration_2_keeps_existing_posts(env: site::Env) {
+  assert_eq(sqlmigrate::migrate(env.db, [board::migrations()[0]]).unwrap(), [1]);
+  assert(!board::ready(env.db), "a database at version 1 is not this program's");
+  let id = board::start(env.db, "alice", "Old", "old *text*", "<p>old <em>text</em></p>\n", 5).unwrap();
+  let _ = board::reply(env.db, id, "bob", "re", "<p>re</p>\n", 6).unwrap();
+  assert_eq(sqlmigrate::migrate(env.db, board::migrations()).unwrap(), [2]);
+  assert(board::ready(env.db), "ready after 2");
+  let ps = board::posts(env.db, id, 10, 0).unwrap();
+  assert_eq(ps.map(|p| p.author + ":" + p.html + ":" + p.edited_ms.to_str() + p.deleted_ms.to_str() + p.hidden_by), ["alice:<p>old <em>text</em></p>\n:00", "bob:<p>re</p>\n:00"]);
+  let f = board::post(env.db, ps[1].id).unwrap().unwrap();
+  assert_eq([f.p.body, f.n.to_str()], ["re", "2"]);
+  assert_eq(sqlmigrate::migrate(env.db, board::migrations()).unwrap().len(), 0);
+}
+
+#[test]
+fn authors_edit_and_delete_their_posts(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let a = login(env, st, "alice");
+  let b = login(env, st, "bob");
+  let id = start(env, st, a, "T", "first *draft*");
+  let t = "/t/" + id.to_str();
+  // Alice's page offers her post's edit link and delete form; bob's and anonymous pages do not.
+  assert(body(get(env, st, a, t)).contains("<a href=\"/p/1/edit\">Edit</a>"), "alice edits");
+  assert(!body(get(env, st, b, t)).contains("/p/1/"), "bob does not");
+  assert(!body(get(env, st, "", t)).contains("/p/1/"), "anonymous does not");
+  // The edit form holds the Markdown as written, escaped.
+  let f = get(env, st, a, "/p/1/edit");
+  assert(f.status == 200 && body(f).contains(">first *draft*</textarea>"), body(f));
+  assert_eq([get(env, st, b, "/p/1/edit").status, get(env, st, "", "/p/1/edit").status, get(env, st, a, "/p/9/edit").status], [403, 403, 404]);
+  // Bob can neither edit nor delete it; nothing changes.
+  let no = act(env, st, b, "/p/1/edit", "&body=mine");
+  assert(no.status == 403 && body(no).contains("only its author can change post 1"), body(no));
+  assert_eq(act(env, st, b, "/p/1/delete", "").status, 403);
+  assert_eq(touched(env), 0);
+  // A refused edit shows the form again with the message.
+  let bad = act(env, st, a, "/p/1/edit", "&body=%0D%0A");
+  assert(bad.status == 400 && body(bad).contains("<p class=\"error\">required</p>"), body(bad));
+  // Alice's edit: rendered again, marked edited, 303 to the post.
+  env.clock.sleep_ms(60000);
+  let ok = act(env, st, a, "/p/1/edit", "&body=" + url::form_encode("final <b>text</b>"));
+  assert_eq([ok.status.to_str(), router::res_header(ok, "location").unwrap()], ["303", t + "?page=1#p1"]);
+  let page = body(get(env, st, "", t));
+  assert(page.contains("<p>final &lt;b&gt;text&lt;/b&gt;</p>") && !page.contains("draft"), page);
+  assert(page.contains("#1 alice, 2026-01-01 00:00 UTC; edited 2026-01-01 00:01 UTC"), page);
+  // Deleted: its place kept, its text gone (from the page and the database), not editable.
+  let _ = start(env, st, b, "Other", "kept");
+  let del = act(env, st, a, "/p/1/delete", "");
+  assert_eq([del.status.to_str(), router::res_header(del, "location").unwrap()], ["303", t + "?page=1#p1"]);
+  let gone = body(get(env, st, a, t));
+  assert(gone.contains("<p class=\"gone\">Deleted by its author.</p>") && !gone.contains("final") && !gone.contains("/p/1/edit"), gone);
+  assert(gone.contains("1 posts."), gone);
+  assert_eq(env.db.query("SELECT body || html FROM posts WHERE id = 1", []).unwrap()[0][0].as_str(), Some(""));
+  assert_eq([get(env, st, a, "/p/1/edit").status, act(env, st, a, "/p/1/edit", "&body=x").status, act(env, st, a, "/p/1/delete", "").status], [404, 404, 404]);
+  assert(body(get(env, st, "", "/t/2")).contains("<p>kept</p>"), "other posts untouched");
+}
+
+#[test]
+fn moderators_hide_and_show_posts(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = moderated(conf, ["mod"]);
+  let a = login(env, st, "alice");
+  let m = login(env, st, "mod");
+  let id = start(env, st, a, "T", "spam spam");
+  let t = "/t/" + id.to_str();
+  // Only a moderator sees the hide button, and only a moderator's post is taken.
+  assert(body(get(env, st, m, t)).contains("action=\"/p/1/hide\""), "mod's button");
+  assert(!body(get(env, st, a, t)).contains("/hide"), "alice has none");
+  let no = act(env, st, a, "/p/1/hide", "");
+  assert(no.status == 403 && body(no).contains("only a moderator can hide or show posts"), body(no));
+  assert_eq(touched(env), 0);
+  let ok = act(env, st, m, "/p/1/hide", "");
+  assert_eq([ok.status.to_str(), router::res_header(ok, "location").unwrap()], ["303", t + "?page=1#p1"]);
+  // Hidden: its HTML is not sent to anyone but moderators, its author included, who can no longer edit it.
+  for c in ["", a] {
+    let page = body(get(env, st, c, t));
+    assert(page.contains("<p class=\"gone\">Hidden by a moderator.</p>") && !page.contains("spam"), page);
+  }
+  assert(!body(get(env, st, a, t)).contains("/p/1/edit"), "no edit link");
+  assert_eq([get(env, st, a, "/p/1/edit").status, act(env, st, a, "/p/1/edit", "&body=x").status], [403, 403]);
+  let seen = body(get(env, st, m, t));
+  assert(seen.contains("; hidden by mod</p>") && seen.contains("<p>spam spam</p>") && seen.contains("action=\"/p/1/unhide\""), seen);
+  // Shown again: everyone sees it, alice may edit; her deletion is final, and a moderator cannot hide it then.
+  assert_eq(act(env, st, m, "/p/1/unhide", "").status, 303);
+  assert(body(get(env, st, "", t)).contains("<p>spam spam</p>"), "shown");
+  assert_eq(act(env, st, a, "/p/1/delete", "").status, 303);
+  assert_eq(act(env, st, m, "/p/1/hide", "").status, 404);
+  assert_eq(act(env, st, m, "/p/9/hide", "").status, 404);
 }
