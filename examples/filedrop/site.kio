@@ -1,7 +1,8 @@
 // The HTTP side (server.kio under --listen): libs/router routes; a login token is checked by
 // libs/jwt against the `login` key (verify only) and turns into a server-side session (libs/session
-// in the `sessions` Kv; the `__Host-session` cookie carries only its random id); uploads are parsed
-// by libs/multipart and stored under their hash; libs/ratelimit limits each owner (and callers
+// in the `sessions` Kv; the `__Host-session` cookie carries only its random id); form uploads are
+// parsed by libs/multipart and stored under their hash, as is a `PUT /files` body, read in pieces
+// (`receive`), and a download is sent in pieces (`send`); libs/ratelimit limits each owner (and callers
 // without a session per address); every response gets an access line through libs/log. Roots that
 // declare `mod site;` also declare `mod filedrop; mod router; mod jwt; mod session; mod cookie;
 // mod multipart; mod ratelimit; mod log;`.
@@ -14,16 +15,18 @@ mod multipart;
 mod ratelimit;
 mod log;
 
-pub enum Act { Login, Logout, Upload, List, Download, Delete }
+pub enum Act { Login, Logout, Upload, Put, List, Download, Delete }
 
 pub fn routes() -> List<router::Route<Act>> {
   [router::post("/login", Act::Login), router::post("/logout", Act::Logout),
-   router::post("/files", Act::Upload), router::get("/files", Act::List),
+   router::post("/files", Act::Upload), router::put("/files", Act::Put), router::get("/files", Act::List),
    router::get("/files/:id", Act::Download), router::delete("/files/:id", Act::Delete)]
 }
 
-// A request body is at most 1 MB under --listen; the per-file limit is the settings'.
+// A request body is at most 1 MB on every route but `PUT /files`, whose body (up to the settings'
+// `max_put`) is read and stored CHUNK bytes at a time, as a download is sent.
 pub const MAX_BODY: Int = 1048576;
+pub const CHUNK: Int = 1048576;
 
 // What one request may use. `sessions` holds the sessions; `login` only verifies tokens; `rng`
 // draws session ids and request ids.
@@ -136,32 +139,47 @@ fn gate(hits: Kv, clock: Clock, s: filedrop::Settings, r: router::Request, peer:
 
 fn dberr(e: DbErr) -> router::Response { router::error(500, "database: " + e.to_str()) }
 
-// The response to `r` and the owner it was served for (`-`: no session).
-pub struct Served { res: router::Response, client: Str }
+// What is left after `handle`, done with the request's own capabilities: a `PUT /files` body to
+// store (`receive`), or a stored file to send after the response's head (`send`).
+pub enum Then { Done, Store(Put), Stream(filedrop::Entry) }
+pub struct Put { owner: Str, name: Str, kind: Str, now: Int }
 
-// `peer` is the client's address, `req.peer()`.
-pub fn handle(env: Env, s: filedrop::Settings, r: router::Request, peer: Str) -> Served {
+pub struct Out { res: router::Response, then: Then }
+
+fn done(res: router::Response) -> Out { Out { res: res, then: Then::Done } }
+
+// The response to `r`, the owner it was served for (`-`: no session), and what is left.
+pub struct Served { res: router::Response, client: Str, then: Then }
+
+// `peer` is the client's address, `req.peer()`; `len` the body's size, `req.body_len()`. A body
+// over MAX_BODY is not in `r` (server.kio): refused here but on `PUT /files`.
+pub fn handle(env: Env, s: filedrop::Settings, r: router::Request, peer: Str, len: Int) -> Served {
   let mw = router::after(router::before(router::stack(), router::max_body(MAX_BODY)), router::nosniff);
   let mut client = "-";
-  let out = match router::run_before(mw, r) {
-    Err(early) => early,
-    Ok(r2) => match gate(env.hits, env.clock, s, r2, peer) {
-      Err(x) => x,
-      Ok(_) => {
-        let c = caller(env.sessions, env.clock, s, r2);
-        if let Ok(Some(x)) = c { client = x.owner; }
-        match serve(env, s, c, r2, peer) { Ok(x) => x, Err(x) => x }
-      }
-    },
+  let mut then = Then::Done;
+  let out = if len > MAX_BODY && !(r.method == "PUT" && r.path == "/files") {
+    router::error(413, "body over " + MAX_BODY.to_str() + " bytes")
+  } else {
+    match router::run_before(mw, r) {
+      Err(early) => early,
+      Ok(r2) => match gate(env.hits, env.clock, s, r2, peer) {
+        Err(x) => x,
+        Ok(_) => {
+          let c = caller(env.sessions, env.clock, s, r2);
+          if let Ok(Some(x)) = c { client = x.owner; }
+          match serve(env, s, c, r2, peer, len) { Ok(x) => { then = x.then; x.res }, Err(x) => x }
+        }
+      },
+    }
   };
   let id = log::request_id(r, env.rng);
-  Served { res: router::with_header(router::run_after(mw, r, out), "x-request-id", id), client: client }
+  Served { res: router::with_header(router::run_after(mw, r, out), "x-request-id", id), client: client, then: then }
 }
 
 // `c` is the request's session. A refused one spends from the address's refused bucket, whatever
 // the route, in place of its anonymous one; logging in and out then go on without it (an expired session must be able to log in
 // again), and every other route refuses it.
-fn serve(env: Env, s: filedrop::Settings, c: Result<Option<Caller>, router::Response>, r: router::Request, peer: Str) -> Result<router::Response, router::Response> {
+fn serve(env: Env, s: filedrop::Settings, c: Result<Option<Caller>, router::Response>, r: router::Request, peer: Str, len: Int) -> Result<Out, router::Response> {
   let mut bad: Option<router::Response> = None;
   let mut spent: Option<Int> = None;
   let who = match c {
@@ -180,20 +198,21 @@ fn serve(env: Env, s: filedrop::Settings, c: Result<Option<Caller>, router::Resp
   let held = match who { Some(x) => Some(x.session), None => None };
   let remaining = match spent { Some(n) => n, None => limited(env.hits, env.clock, s, owner, peer)? };
   let out = match m.action {
-    Act::Login => login(env, s, held, r),
-    Act::Logout => logout(env.sessions, s, held),
+    Act::Login => login(env, s, held, r).map(done),
+    Act::Logout => logout(env.sessions, s, held).map(done),
     _ => match owner {
       None => Err(router::error(401, "no session; POST /login with a bearer token first")),
       Some(o) => match m.action {
-        Act::Upload => upload(env.db, env.files, env.clock, s, o, r),
-        Act::List => list(env.db, o),
+        Act::Upload => upload(env.db, env.files, env.clock, s, o, r).map(done),
+        Act::Put => put(env.clock, s, o, r, len),
+        Act::List => list(env.db, o).map(done),
         Act::Download => download(env.db, env.files, o, router::param_int(m, "id")?),
-        _ => delete(env.db, env.files, o, router::param_int(m, "id")?),
+        _ => delete(env.db, env.files, o, router::param_int(m, "id")?).map(done),
       },
     },
   };
-  let res = match out { Ok(x) => x, Err(x) => x };
-  Ok(router::with_header(res, "x-ratelimit-remaining", remaining.to_str()))
+  let x = match out { Ok(x) => x, Err(x) => done(x) };
+  Ok(Out { res: router::with_header(x.res, "x-ratelimit-remaining", remaining.to_str()), then: x.then })
 }
 
 // POST /files (multipart/form-data): every file part is checked first (at most `max_files`, each at
@@ -227,6 +246,65 @@ pub fn upload(db: Db, files: Dir, clock: Clock, s: filedrop::Settings, owner: St
   Ok(router::json(201, Json::obj().with("files", Json::Arr(out))))
 }
 
+// PUT /files: the body is the file, named by `x-file-name` (display_name's rules), of the
+// `content-type` sent (served_type's rules); at most `max_put` bytes. Checked here, before a byte
+// is read; `receive` reads and stores it.
+fn put(clock: Clock, s: filedrop::Settings, owner: Str, r: router::Request, len: Int) -> Result<Out, router::Response> {
+  let Some(sent) = router::header(r, "x-file-name") else { return Err(router::error(400, "name the file in an `x-file-name` header")); };
+  if len == 0 { return Err(router::error(400, "the body is empty: PUT the file's bytes")); }
+  if len > s.max_put { return Err(router::error(413, "the body is " + len.to_str() + " bytes; at most " + s.max_put.to_str())); }
+  let p = Put { owner: owner, name: filedrop::display_name(sent), kind: filedrop::served_type(s, router::header(r, "content-type")), now: clock.now_ms() };
+  Ok(Out { res: router::json(201, Json::obj()), then: Then::Store(p) })
+}
+
+fn storing(sv: Served, res: router::Response) -> Served { Served { res: router::Response { headers: sv.res.headers, ..res }, then: Then::Done, ..sv } }
+
+// Stores a `PUT /files` body `handle` let through: hashed in CHUNK pieces, then appended in CHUNK
+// pieces under the hash unless a file of that name and size is there, then recorded. The response
+// keeps the head `handle` made (201, or 500 naming the failure). Any other `sv` is returned as is.
+pub fn receive(req: Incoming, db: Db, files: Dir, sv: Served) -> Served {
+  let p = match sv.then { Then::Store(p) => p, _ => return sv };
+  let n = req.body_len();
+  let mut h = Sha256::new();
+  let mut off = 0;
+  while off < n { h = h.update(req.body_range(off, CHUNK)); off += CHUNK; }
+  let stored = filedrop::stored_as(h.finish().to_hex(), p.name);
+  let fail = |e: Str| router::error(500, "storing `" + p.name + "`: " + e);
+  // Another size under the name is what a run stopped while appending left: replaced.
+  let have = match files.stat(stored) { Ok(st) => st.size, Err(IoErr::NotFound) => -1, Err(e) => return storing(sv, fail(e.to_str())) };
+  if have != n {
+    if have >= 0 {
+      if let Err(e) = files.remove(stored) { return storing(sv, fail(e.to_str())); }
+    }
+    off = 0;
+    while off < n {
+      if let Err(e) = files.append(stored, req.body_range(off, CHUNK)) { return storing(sv, fail(e.to_str())); }
+      off += CHUNK;
+    }
+  }
+  let e = filedrop::Entry { id: 0, owner: p.owner, name: p.name, stored: stored, size: n, kind: p.kind, created_ms: p.now };
+  match filedrop::insert(db, e) {
+    Ok(x) => storing(sv, router::json(201, Json::obj().with("files", Json::Arr([filedrop::entry_json(x)])))),
+    Err(x) => storing(sv, dberr(x)),
+  }
+}
+
+// Sends `sv`: a download's head, then the stored file in CHUNK pieces read from `files` (a file
+// gone or cut short since `download` looked stops the run: the client gets a 500); any other
+// response in one piece.
+pub fn send(res: Outgoing, files: Dir, sv: Served) -> Result<(), WebErr> {
+  let e = match sv.then { Then::Stream(e) => e, _ => return router::send(res, sv.res) };
+  res.begin(sv.res.status, sv.res.headers.map(|h| h.name), sv.res.headers.map(|h| h.value))?;
+  let mut off = 0;
+  while off < e.size {
+    let b = files.read_range(e.stored, off, CHUNK).map_err(|_| WebErr::Invalid)?;
+    if b.len() == 0 { return Err(WebErr::Invalid); }
+    res.write(b)?;
+    off += b.len();
+  }
+  res.end()
+}
+
 fn list(db: Db, owner: Str) -> Result<router::Response, router::Response> {
   let es = filedrop::list(db, owner).map_err(dberr)?;
   Ok(router::json(200, Json::obj().with("files", Json::Arr(es.map(filedrop::entry_json)))))
@@ -234,13 +312,15 @@ fn list(db: Db, owner: Str) -> Result<router::Response, router::Response> {
 
 fn missing(id: Int) -> router::Response { router::error(404, "no file " + id.to_str()) }
 
-// GET /files/:id: the bytes as stored, as an attachment of the stored type, sandboxed.
-fn download(db: Db, files: Dir, owner: Str, id: Int) -> Result<router::Response, router::Response> {
+// GET /files/:id: the head here, the bytes as stored after it (`send`), as an attachment of the
+// stored type, sandboxed. A stored file of another size than recorded is a 500.
+fn download(db: Db, files: Dir, owner: Str, id: Int) -> Result<Out, router::Response> {
   let Some(e) = filedrop::find(db, owner, id).map_err(dberr)? else { return Err(missing(id)); };
-  let data = files.read(e.stored).map_err(|x| router::error(500, "file " + id.to_str() + " is recorded but its bytes are missing: " + x.to_str()))?;
-  let res = router::respond(200, e.kind, data);
-  Ok(router::with_header(router::with_header(router::with_header(res, "content-disposition", filedrop::disposition(e.name)),
-    "content-security-policy", "sandbox"), "cache-control", "private, no-store"))
+  let st = files.stat(e.stored).map_err(|x| router::error(500, "file " + id.to_str() + " is recorded but its bytes are missing: " + x.to_str()))?;
+  if st.size != e.size { return Err(router::error(500, "file " + id.to_str() + " is recorded as " + e.size.to_str() + " bytes but " + st.size.to_str() + " are stored")); }
+  let res = router::respond(200, e.kind, "".to_bytes());
+  Ok(Out { res: router::with_header(router::with_header(router::with_header(res, "content-disposition", filedrop::disposition(e.name)),
+    "content-security-policy", "sandbox"), "cache-control", "private, no-store"), then: Then::Stream(e) })
 }
 
 // DELETE /files/:id: the entry, and the stored file when no other entry has the same bytes.

@@ -11,6 +11,10 @@
 --rng rng
 --log out=server.log
 --listen 127.0.0.1:8080
-# An upload is hashed (Bytes.sha256, about 82 fuel a byte since kiolang P22): files.max_total
-# (320 KB) needs 28.6 M, so 35 M leaves about 20%; the default 10 M a request holds about 110 KB.
---fuel 35000000
+# PUT /files takes a body up to files.max_put (32 MB), spooled by the host and read in 1 MB pieces;
+# every other route still refuses one over 1 MB (site::MAX_BODY).
+--body-mb 32
+# An upload is hashed, about 86 fuel a byte: a 32 MB PUT needs 2.9 G (a form's 320 KB 28.6 M), so
+# 3 G a request; the default 10 M holds about 110 KB. --io's default 100 MB holds a 32 MB PUT
+# (read twice, written once: 96 MB) and its download (read once, written once).
+--fuel 3000000000

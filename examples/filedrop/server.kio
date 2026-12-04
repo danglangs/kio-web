@@ -1,4 +1,5 @@
 // filedrop under --listen: log in, upload, list, download, delete; one access line per request.
+// Files up to `max_put` go by PUT /files and come back, in 1 MB pieces either way.
 // conf/filedrop.toml is read once, at startup (`init`).
 //   FILEDROP_LOGIN_KEY=... kio run server.kio --grants server.grants
 mod filedrop;
@@ -8,8 +9,12 @@ mod site;
 fn init(conf: Dir) -> Result<filedrop::Settings, Str> { filedrop::load(conf) }
 
 fn main(req: Incoming, res: Outgoing, s: filedrop::Settings, db: Db, files: Dir, hits: Kv, sessions: Kv, clock: Clock, login: Hmac, rng: Rng, out: Log) -> Result<(), WebErr> {
-  let r = router::request(req);
-  let sv = site::handle(site::Env { db: db, files: files, hits: hits, sessions: sessions, clock: clock, login: login, rng: rng }, s, r, req.peer());
+  // A body over site::MAX_BODY is never held whole: `PUT /files` reads it in pieces, any other route refuses it.
+  let len = req.body_len();
+  let body = if len <= site::MAX_BODY { req.body() } else { "".to_bytes() };
+  let r = router::parse(req.method(), req.target(), req.header_names(), req.header_values(), body);
+  let sv = site::handle(site::Env { db: db, files: files, hits: hits, sessions: sessions, clock: clock, login: login, rng: rng }, s, r, req.peer(), len);
+  let sv = site::receive(req, db, files, sv);
   if let Some(line) = site::access(r, sv) { let _ = out.write(line); }
-  router::send(res, sv.res)
+  site::send(res, files, sv)
 }

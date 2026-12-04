@@ -22,7 +22,7 @@ fn settings_err(text: Str) -> Str { filedrop::settings(text).unwrap_err() }
 #[test]
 fn the_shipped_settings_load(conf: Dir) {
   let s = filedrop::load(conf).unwrap();
-  assert_eq([s.max_bytes, s.max_files, s.max_total, s.idle_s, s.absolute_s], [262144, 8, 327680, 1800, 28800]);
+  assert_eq([s.max_bytes, s.max_files, s.max_total, s.max_put, s.idle_s, s.absolute_s], [262144, 8, 327680, 33554432, 1800, 28800]);
   assert_eq([s.issuer, s.audience], ["filedrop", "filedrop-login"]);
   assert(s.types.contains("image/png") && s.types.contains("text/plain"), "types");
   assert_eq([s.user_burst, s.user_per_s, s.anon_burst, s.anon_per_s], [60, 10, 10, 1]);
@@ -32,6 +32,7 @@ fn the_shipped_settings_load(conf: Dir) {
 fn bad_settings_name_the_key_and_line() {
   assert_eq(filedrop::settings(toml("")).unwrap().types, []);
   assert_eq(settings_err(toml("[files]\nmax_bytes = 0\n")), "filedrop.toml: line 5, column 13: `files.max_bytes` must be 1 to 1000000");
+  assert_eq(settings_err(toml("[files]\nmax_put = 1073741825\n")), "filedrop.toml: line 5, column 11: `files.max_put` must be 1 to 1073741824");
   assert_eq(settings_err(toml("[files]\ntypes = \"text/plain\"\n")), "filedrop.toml: line 5, column 9: `files.types` must be an array of strings, found a string");
   assert_eq(settings_err(toml("[files]\ntypes = [\"text/plain\", 3]\n")), "filedrop.toml: line 5, column 24: `files.types.1` must be a string, found an integer");
   assert_eq(settings_err(toml("[files]\ntypes = [\"Text/HTML; charset=utf-8\"]\n")),
@@ -134,8 +135,12 @@ fn req(method: Str, target: Str, names: List<Str>, values: List<Str>, body: Byte
 
 fn call(env: site::Env, r: router::Request) -> router::Response { call_from(env, r, "192.0.2.1") }
 
-// `r` from the client address `peer`.
-fn call_from(env: site::Env, r: router::Request, peer: Str) -> router::Response { site::handle(env, settings(), r, peer).res }
+// `r` from the client address `peer`; a download's bytes, which server.kio sends after the head
+// in pieces (site::send), read whole.
+fn call_from(env: site::Env, r: router::Request, peer: Str) -> router::Response {
+  let sv = site::handle(env, settings(), r, peer, r.body.len());
+  match sv.then { site::Then::Stream(e) => router::Response { body: env.files.read(e.stored).unwrap(), ..sv.res }, _ => sv.res }
+}
 
 fn body(res: router::Response) -> Str { res.body.to_str() }
 
@@ -378,12 +383,43 @@ fn bad_uploads_say_why(env: site::Env) {
   assert_eq(body(html).parse_json().unwrap().get_list("files").unwrap()[0].get_str("type"), Some("application/octet-stream"));
 }
 
+fn put(env: site::Env, names: List<Str>, values: List<Str>, len: Int) -> site::Served {
+  site::handle(env, settings(), req("PUT", "/files", names, values, "".to_bytes()), "192.0.2.1", len)
+}
+
+// `PUT /files` is checked before its body is read: site::handle leaves the reading and storing to
+// site::receive (an `Incoming`, so test.sh's), and refuses a body over 1 MB on any other route.
+#[test]
+fn puts_are_checked_before_the_body_is_read(env: site::Env) {
+  migrated(env);
+  let c = held(env, "alice");
+  let ok = put(env, ["cookie", "x-file-name", "content-type"], [c, "../a/Big.PNG", "image/png; x=1"], 25000000);
+  assert_eq(ok.res.status, 201);
+  match ok.then {
+    site::Then::Store(p) => assert_eq([p.owner, p.name, p.kind], ["alice", "Big.PNG", "image/png"]),
+    _ => assert(false, "a store"),
+  }
+  let none = put(env, ["cookie"], [c], 5);
+  assert_eq([none.res.status.to_str(), body(none.res)], ["400", "{\"error\":\"name the file in an `x-file-name` header\"}"]);
+  let empty = put(env, ["cookie", "x-file-name"], [c, "a"], 0);
+  assert_eq([empty.res.status.to_str(), body(empty.res)], ["400", "{\"error\":\"the body is empty: PUT the file's bytes\"}"]);
+  let over = put(env, ["cookie", "x-file-name"], [c, "a"], 33554433);
+  assert_eq([over.res.status.to_str(), body(over.res)], ["413", "{\"error\":\"the body is 33554433 bytes; at most 33554432\"}"]);
+  assert_eq(put(env, ["x-file-name"], ["a"], 5).res.status, 401);
+  // Refused: nothing left to do.
+  match over.then { site::Then::Done => {}, _ => assert(false, "done") }
+  // Over 1 MB anywhere else is 413 before routing, a session or a limit.
+  let form = site::handle(env, settings(), req("POST", "/files", ["cookie"], [c], "".to_bytes()), "192.0.2.1", 1048577);
+  assert_eq([form.res.status.to_str(), body(form.res)], ["413", "{\"error\":\"body over 1048576 bytes\"}"]);
+  assert_eq(env.files.list(""), Ok([]));
+}
+
 #[test]
 fn the_unmigrated_database_is_refused(env: site::Env) {
   let res = call(env, req("POST", "/login", [], [], "".to_bytes()));
   assert_eq([res.status.to_str(), body(res)], ["503", "{\"error\":\"the database schema is not this program's; run migrate.kio first\"}"]);
   assert_eq(call(env, req("GET", "/nope", [], [], "".to_bytes())).status, 404);
-  assert_eq(call(env, req("PUT", "/files", [], [], "".to_bytes())).status, 405);
+  assert_eq(call(env, req("PATCH", "/files", [], [], "".to_bytes())).status, 405);
 }
 
 #[test]
@@ -411,7 +447,7 @@ fn access_lines_name_the_owner(env: site::Env) {
   migrated(env);
   let c = held(env, "alice");
   let r = req("GET", "/files?secret=1", ["cookie", "x-request-id"], [c, "t-1"], "".to_bytes());
-  let line = site::access(r, site::handle(env, settings(), r, "192.0.2.1")).unwrap();
+  let line = site::access(r, site::handle(env, settings(), r, "192.0.2.1", 0)).unwrap();
   assert_eq(line, "level=info msg=request request_id=t-1 client=alice method=GET path=/files status=200");
 }
 

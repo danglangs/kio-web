@@ -1,8 +1,9 @@
 # filedrop's settings, read once when server.kio starts.
 [files]
-max_bytes = 262144        # one file at most 256 KB (a request body is at most 1 MB under --listen)
+max_bytes = 262144        # one file of a form at most 256 KB (a form is at most 1 MB: site::MAX_BODY)
 max_files = 8             # files in one upload
-max_total = 327680        # bytes of all files in one upload: hashing costs about 82 fuel a byte (server.grants)
+max_total = 327680        # bytes of all files in one upload: hashing costs about 86 fuel a byte (server.grants)
+max_put = 33554432        # one file sent by PUT /files at most 32 MB, read in 1 MB pieces (server.grants --body-mb 32)
 # Types a download is served as; any other is stored and served as application/octet-stream.
 types = ["text/plain", "text/csv", "application/json", "application/pdf", "image/png", "image/jpeg", "image/gif"]
 

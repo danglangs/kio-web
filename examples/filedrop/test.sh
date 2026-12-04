@@ -3,8 +3,9 @@
 # --listen: login and the session cookie round trip (the cookie a random id, the store keyed by its
 # hash, checked by openssl independently of kio), upload text and binary, list, download byte-exact,
 # delete, unknown ids refused, a file over the limit refused, a path-like filename stored under its
-# hash, the anonymous rate limit per address (from 127.0.0.1 and ::1), a restart that keeps the
-# files and the session, and logout ending it (its copied cookie refused). No Python. KIO=path/to/kio.
+# hash, a 25 MB PUT and its download in 1 MB pieces under --memory 8, the anonymous rate limit per
+# address (from 127.0.0.1 and ::1), a restart that keeps the files and the session, and logout
+# ending it (its copied cookie refused). No Python. KIO=path/to/kio.
 set -euo pipefail
 status=1
 KIO=${KIO:-kio}
@@ -26,7 +27,7 @@ mac() { printf '%s' "$2" | openssl dgst -sha256 -hmac "$(head -1 "$1")" -binary 
 "$KIO" test suite.kio --grants tests.grants >/dev/null || { "$KIO" test suite.kio --grants tests.grants; exit 1; }
 # What each program may do: the server only verifies login tokens (token.kio signs them) and signs nothing.
 want "server authority" "$("$KIO" check server.kio --grants server.grants | grep '^main ' | sed 's/^main *: //')" \
-    "req body header_names header_values method peer target, res send, db exec_rows query, files read remove write, hits get swap, sessions delete get swap, clock now_ms, login verify, rng bytes, out write"
+    "req body body_len body_range header_names header_values method peer target, res begin end send write, db exec_rows query, files append read_range remove stat write, hits get swap, sessions delete get swap, clock now_ms, login verify, rng bytes, out write"
 want "server init" "$("$KIO" check server.kio --grants server.grants | grep '^init ' | sed 's/^init *: //')" "conf read"
 want "token authority" "$("$KIO" check token.kio --grants token.grants --value sub=x | grep '^main ' | sed 's/^main *: //')" \
     "conf read, login sign, clock now_ms, sub get"
@@ -46,8 +47,9 @@ export FILEDROP_LOGIN_KEY=$(head -1 "$store/login.key")
 grep -v -e '^--dir ' -e '^--db ' -e '^--kv sessions=' -e '^--log ' -e '^--listen ' server.grants >"$store/server.grants"
 grep -v -e '^--dir ' token.grants >"$store/token.grants"
 base=
+# --memory 8: a request's whole guest memory, a 25 MB upload and download included.
 start() {
-    "$KIO" run server.kio --grants "$store/server.grants" --dir conf="$store/conf:ro" --dir files="$store/files" --db db="$db" \
+    "$KIO" run server.kio --grants "$store/server.grants" --memory 8 --dir conf="$store/conf:ro" --dir files="$store/files" --db db="$db" \
         --kv sessions="$store/sessions.kv" --log out="$store/server.log" --audit "$store/audit.log" --listen '[::]:0' >"$store/server.out" 2>&1 & server=$!
     for i in $(seq 50); do
         port=$(sed -n 's/^listening on .*:\([0-9]*\)$/\1/p' "$store/server.out")
@@ -137,6 +139,31 @@ want "too big" "$(curl -s -w ' %{http_code}' -H "cookie: $cookie" -F "file=@$sto
     '{"error":"`big.bin` is 70000 bytes; at most 65536"} 413'
 want "not multipart" "$(code -H "cookie: $cookie" -H 'content-type: application/json' -d '{}' $base/files)" 415
 want "files kept" "$(ls "$store/files" | wc -l | tr -d ' ')" 3
+# Over 1 MB a form is refused before it is parsed (--body-mb 32 is for PUT /files).
+head -c 2500000 /dev/urandom >"$store/mid.bin"
+want "form over 1 MB" "$(curl -s -w ' %{http_code}' -H "cookie: $cookie" -F "file=@$store/mid.bin" $base/files)" '{"error":"body over 1048576 bytes"} 413'
+
+# A large file: PUT, hashed and stored in 1 MB pieces, then downloaded in 1 MB pieces, both under
+# --memory 8. Each request's peak memory and fuel from its audit `end` line.
+peak() { grep '"event":"end"' "$store/audit.log" | tail -1 | sed 's/.*"peak_memory":\([0-9]*\).*/\1/'; }
+fuel() { grep '"event":"end"' "$store/audit.log" | tail -1 | sed 's/.*"fuel_used":\([0-9]*\).*/\1/'; }
+head -c 26214400 /dev/urandom >"$store/large.bin"
+large_hash=$(openssl dgst -sha256 -r "$store/large.bin" | cut -c1-64)
+out=$(curl -s -w ' %{time_total} %{http_code}' -H "cookie: $cookie" -H 'x-file-name: large.bin' -T "$store/large.bin" $base/files)
+want "large put" "${out##* }" 201
+has "large hash" "$out" '{"id":5,"name":"large.bin","size":26214400,"type":"application/octet-stream","sha256":"'"$large_hash"'"'
+cmp "$store/large.bin" "$store/files/$large_hash.bin"; n=$((n + 1))
+[ "$(peak)" -lt 8388608 ] || { echo "FAIL large put peak $(peak)"; exit 1; }; n=$((n + 1))
+t=${out% *}; echo "  25 MB PUT: peak_memory $(peak), fuel $(fuel), ${t##* } s"
+heads=$(curl -s -D - -o "$store/large.got" -H "cookie: $cookie" $base/files/5 | tr -d '\r')
+cmp "$store/large.bin" "$store/large.got"; n=$((n + 1))
+has "large length" "$heads" "content-length: 26214400"
+has "large name" "$heads" 'content-disposition: attachment; filename="large.bin"'
+[ "$(peak)" -lt 8388608 ] || { echo "FAIL large get peak $(peak)"; exit 1; }; n=$((n + 1))
+echo "  25 MB GET: peak_memory $(peak), fuel $(fuel)"
+# The same bytes again: one stored file, a second entry.
+want "large again" "$(code -H "cookie: $cookie" -H 'x-file-name: copy.bin' -T "$store/large.bin" $base/files)" 201
+want "one large file" "$(ls "$store/files" | grep -c "^$large_hash")" 1
 
 # Owners are apart; delete removes the entry and, when no other entry shares it, the file.
 bob_cookie=$(curl -s -D - -o /dev/null -X POST -H "authorization: Bearer $(token bob)" $base/login | tr -d '\r' | sed -n 's/^set-cookie: \([^;]*\).*/\1/p')

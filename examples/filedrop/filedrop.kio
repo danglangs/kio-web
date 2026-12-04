@@ -4,7 +4,7 @@ mod config;
 mod sqlmigrate;
 
 pub struct Settings {
-  max_bytes: Int, max_files: Int, max_total: Int, types: List<Str>,
+  max_bytes: Int, max_files: Int, max_total: Int, max_put: Int, types: List<Str>,
   idle_s: Int, absolute_s: Int, issuer: Str, audience: Str,
   user_burst: Int, user_per_s: Int, anon_burst: Int, anon_per_s: Int,
 }
@@ -36,6 +36,7 @@ fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
     max_bytes: int_in(d, "files.max_bytes", 262144, 1, 1000000)?,
     max_files: int_in(d, "files.max_files", 8, 1, 100)?,
     max_total: int_in(d, "files.max_total", 327680, 1, 1000000)?,
+    max_put: int_in(d, "files.max_put", 33554432, 1, 1073741824)?,
     types: types(d, "files.types")?,
     idle_s: idle_s,
     absolute_s: absolute_s,
@@ -110,9 +111,11 @@ pub fn extension(name: Str) -> Option<Str> {
 
 // The name in the `files` directory: the data's SHA-256 in hex and the checked extension.
 // Never the client's name, so no filename reaches a path.
-pub fn stored_name(data: Bytes, name: Str) -> Str {
-  let h = data.sha256().to_hex();
-  match extension(name) { Some(e) => h + "." + e, None => h }
+pub fn stored_name(data: Bytes, name: Str) -> Str { stored_as(data.sha256().to_hex(), name) }
+
+// The same from the data's SHA-256 in hex, for data hashed in pieces.
+pub fn stored_as(hex: Str, name: Str) -> Str {
+  match extension(name) { Some(e) => hex + "." + e, None => hex }
 }
 
 // `attachment` with the name per RFC 6266: `filename` in quotes, every byte outside printable
