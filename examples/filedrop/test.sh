@@ -27,7 +27,7 @@ mac() { printf '%s' "$2" | openssl dgst -sha256 -hmac "$(head -1 "$1")" -binary 
 "$KIO" test suite.kio --grants tests.grants >/dev/null || { "$KIO" test suite.kio --grants tests.grants; exit 1; }
 # What each program may do: the server only verifies login tokens (token.kio signs them) and signs nothing.
 want "server authority" "$("$KIO" check server.kio --grants server.grants | grep '^main ' | sed 's/^main *: //')" \
-    "req body body_len body_range header_names header_values method peer target, res begin end send write, db exec_rows query, files append read_range remove stat write, hits get swap, sessions delete get swap, clock now_ms, login verify, rng bytes, out write"
+    "req body body_len body_range header_names header_values method peer target, res begin end send write, db exec_rows query, files append read_range remove rename stat write, hits get swap, sessions delete get swap, clock now_ms, login verify, rng bytes, out write"
 want "server init" "$("$KIO" check server.kio --grants server.grants | grep '^init ' | sed 's/^init *: //')" "conf read"
 want "token authority" "$("$KIO" check token.kio --grants token.grants --value sub=x | grep '^main ' | sed 's/^main *: //')" \
     "conf read, login sign, clock now_ms, sub get"
@@ -164,6 +164,22 @@ echo "  25 MB GET: peak_memory $(peak), fuel $(fuel)"
 # The same bytes again: one stored file, a second entry.
 want "large again" "$(code -H "cookie: $cookie" -H 'x-file-name: copy.bin' -T "$store/large.bin" $base/files)" 201
 want "one large file" "$(ls "$store/files" | grep -c "^$large_hash")" 1
+# Two PUTs of the same new bytes at once (each appends to its own part, then renames; the loser
+# finds the name taken and drops its part): both 201, one stored file of the right size, no part
+# left. A part left by a stopped run (its name another request's) is never touched or reused.
+head -c 3000000 /dev/urandom >"$store/twice.bin"
+twice_hash=$(openssl dgst -sha256 -r "$store/twice.bin" | cut -c1-64)
+printf 'stale' >"$store/files/$twice_hash.bin.00000000000000000000000000000000.part"
+code -H "cookie: $cookie" -H 'x-file-name: twice.bin' -T "$store/twice.bin" $base/files >"$store/put1" & p1=$!
+code -H "cookie: $cookie" -H 'x-file-name: twice.bin' -T "$store/twice.bin" $base/files >"$store/put2" & p2=$!
+wait $p1; wait $p2
+want "racing puts" "$(cat "$store/put1") $(cat "$store/put2")" "201 201"
+cmp "$store/twice.bin" "$store/files/$twice_hash.bin"; n=$((n + 1))
+renames=$(grep -o '"method":"rename","arg":"[^"]*","bytes":0,"result":"[a-z-]*","to":"'"$twice_hash"'.bin"' "$store/audit.log" | sed 's/.*"result":"\([a-z-]*\)".*/\1/' | sort | tr '\n' ' ')
+want "one rename wins" "$renames" "exists ok "
+want "parts after race" "$(ls "$store/files" | grep -c '\.part$')" 1
+want "stale part kept" "$(cat "$store/files/$twice_hash.bin.00000000000000000000000000000000.part")" stale
+rm "$store/files/$twice_hash.bin.00000000000000000000000000000000.part"
 
 # Owners are apart; delete removes the entry and, when no other entry shares it, the file.
 bob_cookie=$(curl -s -D - -o /dev/null -X POST -H "authorization: Bearer $(token bob)" $base/login | tr -d '\r' | sed -n 's/^set-cookie: \([^;]*\).*/\1/p')

@@ -14,7 +14,7 @@ fn main(req: Incoming, res: Outgoing, s: filedrop::Settings, db: Db, files: Dir,
   let body = if len <= site::MAX_BODY { req.body() } else { "".to_bytes() };
   let r = router::parse(req.method(), req.target(), req.header_names(), req.header_values(), body);
   let sv = site::handle(site::Env { db: db, files: files, hits: hits, sessions: sessions, clock: clock, login: login, rng: rng }, s, r, req.peer(), len);
-  let sv = site::receive(req, db, files, sv);
+  let sv = site::receive(req, db, files, rng, sv);
   if let Some(line) = site::access(r, sv) { let _ = out.write(line); }
   site::send(res, files, sv)
 }

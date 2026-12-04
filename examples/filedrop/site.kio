@@ -259,33 +259,39 @@ fn put(clock: Clock, s: filedrop::Settings, owner: Str, r: router::Request, len:
 
 fn storing(sv: Served, res: router::Response) -> Served { Served { res: router::Response { headers: sv.res.headers, ..res }, then: Then::Done, ..sv } }
 
-// Stores a `PUT /files` body `handle` let through: hashed in CHUNK pieces, then appended in CHUNK
-// pieces under the hash unless a file of that name and size is there, then recorded. The response
-// keeps the head `handle` made (201, or 500 naming the failure). Any other `sv` is returned as is.
-pub fn receive(req: Incoming, db: Db, files: Dir, sv: Served) -> Served {
+// Stores a `PUT /files` body `handle` let through: hashed in CHUNK pieces, then landed under the
+// hash (`land`) by way of `<stored>.<32 random hex>.part`, a name this request's alone (128 bits
+// from `rng`), so two PUTs of the same bytes at once never append to one file; then recorded. A
+// part that fails is removed. The response keeps the head `handle` made (201, or 500 naming the
+// failure). Any other `sv` is returned as is.
+pub fn receive(req: Incoming, db: Db, files: Dir, rng: Rng, sv: Served) -> Served {
   let p = match sv.then { Then::Store(p) => p, _ => return sv };
   let n = req.body_len();
   let mut h = Sha256::new();
   let mut off = 0;
   while off < n { h = h.update(req.body_range(off, CHUNK)); off += CHUNK; }
   let stored = filedrop::stored_as(h.finish().to_hex(), p.name);
-  let fail = |e: Str| router::error(500, "storing `" + p.name + "`: " + e);
-  // Another size under the name is what a run stopped while appending left: replaced.
-  let have = match files.stat(stored) { Ok(st) => st.size, Err(IoErr::NotFound) => -1, Err(e) => return storing(sv, fail(e.to_str())) };
-  if have != n {
-    if have >= 0 {
-      if let Err(e) = files.remove(stored) { return storing(sv, fail(e.to_str())); }
-    }
-    off = 0;
-    while off < n {
-      if let Err(e) = files.append(stored, req.body_range(off, CHUNK)) { return storing(sv, fail(e.to_str())); }
-      off += CHUNK;
-    }
+  let part = stored + "." + rng.bytes(16).to_hex() + ".part";
+  if let Err(e) = land(req, files, part, stored) {
+    let _ = files.remove(part);
+    return storing(sv, router::error(500, "storing `" + p.name + "`: " + e.to_str()));
   }
   let e = filedrop::Entry { id: 0, owner: p.owner, name: p.name, stored: stored, size: n, kind: p.kind, created_ms: p.now };
   match filedrop::insert(db, e) {
     Ok(x) => storing(sv, router::json(201, Json::obj().with("files", Json::Arr([filedrop::entry_json(x)])))),
     Err(x) => storing(sv, dberr(x)),
+  }
+}
+
+// The body appended to `part` in CHUNK pieces, then renamed to `stored`, which never replaces: a
+// file already there holds the same bytes (another PUT's, landed whole), so `part` goes.
+fn land(req: Incoming, files: Dir, part: Str, stored: Str) -> Result<(), IoErr> {
+  let n = req.body_len();
+  let mut off = 0;
+  while off < n { files.append(part, req.body_range(off, CHUNK))?; off += CHUNK; }
+  match files.rename(part, stored) {
+    Err(IoErr::Exists) => files.remove(part),
+    x => x,
   }
 }
 
