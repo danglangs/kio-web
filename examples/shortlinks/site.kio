@@ -80,8 +80,10 @@ fn admin_only(c: Option<Caller>) -> Result<(), router::Response> {
 }
 
 // The route `r` matches in `table`; a `protected` one only for an admin, before its handler runs.
-// The guard is a closure over the caller `caller` verified first (a `Hmac` and a `Clock`, which
-// the router cannot name).
+// The guard is a closure over the caller `c`, verified first: every route needs it anyway (it
+// picks the rate-limit bucket and is the access line's client), so it stays `dispatch_checked`
+// over that data rather than `dispatch_as` with the key and clock (board's `Csrf`), which would
+// verify the token twice.
 pub fn matched(table: List<router::Route<Act>>, r: router::Request, c: Option<Caller>) -> Result<router::Matched<Act>, router::Response> {
   router::dispatch_checked(table, r, |q: router::Request| admin_only(c))
 }

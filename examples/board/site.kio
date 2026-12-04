@@ -160,28 +160,33 @@ fn from_site(st: Startup, r: router::Request) -> Result<(), router::Response> {
   from.map_err(|e| refused(st, e))
 }
 
-// The check for every `protected` route (every POST but /login): from the site, with a live session.
-fn live_session(st: Startup, loaded: session::Loaded, r: router::Request) -> Result<(), router::Response> {
+// The capabilities of the form-token check: the key that verifies a session's form token and the
+// clock its age is read from. `handle` builds one from `Env`; the router hands it to `post_guard`.
+pub struct Csrf { key: Hmac, clock: Clock }
+
+// The check for every `protected` route (every POST but /login): from the site, with a live
+// session, and that session's form token in the form (libs/csrf `check`).
+pub fn post_guard(c: Csrf, st: Startup, loaded: session::Loaded, r: router::Request) -> Result<(), router::Response> {
   from_site(st, r)?;
-  match loaded {
-    session::Loaded::Live(_) => Ok(()),
-    session::Loaded::Refused => Err(fail(st, 403, "your session has ended; load the page again")),
-    session::Loaded::None => Err(fail(st, 403, "no session: load the form first")),
-  }
-}
-
-// The route `r` matches in `table`; a `protected` one only from the site with a live session,
-// before its handler runs. The guard is a closure over the session `handle` loaded first
-// (`session::load` needs a `Clock`, which the router cannot name).
-pub fn matched(table: List<router::Route<Act>>, r: router::Request, st: Startup, loaded: session::Loaded) -> Result<router::Matched<Act>, router::Response> {
-  router::dispatch_checked(table, r, |q: router::Request| live_session(st, loaded, q))
-}
-
-// A protected POST's form and its session's form token (`matched` found the session live).
-pub fn guard(key: Hmac, clock: Clock, st: Startup, loaded: session::Loaded, r: router::Request) -> Result<Posted, router::Response> {
-  let session::Loaded::Live(x) = loaded else { return Err(fail(st, 403, "no session: load the form first")); };
+  let x = match loaded {
+    session::Loaded::Live(x) => x,
+    session::Loaded::Refused => return Err(fail(st, 403, "your session has ended; load the page again")),
+    session::Loaded::None => return Err(fail(st, 403, "no session: load the form first")),
+  };
   let f = if r.body.len() == 0 { [] } else { router::form(r)? };
-  csrf::check(key, x.id, csrf::submitted(r, f).unwrap_or(""), clock.now_ms(), st.s.csrf_max_age_s * 1000).map_err(|e| refused(st, e))?;
+  csrf::check(c.key, x.id, csrf::submitted(r, f).unwrap_or(""), c.clock.now_ms(), st.s.csrf_max_age_s * 1000).map_err(|e| refused(st, e))
+}
+
+// The route `r` matches in `table`; a `protected` one only past `post_guard`, before its handler
+// runs. The guard is a closure over the session `handle` loaded first, called with `c`.
+pub fn matched(table: List<router::Route<Act>>, r: router::Request, st: Startup, loaded: session::Loaded, c: Csrf) -> Result<router::Matched<Act>, router::Response> {
+  router::dispatch_as(table, r, c, |g: Csrf, q: router::Request| post_guard(g, st, loaded, q))
+}
+
+// A protected POST's session and form (`matched`'s guard checked both).
+fn posted(loaded: session::Loaded, r: router::Request) -> Result<Posted, router::Response> {
+  let session::Loaded::Live(x) = loaded else { return Err(router::error(403, "no session: load the form first")); };
+  let f = if r.body.len() == 0 { [] } else { router::form(r)? };
   Ok(Posted { x: x, f: f })
 }
 
@@ -244,7 +249,7 @@ pub fn handle(env: Env, st: Startup, r: router::Request, peer: Str) -> Served {
         Err(e) => store_err(st, e),
         Ok(loaded) => {
           if let Some(u) = user_of(loaded) { client = u; }
-          match matched(routes(), r2, st, loaded) {
+          match matched(routes(), r2, st, loaded, Csrf { key: env.csrf, clock: env.clock }) {
             Err(x) => x,
             Ok(m) => match m.action {
               Act::Style => router::with_header(router::respond(200, "text/css; charset=utf-8", st.css.to_bytes()), "cache-control", "public, max-age=3600"),
@@ -280,7 +285,7 @@ fn serve(env: Env, st: Startup, loaded: session::Loaded, m: router::Matched<Act>
     Act::Login => return login(env.sessions, env.clock, env.rng, env.login, st, loaded, login_guard(env.csrf, env.clock, st, r)?),
     _ => {}
   }
-  let p = guard(env.csrf, env.clock, st, loaded, r)?;
+  let p = posted(loaded, r)?;
   match m.action {
     Act::Logout => logout(env.sessions, st, p.x),
     _ => {

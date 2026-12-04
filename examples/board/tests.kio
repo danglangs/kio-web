@@ -428,14 +428,35 @@ fn a_new_protected_route_is_refused_without_a_session(env: site::Env, conf: Dir)
   }
   let table = [router::get("/open", site::Act::Index), router::protected(router::post("/purge", site::Act::Delete))];
   let r = req("POST", "/purge", ["origin"], [APP], "");
-  let none = site::matched(table, r, st, session::Loaded::None);
+  let none = site::matched(table, r, st, session::Loaded::None, site::Csrf { key: env.csrf, clock: env.clock });
   assert_eq(none.unwrap_err().status, 403);
   assert(body(none.unwrap_err()).contains("no session: load the form first"), "no session");
-  let ended = site::matched(table, r, st, session::Loaded::Refused);
+  let ended = site::matched(table, r, st, session::Loaded::Refused, site::Csrf { key: env.csrf, clock: env.clock });
   assert(body(ended.unwrap_err()).contains("your session has ended"), "ended");
   let elsewhere = req("POST", "/purge", ["origin"], ["http://evil.example"], "");
-  assert(body(site::matched(table, elsewhere, st, session::Loaded::None).unwrap_err()).contains("origin"), "origin");
-  assert_eq(site::matched(table, req("GET", "/open", [], [], ""), st, session::Loaded::None).unwrap().protected, false);
+  assert(body(site::matched(table, elsewhere, st, session::Loaded::None, site::Csrf { key: env.csrf, clock: env.clock }).unwrap_err()).contains("origin"), "origin");
+  assert_eq(site::matched(table, req("GET", "/open", [], [], ""), st, session::Loaded::None, site::Csrf { key: env.csrf, clock: env.clock }).unwrap().protected, false);
+}
+
+// The router's guard checks the form token too: a new protected POST route, with a live session
+// but no form token, is refused before its handler runs; with the session's token it matches.
+#[test]
+fn a_new_protected_route_needs_the_form_token(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let t = token_in(get(env, st, c, "/"));
+  let loaded = session::load(env.sessions, site::store(st.s), env.clock, c).unwrap();
+  assert(site::user_of(loaded).is_some(), "live session");
+  let table = [router::protected(router::post("/purge", site::Act::Delete))];
+  let bare = req("POST", "/purge", ["origin", "cookie", "content-type"], [APP, c, FORM], "");
+  let refused = site::matched(table, bare, st, loaded, site::Csrf { key: env.csrf, clock: env.clock });
+  assert_eq(refused.unwrap_err().status, 403);
+  assert(body(refused.unwrap_err()).contains("csrf: no token was sent"), "no token");
+  let other = req("POST", "/purge", ["origin", "cookie", "content-type"], [APP, c, FORM], "csrf_token=" + t + "x");
+  assert_eq(site::matched(table, other, st, loaded, site::Csrf { key: env.csrf, clock: env.clock }).unwrap_err().status, 403);
+  let sent = req("POST", "/purge", ["origin", "cookie", "content-type"], [APP, c, FORM], "csrf_token=" + t);
+  assert(site::matched(table, sent, st, loaded, site::Csrf { key: env.csrf, clock: env.clock }).unwrap().protected, "with the token");
 }
 
 #[test]
