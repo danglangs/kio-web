@@ -466,3 +466,15 @@ migrate.kio, token.kio: no change in authority
 ```
 
 Tests: app 29, worker 27, cli 3, token 1 as before; migrate 6 (one new). test.sh: 31 + 36 + 38 + 28 checks, as before. Mutants: `kio review` refuses a mutant inside a pinned dependency ("a dependency is tested where it is written"), so the ones that edited the queue's SQL are now hand mutants of libs/jobqueue, each failing its tests; the mutants files keep flow's own (headers, how `finish` and `q` use the library, routing, auth, paging, counts, `dead`, the schema gate, migration 2's statements): flow 4/4, api 6/6, cli 2/2, f14 3/3.
+
+# kio H84, a proved caller
+
+`flow::retry_at(attempts, now, limit) -> Option<Int>` is what `finish` records for a failed attempt, without the database: None when the job is dead, else when it is due. Its contract, proved by `kio check flow.kio --prove` (z3 4.15.3, `tools/install-z3.sh` in kiolang) from the contracts of `schema::queue` and `jobqueue::after_failure` alone, never their bodies:
+
+```
+#[requires(attempts >= 1 && limit >= 1 && now <= jobqueue::MAX_MS)]
+#[ensures(result.is_none() == (attempts >= limit))]
+#[ensures(match result { Some(t) => t >= now && t <= now + schema::queue().max_backoff_ms, None => true })]
+```
+
+`schema::queue` is now jobqueue's defaults as a literal with `#[ensures(jobqueue::limits_ok(result))]`, proved by unfolding `limits_ok` on it (a test holds it equal to `jobqueue::queue("jobs")`). vendor/jobqueue.kio is re-copied: its contracts require `limits_ok(q)` and `now <= MAX_MS` (kiolang upgrading.md), and `after_failure` is proved through `backoff`'s contract; `backoff` stays `tested` (its loop). Tests: worker 29 (`retry_at_is_what_finish_records`, and `retry_at_holds`, a property whose oracle is the contract). kiolang contracts.md "Stages 3-4 result" has the planted bugs and replacements.

@@ -4,6 +4,7 @@ mod sqlmigrate;
 mod schema;
 mod flow;
 mod admin;
+mod jobqueue;
 
 fn sig_of(key: Hmac, body: Bytes) -> Option<Str> {
     match key.sign(body) { Ok(m) => Some(m.to_hex()), Err(_) => None }
@@ -189,6 +190,20 @@ fn failure_retries_with_doubling_backoff_then_dies(db: Db) {
     assert(flow::finish(db, j3, Some("HTTP 500"), 3300, 3), "fail 3");
     assert_eq(job_line(db, "a"), "a|dead|3|3|4200|7300");
     assert_eq(flow::claim(db, 999999, LEASE, 3), None);
+}
+
+// kio H84: `retry_at` is the time `finish` records, and its contract (proved by `kio check flow.kio
+// --prove`) is this property's oracle; `schema::queue` is jobqueue's default queue, as a literal.
+#[test]
+fn retry_at_is_what_finish_records() {
+    assert_eq([flow::retry_at(1, 100, 3), flow::retry_at(2, 1200, 3), flow::retry_at(3, 3300, 3)], [Some(1100), Some(3200), None]);
+    assert_eq(flow::retry_at(13, 0, 20), Some(3600000));
+    assert_eq(schema::queue(), jobqueue::queue("jobs"));
+}
+
+#[test]
+fn retry_at_holds(attempts: Int, now: Int, limit: Int) {
+    flow::retry_at(attempts.within(1, 20), now.within(0, 1000000000000), limit.within(1, 10));
 }
 
 #[test]

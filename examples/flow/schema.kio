@@ -4,9 +4,14 @@
 mod sqlmigrate;
 mod jobqueue;
 
-// The job queue (libs/jobqueue, vendored since LIB25) in table `jobs`, with its defaults; the worker,
-// API and CLI set their lease and attempt limit on it.
-pub fn queue() -> jobqueue::Queue { jobqueue::queue("jobs") }
+// The job queue (libs/jobqueue, vendored since LIB25) in table `jobs`, with its defaults (a test holds
+// it equal to `jobqueue::queue("jobs")`); the worker, API and CLI set their lease and attempt limit
+// on it. A literal, so `kio check --prove` proves the `ensures` by unfolding `limits_ok` on it, and
+// `flow::retry_at` builds on that contract (kio H84).
+#[ensures(jobqueue::limits_ok(result))]
+pub fn queue() -> jobqueue::Queue {
+    jobqueue::Queue { table: "jobs", lease_ms: 30000, max_attempts: 5, backoff_ms: 1000, max_backoff_ms: 3600000 }
+}
 
 // jobqueue's migrations for table `jobs` are F1.3's table and F1.4's change byte for byte, so the
 // hashes databases recorded before LIB25 still match (migrate.kio's `the_migrations_are_f14s`).

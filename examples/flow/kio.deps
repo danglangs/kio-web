@@ -3,6 +3,6 @@ router  ../../vendor/router.kio  sha256:6a068e2f1610850702164d10d1ae9a9603748bd1
 # libs/sqlmigrate, vendored from kiolang (F1.4).
 sqlmigrate  ../../vendor/sqlmigrate.kio  sha256:f7d9507045c555ce35f2d026988859e2c8a18e95153fb7241e49b878bf2e4987
 # libs/jobqueue, vendored from kiolang (LIB25): the queue under flow.kio.
-jobqueue  ../../vendor/jobqueue.kio  sha256:63dc3c228365d4f715fc39bf55d5dbebfefd4b28082060832a75080a6f2ce2fd
+jobqueue  ../../vendor/jobqueue.kio  sha256:d8e2145213e5f12f398b36342f1f8098c139eaf317e39a85960cebab43319933
 # url: declared by router
 url  ../../vendor/url.kio  sha256:8a2c5e0ae520a365741e3fc8f15304f4a79abf5712b399ff20abcad80e6abaca

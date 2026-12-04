@@ -16,10 +16,17 @@ pub struct Row { seq: Int, id: Str, body: Str, state: State, attempts: Int, leas
 
 pub struct Counts { pending: Int, claimed: Int, retry: Int, done: Int, dead: Int }
 
+// What `fail` records for a failed attempt: the job's next state and when it is due again.
+pub struct Outcome { state: State, next_ms: Int }
+
 pub enum QErr { Invalid(Str), Db(DbErr) }
 
 // One statement and its parameters, for a caller's own `db.transaction`.
 pub struct Stmt { sql: Str, params: List<SqlValue> }
+
+// The latest `now` and the longest `max_backoff_ms` the contracts allow, 2^62 - 1 ms (146 million
+// years): `now + max_backoff_ms` fits in an Int, so a due time never overflows.
+pub const MAX_MS: Int = 4611686018427387903;
 
 const LOST: Str = "lease expired";
 const CANDIDATES: Int = 5;
@@ -43,7 +50,14 @@ pub fn check(q: Queue) -> Option<Str> {
     if q.lease_ms < 1 { return Some("lease_ms must be at least 1"); }
     if q.max_attempts < 1 { return Some("max_attempts must be at least 1"); }
     if q.backoff_ms < 0 || q.max_backoff_ms < q.backoff_ms { return Some("backoff must satisfy 0 <= backoff_ms <= max_backoff_ms"); }
+    if q.max_backoff_ms > MAX_MS { return Some("max_backoff_ms must be at most 4611686018427387903 (MAX_MS)"); }
     None
+}
+
+// The numbers `check` checks, without the table name: loop-free, so a proof can use it, and what
+// `backoff` and `after_failure` require (the name matters only at the database, where `check` runs).
+pub fn limits_ok(q: Queue) -> Bool {
+    q.lease_ms >= 1 && q.max_attempts >= 1 && q.backoff_ms >= 0 && q.backoff_ms <= q.max_backoff_ms && q.max_backoff_ms <= MAX_MS
 }
 
 pub fn states() -> List<State> { [State::Pending, State::Claimed, State::Retry, State::Done, State::Dead] }
@@ -97,6 +111,8 @@ fn valid(q: Queue) -> Result<Str, QErr> {
 fn db_err(e: DbErr) -> QErr { QErr::Db(e) }
 
 // The wait before attempt `attempts + 1`: backoff_ms doubled per earlier attempt, at most max_backoff_ms.
+#[requires(limits_ok(q) && attempts >= 0)]
+#[ensures(result >= q.backoff_ms && result <= q.max_backoff_ms)]
 pub fn backoff(q: Queue, attempts: Int) -> Int {
     let mut d = q.backoff_ms;
     for _i in 1..attempts {
@@ -156,13 +172,24 @@ pub fn done(db: Db, q: Queue, job: Job) -> Result<Bool, QErr> {
     Ok(n == 1)
 }
 
-// The attempt failed with `why`: retry after `backoff`, or dead at max_attempts. False (nothing
-// changed) when the lease is no longer the job's.
+// After attempt `attempts` of a job in `q` failed at `now`: dead at max_attempts, else retry
+// after `backoff`. The decision `fail` records, on its own so that it can be stated and tested.
+#[requires(limits_ok(q) && attempts >= 1 && now <= MAX_MS)]
+#[ensures(result.state == State::Dead || result.state == State::Retry)]
+#[ensures((result.state == State::Dead) == (attempts >= q.max_attempts))]
+#[ensures(result.next_ms >= now && result.next_ms <= now + q.max_backoff_ms)]
+pub fn after_failure(q: Queue, attempts: Int, now: Int) -> Outcome {
+    let state = if attempts >= q.max_attempts { State::Dead } else { State::Retry };
+    Outcome { state: state, next_ms: now + backoff(q, attempts) }
+}
+
+// The attempt failed with `why`: retry after `backoff`, or dead at max_attempts (`after_failure`).
+// False (nothing changed) when the lease is no longer the job's.
 pub fn fail(db: Db, q: Queue, job: Job, why: Str, now: Int) -> Result<Bool, QErr> {
     let t = valid(q)?;
-    let state = if job.attempts >= q.max_attempts { "dead" } else { "retry" };
+    let o = after_failure(q, job.attempts, now);
     let n = db.exec("UPDATE " + t + " SET state = ?, next_ms = ?, last_error = ? WHERE id = ? AND lease = ? AND state = 'claimed'",
-        [SqlValue::Text(state), SqlValue::Int(now + backoff(q, job.attempts)), SqlValue::Text(why), SqlValue::Text(job.id), SqlValue::Int(job.lease)]).map_err(db_err)?;
+        [SqlValue::Text(state_str(o.state)), SqlValue::Int(o.next_ms), SqlValue::Text(why), SqlValue::Text(job.id), SqlValue::Int(job.lease)]).map_err(db_err)?;
     Ok(n == 1)
 }
 

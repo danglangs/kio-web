@@ -9,7 +9,7 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 |---|---|
 | router.kio | kiolang `libs/router/router.kio` (LIB2); re-copied at LIB40, where it declares `mod url;`; re-copied at LIB42 (`redirect`, `unauthorized_because`); examples/filedrop; re-copied at LIB52 (`form`, `html_error`, `error_message`, `errors_with`); re-copied at LIB56 (`cookies`: every `Cookie` header joined; `add_header` for repeated `set-cookie`); re-copied at LIB63 (kiolang 2c561a6: `protected`, `dispatch_as`, `around`; used by examples/board and examples/shortlinks) |
 | sqlmigrate.kio | kiolang `libs/sqlmigrate/sqlmigrate.kio` (LIB8), used by examples/flow since F1.4; examples/filedrop |
-| jobqueue.kio | kiolang `libs/jobqueue/jobqueue.kio` (LIB25), the queue under examples/flow |
+| jobqueue.kio | kiolang `libs/jobqueue/jobqueue.kio` (LIB25), the queue under examples/flow; examples/monitor; re-copied at H84 (`limits_ok`, `MAX_MS`, `after_failure`'s proved contract; used by flow's `retry_at`) |
 | config.kio | kiolang `libs/config/config.kio` (LIB29, LIB32), used by examples/monitor (LIB31) and examples/etl; examples/filedrop; re-copied at LIB46 (`doc_str_list`, `doc_str_list_opt`) |
 | cron.kio | kiolang `libs/cron/cron.kio` (LIB22), used by examples/monitor; re-copied at L43, where it declares `mod datetime;` (datetime.kio, pinned in monitor's kio.deps `# datetime: declared by cron`) |
 | httpjson.kio | kiolang `libs/httpjson/httpjson.kio`, used by examples/monitor; re-copied at LIB40, where it declares `mod url;` |

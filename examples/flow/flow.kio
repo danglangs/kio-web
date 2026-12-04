@@ -59,6 +59,20 @@ fn job(j: jobqueue::Job) -> Job { Job { id: j.id, body: j.body, attempts: j.atte
 
 pub fn backoff_ms(attempts: Int) -> Int { jobqueue::backoff(schema::queue(), attempts) }
 
+// When a job whose attempt `attempts` failed at `now` is due again under attempt limit `limit`, or
+// None when it is dead: what `finish` records, without the database. Its contract is proved from
+// `schema::queue`'s and `jobqueue::after_failure`'s alone (`kio check flow.kio --prove`, kio H84).
+#[requires(attempts >= 1 && limit >= 1 && now <= jobqueue::MAX_MS)]
+#[ensures(result.is_none() == (attempts >= limit))]
+#[ensures(match result { Some(t) => t >= now && t <= now + schema::queue().max_backoff_ms, None => true })]
+pub fn retry_at(attempts: Int, now: Int, limit: Int) -> Option<Int> {
+    let o = jobqueue::after_failure(jobqueue::Queue { max_attempts: limit, ..schema::queue() }, attempts, now);
+    match o.state {
+        jobqueue::State::Dead => None,
+        _ => Some(o.next_ms),
+    }
+}
+
 // The request for one attempt: the key is the event id on every attempt.
 pub fn headers(job: Job) -> List<Str> {
     ["Content-Type: application/json", "Idempotency-Key: " + job.id]
