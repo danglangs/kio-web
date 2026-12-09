@@ -254,7 +254,7 @@ pub fn file(files: Dir, path: Str) -> Response {
     let name = strip_slash(path);
     if name.split("/").contains("..") { return not_found(); }
     match files.read(name) {
-        Ok(b) => respond(200, ctype(name), b),
+        Ok(b) => respond(200, content_type(name), b),
         // A missing, refused or escaping path is a 404, so a client cannot learn which paths exist.
         Err(IoErr::TooLarge) => text(500, "file too large"),
         Err(_) => not_found(),
@@ -265,7 +265,8 @@ pub fn strip_slash(path: Str) -> Str {
     path.strip_prefix("/").unwrap_or(path)
 }
 
-fn ctype(name: Str) -> Str {
+// The content type for a file name, by extension; unknown extensions are `application/octet-stream`.
+pub fn content_type(name: Str) -> Str {
     let parts = name.split(".");
     match parts[parts.len() - 1] {
         "html" => "text/html; charset=utf-8",
@@ -273,6 +274,12 @@ fn ctype(name: Str) -> Str {
         "js" => "text/javascript",
         "json" => "application/json",
         "txt" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
         _ => "application/octet-stream",
     }
 }

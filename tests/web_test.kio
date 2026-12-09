@@ -120,6 +120,10 @@ fn main() -> Int {
     }
     match web::dispatch_as(mixed, req("GET", "/nope/x", ""), false) { Ok(None) => {} _ => { return 54; } }
     match web::dispatch(mixed, req("POST", "/p", "")) { Some(_) => { return 55; } None => {} }
+    if web::content_type("notes.md") != "text/markdown; charset=utf-8" { return 56; }
+    if web::content_type("assets/logo.svg") != "image/svg+xml" { return 57; }
+    if web::content_type("inter.woff2") != "font/woff2" { return 58; }
+    if web::content_type("archive.tar.gz") != "application/octet-stream" { return 59; }
     0
 }
 

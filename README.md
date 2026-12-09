@@ -40,6 +40,7 @@ Write `mod web;` and list [web.kio](web.kio) in a `kio.deps` beside your app: a 
 | `html_escape(s)` | `s` safe in HTML text and quoted attributes (`& < > " '`) |
 | `json_str(s)` | a JSON string literal (`Json::Str(s).to_json()`: quotes, backslashes and control bytes escaped) |
 | `file(dir, name)` | serve a file from a granted `Dir`; a `..` segment is a 404 |
+| `content_type(name)` | the content type `file` sends for a name, by extension (html, css, js, json, txt, md, xml, svg, png, ico, woff2) |
 | `upgrade(msg)`, `ws_bearer(msg)` | a WebSocket's upgrade request as a `Request`; its `authorization: Bearer` token; see WebSockets |
 
 ## Routing
