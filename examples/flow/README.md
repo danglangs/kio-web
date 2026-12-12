@@ -143,7 +143,7 @@ Every place kio made this harder than it should be, and what I did.
 | retry | `next_ms = now + 1 s * 2^(attempts-1)`; dead instead when `attempts >= 5` |
 | claimed, lease expired | claimable again; dead (by the next claim) if `attempts >= 5` |
 
-Schema (F1.1's table, three columns added with defaults): `lease`, `lease_until`, `next_ms`. An F1.1 database made before F1.2 has no migration. Files: [worker.kio](worker.kio) (`main`, `deliver`), [flow.kio](flow.kio) (`claim`, `try_claim`, `finish`, `backoff_ms`, `headers`: plain values and `Db`, so tests drive them), [worker.grants](worker.grants), [dest.py](dest.py) (stand-in destination for `test.sh`).
+Schema (F1.1's table, three columns added with defaults): `lease`, `lease_until`, `next_ms`. An F1.1 database made before F1.2 has no migration. Files: [worker.kio](worker.kio) (`main`, `deliver`), [flow.kio](flow.kio) (`claim`, `try_claim`, `finish`, `backoff_ms`, `headers`: plain values and `Db`, so tests drive them), [worker.grants](worker.grants), [dest.py](dest.py) (stand-in destination for `test.sh` and `bench.sh`).
 
 The worker holds `db`, `now`, and `dest: Http` (POST only, `Authorization` injected by `--http-header dest=Authorization:env:DEST_AUTH`; the program never holds it). It has no `Incoming`, `Outgoing` or `Hmac`.
 
@@ -478,3 +478,23 @@ Tests: app 29, worker 27, cli 3, token 1 as before; migrate 6 (one new). test.sh
 ```
 
 `schema::queue` is now jobqueue's defaults as a literal with `#[ensures(jobqueue::limits_ok(result))]`, proved by unfolding `limits_ok` on it (a test holds it equal to `jobqueue::queue("jobs")`). vendor/jobqueue.kio is re-copied: its contracts require `limits_ok(q)` and `now <= MAX_MS` (kiolang upgrading.md), and `after_failure` is proved through `backoff`'s contract; `backoff` stays `tested` (its loop). Tests: worker 29 (`retry_at_is_what_finish_records`, and `retry_at_holds`, a property whose oracle is the contract). kiolang contracts.md "Stages 3-4 result" has the planted bugs and replacements.
+
+# kio LIB75, K workers
+
+The worker scales by running more of it: K processes on one database, each looping passes. Leases keep them apart (each claim is one conditional `UPDATE`; SQLite serializes the writes), so the program does not change.
+
+```
+while :; do DEST_AUTH=.. kio run worker.kio --grants worker.grants; sleep 1; done &   # once per worker
+```
+
+[bench.sh](bench.sh) `K [JOBS]` measures it: JOBS jobs (default 100) in a fresh database, [dest.py](dest.py) in `mixed` mode (0.3 s a POST, every 16th 2.5 s, past `POST_TIMEOUT_MS`, so retried after 1 s), K processes looping passes until no job is pending, claimed or retry (`--timeout 300`: one worker's pass over 100 jobs is longer than the grants' 20 s). `KIO=path/to/kio ./bench.sh 16`, M3 Max, kio 0.1.33 (e245a72d44f7, release), `nice -n 10`:
+
+| Workers | 1 | 4 | 16 |
+|---|---|---|---|
+| Wall | 43.7 s | 13.2 s | 6.0 s |
+| POSTs, applied | 106, 100 | 106, 100 | 106, 100 |
+| Jobs | 94 `done` on attempt 1, 6 on attempt 2 | same | same |
+
+No worker failed, no `Busy`, no job lost or applied twice. 16 workers give each job about its own completion: the wall is the slow POSTs' timeout and retry backoff plus process startup, not the sum of the POSTs. (kiolang next-2026-12.md section 1 measured 43.2, 13.0, 6.5 s; it replaces batching with `send_all` in one process, 14.7 s at 16.)
+
+`./test.sh` runs four workers at once on a fresh database of 40 jobs (destination `slow`, 0.3 s a POST): every worker exits 0, none reports busy or locked, 40 attempted between them and all four took part, every job is `done` on attempt 1, and the destination received and applied each exactly once (7 checks, about 4 s).

@@ -360,4 +360,33 @@ cw "upgraded counts" "$("$KIO" run cli.kio --db db="$up" --clock now --value cmd
 cw "dead after upgrade" "$("$KIO" run cli.kio --db db="$up" --clock now --value cmd=dead --json 2>/dev/null | python3 -c "$jv")" \
     '"u4" 5 attempts: not recorded (before schema 2)'
 echo "ok: $c cli and upgrade checks"
+
+# ---- LIB75: four workers on one database, 40 jobs (bench.sh measures 1, 4 and 16 over 100).
+k=0
+kdb=$store/k4.db
+migrate "$kdb" >/dev/null
+python3 - "$kdb" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+for i in range(40):
+    c.execute("INSERT INTO jobs (id, body, state, attempts, received_ms, next_ms) VALUES (?, ?, 'pending', 0, 0, 0)", ("q%d" % i, '{"id":"q%d"}' % i))
+c.commit()
+PY
+mode slow
+kp=
+for i in 1 2 3 4; do
+    ( "$KIO" run worker.kio --grants "$store/worker.grants" --db db="$kdb" --http dest=$dest_url \
+        >"$store/k$i" 2>"$store/k$i.err"; echo $? >"$store/k$i.rc" ) &
+    kp="$kp $!"
+done
+wait $kp
+kw() { [ "$2" = "$3" ] || { echo "FAIL $1: want '$3', got '$2'"; exit 1; }; k=$((k + 1)); }
+kw "every worker exited 0" "$(cat "$store"/k?.rc | tr '\n' ' ')" "0 0 0 0 "
+kw "no Busy" "$(cat "$store"/k?.err | grep -ci -e busy -e locked -e 'another writer' || true)" 0
+kw "40 attempted between them" "$(( $(tail -1 "$store/k1") + $(tail -1 "$store/k2") + $(tail -1 "$store/k3") + $(tail -1 "$store/k4") ))" 40
+kw "all four took part" "$(tail -qn1 "$store"/k? | grep -cx 0 || true)" 0
+kw "each job done on attempt 1" "$(python3 db.py "$kdb" "SELECT state, attempts, count(*) FROM jobs GROUP BY state, attempts")" "done|1|40"
+kw "each job posted once, applied once" "$(grep -E '^(RECV|APPLY) q[0-9]+( |$)' "$dlog" | awk '{print $1, $2}' | sort | uniq -c | awk '$1 == 1' | wc -l | tr -d ' ')" 80
+kw "no other post of them" "$(grep -cE '^(RECV|APPLY) q[0-9]+( |$)' "$dlog")" 80
+echo "ok: $k four-worker checks"
 status=0
