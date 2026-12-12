@@ -11,41 +11,33 @@ pub struct Settings {
 
 // ---- settings ----
 
-fn bad(d: config::Doc, path: Str, msg: Str) -> config::ConfigErr { config::err_at(d, path, "`" + path + "` " + msg) }
-
-fn int_in(d: config::Doc, path: Str, default: Int, lo: Int, hi: Int) -> Result<Int, config::ConfigErr> {
-  let n = config::doc_int_opt(d, path)?.unwrap_or(default);
-  if n < lo || n > hi { return Err(bad(d, path, "must be " + lo.to_str() + " to " + hi.to_str())); }
-  Ok(n)
-}
-
 // A list of `type/subtype` strings, lowercase, without parameters.
 fn types(d: config::Doc, path: Str) -> Result<List<Str>, config::ConfigErr> {
   let ts = config::doc_str_list_opt(d, path)?.unwrap_or([]);
   for t in ts {
-    if !valid_type(t) { return Err(bad(d, path, "has `" + t + "`: write a lowercase `type/subtype` without parameters")); }
+    if !valid_type(t) { return Err(config::bad(d, path, "has `" + t + "`: write a lowercase `type/subtype` without parameters")); }
   }
   Ok(ts)
 }
 
 fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
   // libs/session's bounds: idle 2 minutes to 365 days, absolute from idle to 365 days.
-  let idle_s = int_in(d, "session.idle_s", 1800, 120, 31536000)?;
-  let absolute_s = int_in(d, "session.absolute_s", 28800, idle_s, 31536000)?;
+  let idle_s = config::doc_int_in(d, "session.idle_s", 1800, 120, 31536000)?;
+  let absolute_s = config::doc_int_in(d, "session.absolute_s", 28800, idle_s, 31536000)?;
   Ok(Settings {
-    max_bytes: int_in(d, "files.max_bytes", 262144, 1, 1000000)?,
-    max_files: int_in(d, "files.max_files", 8, 1, 100)?,
-    max_total: int_in(d, "files.max_total", 327680, 1, 1000000)?,
-    max_put: int_in(d, "files.max_put", 33554432, 1, 1073741824)?,
+    max_bytes: config::doc_int_in(d, "files.max_bytes", 262144, 1, 1000000)?,
+    max_files: config::doc_int_in(d, "files.max_files", 8, 1, 100)?,
+    max_total: config::doc_int_in(d, "files.max_total", 327680, 1, 1000000)?,
+    max_put: config::doc_int_in(d, "files.max_put", 33554432, 1, 1073741824)?,
     types: types(d, "files.types")?,
     idle_s: idle_s,
     absolute_s: absolute_s,
     issuer: config::doc_str(d, "auth.issuer")?,
     audience: config::doc_str(d, "auth.audience")?,
-    user_burst: int_in(d, "limits.user_burst", 60, 1, 100000)?,
-    user_per_s: int_in(d, "limits.user_per_s", 10, 1, 100000)?,
-    anon_burst: int_in(d, "limits.anon_burst", 10, 1, 100000)?,
-    anon_per_s: int_in(d, "limits.anon_per_s", 1, 1, 100000)?,
+    user_burst: config::doc_int_in(d, "limits.user_burst", 60, 1, 100000)?,
+    user_per_s: config::doc_int_in(d, "limits.user_per_s", 10, 1, 100000)?,
+    anon_burst: config::doc_int_in(d, "limits.anon_burst", 10, 1, 100000)?,
+    anon_per_s: config::doc_int_in(d, "limits.anon_per_s", 1, 1, 100000)?,
   })
 }
 

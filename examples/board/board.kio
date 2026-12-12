@@ -14,23 +14,15 @@ pub struct Settings {
 
 // ---- settings ----
 
-fn bad(d: config::Doc, path: Str, msg: Str) -> config::ConfigErr { config::err_at(d, path, "`" + path + "` " + msg) }
-
-fn int_in(d: config::Doc, path: Str, default: Int, lo: Int, hi: Int) -> Result<Int, config::ConfigErr> {
-  let n = config::doc_int_opt(d, path)?.unwrap_or(default);
-  if n < lo || n > hi { return Err(bad(d, path, "must be " + lo.to_str() + " to " + hi.to_str())); }
-  Ok(n)
-}
-
 // Origins as libs/csrf compares them: `http(s)://host[:port]`, no path. Absent: `[]`, the
 // request's own Host (`site.scheme`).
 fn origins(d: config::Doc, path: Str) -> Result<List<Str>, config::ConfigErr> {
   let Some(os) = config::doc_str_list_opt(d, path)? else { return Ok([]); };
-  if os.len() == 0 { return Err(bad(d, path, "must name at least one origin, as `https://board.example` (or leave it out to take the request's Host)")); }
+  if os.len() == 0 { return Err(config::bad(d, path, "must name at least one origin, as `https://board.example` (or leave it out to take the request's Host)")); }
   for o in os {
     let rest = o.strip_prefix("https://").unwrap_or(o.strip_prefix("http://").unwrap_or(""));
     if rest == "" || rest.contains("/") || rest.contains("?") || rest.contains("#") || rest.contains("@") {
-      return Err(bad(d, path, "has `" + o + "`: write `https://host` or `http://host:port`, without a path"));
+      return Err(config::bad(d, path, "has `" + o + "`: write `https://host` or `http://host:port`, without a path"));
     }
   }
   Ok(os)
@@ -40,14 +32,14 @@ fn origins(d: config::Doc, path: Str) -> Result<List<Str>, config::ConfigErr> {
 // behind a TLS proxy.
 fn scheme(d: config::Doc, path: Str) -> Result<Str, config::ConfigErr> {
   let x = config::doc_str_opt(d, path)?.unwrap_or("http");
-  if x != "http" && x != "https" { return Err(bad(d, path, "must be `http` or `https`")); }
+  if x != "http" && x != "https" { return Err(config::bad(d, path, "must be `http` or `https`")); }
   Ok(x)
 }
 
 fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
   // libs/session's bounds: idle 2 minutes to 365 days, absolute from idle to 365 days.
-  let idle_s = int_in(d, "session.idle_s", 1800, 120, 31536000)?;
-  let absolute_s = int_in(d, "session.absolute_s", 43200, idle_s, 31536000)?;
+  let idle_s = config::doc_int_in(d, "session.idle_s", 1800, 120, 31536000)?;
+  let absolute_s = config::doc_int_in(d, "session.absolute_s", 43200, idle_s, 31536000)?;
   Ok(Settings {
     title: config::doc_str_opt(d, "site.title")?.unwrap_or("board"),
     origins: origins(d, "site.origins")?,
@@ -58,17 +50,17 @@ fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
     moderators: config::doc_str_list_opt(d, "auth.moderators")?.unwrap_or([]),
     idle_s: idle_s,
     absolute_s: absolute_s,
-    csrf_max_age_s: int_in(d, "session.csrf_max_age_s", 3600, 60, 86400)?,
-    max_title: int_in(d, "posts.max_title", 120, 1, 1000)?,
+    csrf_max_age_s: config::doc_int_in(d, "session.csrf_max_age_s", 3600, 60, 86400)?,
+    max_title: config::doc_int_in(d, "posts.max_title", 120, 1, 1000)?,
     // A post is rendered once, when it is written: at most 8,000 fuel a byte of Markdown (libs/markdown's
     // bound N), so 4,000 bytes take 32 M, and with the rest of the request 34 M (server.grants' --fuel).
-    max_body: int_in(d, "posts.max_body", 4000, 1, 4000)?,
-    threads_per_page: int_in(d, "posts.threads_per_page", 30, 1, 200)?,
-    posts_per_page: int_in(d, "posts.posts_per_page", 20, 1, 100)?,
-    burst: int_in(d, "limits.burst", 60, 1, 100000)?,
-    per_s: int_in(d, "limits.per_s", 10, 1, 100000)?,
-    post_burst: int_in(d, "limits.post_burst", 5, 1, 100000)?,
-    post_every_s: int_in(d, "limits.post_every_s", 10, 1, 86400)?,
+    max_body: config::doc_int_in(d, "posts.max_body", 4000, 1, 4000)?,
+    threads_per_page: config::doc_int_in(d, "posts.threads_per_page", 30, 1, 200)?,
+    posts_per_page: config::doc_int_in(d, "posts.posts_per_page", 20, 1, 100)?,
+    burst: config::doc_int_in(d, "limits.burst", 60, 1, 100000)?,
+    per_s: config::doc_int_in(d, "limits.per_s", 10, 1, 100000)?,
+    post_burst: config::doc_int_in(d, "limits.post_burst", 5, 1, 100000)?,
+    post_every_s: config::doc_int_in(d, "limits.post_every_s", 10, 1, 86400)?,
   })
 }
 

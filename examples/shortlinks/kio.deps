@@ -1,6 +1,6 @@
 # kiolang libs/, vendored unchanged (../../vendor/README.md). One file serves every program here;
 # a name a program does not declare is ignored.
-config      ../../vendor/config.kio  sha256:1cb13b05eef0f98a6b5215a7e9504e0e9cb01b800e676919eee9550592f01381
+config      ../../vendor/config.kio  sha256:6efd3e24f31cd196ade59cce5bdb976caa3a372bd2530f136d3963c645848750
 sqlmigrate  ../../vendor/sqlmigrate.kio  sha256:f7d9507045c555ce35f2d026988859e2c8a18e95153fb7241e49b878bf2e4987
 url         ../../vendor/url.kio  sha256:8a2c5e0ae520a365741e3fc8f15304f4a79abf5712b399ff20abcad80e6abaca
 encoding    ../../vendor/encoding.kio  sha256:ae870d586e7af2575877100f0d03e256a59d28a0ece375ccf5db14d1d9e1bc66

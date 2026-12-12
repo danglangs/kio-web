@@ -20,9 +20,6 @@ pub struct Check { at_ms: Int, ok: Bool, status: Int, ms: Int, tries: Int, error
 
 // ---- settings ----
 
-// `msg` about `path`, at the line and column where monitor.toml writes it.
-fn bad(d: config::Doc, path: Str, msg: Str) -> config::ConfigErr { config::err_at(d, path, "`" + path + "` " + msg) }
-
 // A name is used in URLs and job ids: 1-32 of `a-z 0-9 - _`.
 fn valid_name(s: Str) -> Bool {
   let b = s.to_bytes();
@@ -50,54 +47,50 @@ fn target(d: config::Doc, p: Str) -> Result<Target, config::ConfigErr> {
   let name = config::doc_str(d, p + "name")?;
   let url = config::doc_str(d, p + "url")?;
   let schedule = config::doc_str(d, p + "schedule")?;
-  let timeout_ms = config::doc_int_opt(d, p + "timeout_ms")?.unwrap_or(2000);
-  if !valid_name(name) { return Err(bad(d, p + "name", "must be 1-32 of a-z 0-9 - _, found `" + name + "`")); }
-  if !valid_url(url) { return Err(bad(d, p + "url", "must be http(s)://host/path with no space, `@`, `..` or `#`, found `" + url + "`")); }
-  if timeout_ms < 1 || timeout_ms > 10000 { return Err(bad(d, p + "timeout_ms", "must be 1 to 10000")); }
-  let c = cron::parse(schedule).map_err(|e| bad(d, p + "schedule", cron::err_text(e)))?;
+  if !valid_name(name) { return Err(config::bad(d, p + "name", "must be 1-32 of a-z 0-9 - _, found `" + name + "`")); }
+  if !valid_url(url) { return Err(config::bad(d, p + "url", "must be http(s)://host/path with no space, `@`, `..` or `#`, found `" + url + "`")); }
+  let timeout_ms = config::doc_int_in(d, p + "timeout_ms", 2000, 1, 10000)?;
+  let c = cron::parse(schedule).map_err(|e| config::bad(d, p + "schedule", cron::err_text(e)))?;
   Ok(Target { name: name, url: url, schedule: schedule, cron: c, timeout_ms: timeout_ms, expect: config::doc_str_opt(d, p + "expect")? })
 }
 
 // `api.keys_sha256`: optional, each 64 lowercase hex digits.
 fn keys(d: config::Doc) -> Result<List<Str>, config::ConfigErr> {
   let Some(v) = config::get(d.json, "api.keys_sha256") else { return Ok([]); };
-  let Some(xs) = v.as_list() else { return Err(bad(d, "api.keys_sha256", "must be an array of strings")); };
+  let Some(xs) = v.as_list() else { return Err(config::bad(d, "api.keys_sha256", "must be an array of strings")); };
   let mut out: List<Str> = [];
   for i in 0..xs.len() {
     let k = config::doc_str(d, "api.keys_sha256." + i.to_str())?;
-    if k.len() != 64 || k.from_hex().is_none() || k.to_lowercase() != k { return Err(bad(d, "api.keys_sha256." + i.to_str(), "is not 64 lowercase hex digits")); }
+    if k.len() != 64 || k.from_hex().is_none() || k.to_lowercase() != k { return Err(config::bad(d, "api.keys_sha256." + i.to_str(), "is not 64 lowercase hex digits")); }
     out.push(k);
   }
   Ok(out)
 }
 
 fn read(d: config::Doc) -> Result<Settings, config::ConfigErr> {
-  let Some(list) = config::doc_required(d, "targets")?.as_list() else { return Err(bad(d, "targets", "must be an array of tables")); };
-  if list.len() == 0 { return Err(bad(d, "targets", "is empty: add a [[targets]] table")); }
+  let Some(list) = config::doc_required(d, "targets")?.as_list() else { return Err(config::bad(d, "targets", "must be an array of tables")); };
+  if list.len() == 0 { return Err(config::bad(d, "targets", "is empty: add a [[targets]] table")); }
   let mut targets: List<Target> = [];
   let mut names: List<Str> = [];
   for i in 0..list.len() {
     let p = "targets." + i.to_str() + ".";
     let t = target(d, p)?;
-    if names.contains(t.name) { return Err(bad(d, p + "name", "`" + t.name + "` is used twice")); }
+    if names.contains(t.name) { return Err(config::bad(d, p + "name", "`" + t.name + "` is used twice")); }
     names.push(t.name);
     targets.push(t);
   }
   let s = Settings {
     title: config::doc_str(d, "monitor.title")?,
     intro: config::doc_str_opt(d, "monitor.intro")?.unwrap_or(""),
-    alert_after: config::doc_int_opt(d, "monitor.alert_after")?.unwrap_or(2),
-    history: config::doc_int_opt(d, "monitor.history")?.unwrap_or(20),
+    alert_after: config::doc_int_in(d, "monitor.alert_after", 2, 1, 100)?,
+    history: config::doc_int_in(d, "monitor.history", 20, 1, 100)?,
     alert_path: config::doc_str(d, "alerts.path")?,
     audience: config::doc_str(d, "alerts.audience")?,
-    ttl_s: config::doc_int_opt(d, "alerts.ttl_s")?.unwrap_or(300),
+    ttl_s: config::doc_int_in(d, "alerts.ttl_s", 300, 1, 86400)?,
     api_keys: keys(d)?,
     targets: targets,
   };
-  if s.alert_after < 1 || s.alert_after > 100 { return Err(bad(d, "monitor.alert_after", "must be 1 to 100")); }
-  if s.history < 1 || s.history > 100 { return Err(bad(d, "monitor.history", "must be 1 to 100")); }
-  if !valid_path(s.alert_path) { return Err(bad(d, "alerts.path", "must start with / and hold no space, `..` or `#`")); }
-  if s.ttl_s < 1 || s.ttl_s > 86400 { return Err(bad(d, "alerts.ttl_s", "must be 1 to 86400")); }
+  if !valid_path(s.alert_path) { return Err(config::bad(d, "alerts.path", "must start with / and hold no space, `..` or `#`")); }
   Ok(s)
 }
 
