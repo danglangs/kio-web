@@ -223,6 +223,48 @@ fn an_alert_commits_with_its_state(db: Db, target: Http, clock: Clock, rng: Rng,
   assert_eq(jobqueue::counts(db, monitor::queue()).unwrap().pending, 1);
 }
 
+// Every due target is probed at once and retried in rounds: one that times out on every try holds
+// up no other, a round sleeps its largest backoff once (so targets failing together share each
+// wait), and each target is recorded in config order.
+fn last_check(db: Db, name: Str) -> monitor::Check { monitor::recent(db, name, 1).unwrap()[0] }
+
+#[test]
+fn targets_are_probed_at_once_in_rounds(db: Db, target: Http, clock: Clock, rng: Rng, out: Log) {
+  migrated(db);
+  let s = settings(tgt("slow", on_a("/slow"), "* * * * *") + tgt("ok", on_a("/ok"), "* * * * *") + "expect = \"ok\"\n"
+    + tgt("flaky", on_a("/flaky"), "* * * * *") + tgt("down", on_a("/down"), "* * * * *"));
+  let before = clock.now_ms();
+  let p = check::pass(db, target, clock, rng, out, s).unwrap();
+  let took = clock.now_ms() - before;
+  assert_eq(p.checked, ["slow unknown", "ok up", "flaky up", "down unknown"]);
+  assert_eq(last_check(db, "slow").error, "timed out (3 tries, out of tries)");
+  assert_eq([last_check(db, "slow").tries, last_check(db, "down").tries, last_check(db, "ok").tries, last_check(db, "flaky").tries, last_check(db, "flaky").status], [3, 3, 1, 2, 200]);
+  // Three rounds, two sleeps (197 ms, at most the first backoff 250, then 297, at most 500): the
+  // clock moved only by the waits the targets share, not by each target's own.
+  assert_eq([last_check(db, "ok").ms, last_check(db, "flaky").ms, last_check(db, "slow").ms, last_check(db, "down").ms, took], [0, 197, 494, 494, 494]);
+  assert_eq(last_check(db, "ok").at_ms, before);
+  assert_eq(last_check(db, "down").at_ms, before);
+  clock.sleep_ms(60000);
+  assert_eq(check::pass(db, target, clock, rng, out, s).unwrap().alerts, ["slow:1 down", "down:1 down"]);
+}
+
+// 70 due targets, 12 of them hanging: two `send_all` calls a round (64, then 6), every target
+// recorded within the retry deadline.
+#[test]
+fn every_due_target_is_checked(db: Db, target: Http, clock: Clock, rng: Rng, out: Log) {
+  migrated(db);
+  let mut ts = "";
+  for i in 0..70 { ts = ts + tgt("t" + i.to_str(), on_a(if i % 6 == 0 { "/slow" } else { "/ok" }), "* * * * *"); }
+  let p = check::pass(db, target, clock, rng, out, settings(ts)).unwrap();
+  assert_eq(p.checked.len(), 70);
+  for i in 0..70 {
+    let c = monitor::recent(db, "t" + i.to_str(), 1).unwrap()[0];
+    assert_eq(p.checked[i], "t" + i.to_str() + if i % 6 == 0 { " unknown" } else { " up" });
+    assert_eq(c.tries, if i % 6 == 0 { 3 } else { 1 });
+    assert(c.ms < 8000, "within the deadline");
+  }
+}
+
 // ---- alert delivery against a fake webhook
 
 fn record_of(sent: Dir, name: Str) -> Str { sent.read(name).unwrap().to_str() }

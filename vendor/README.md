@@ -12,9 +12,9 @@ then `kio deps repin .` at the top of the tree (every `kio.deps`, libraries befo
 | jobqueue.kio | kiolang `libs/jobqueue/jobqueue.kio` (LIB25), the queue under examples/flow; examples/monitor; re-copied at H84 (`limits_ok`, `MAX_MS`, `after_failure`'s proved contract; used by flow's `retry_at`) |
 | config.kio | kiolang `libs/config/config.kio` (LIB29, LIB32), used by examples/monitor (LIB31) and examples/etl; examples/filedrop; re-copied at LIB46 (`doc_str_list`, `doc_str_list_opt`) |
 | cron.kio | kiolang `libs/cron/cron.kio` (LIB22), used by examples/monitor; re-copied at L43, where it declares `mod datetime;` (datetime.kio, pinned in monitor's kio.deps `# datetime: declared by cron`) |
-| httpjson.kio | kiolang `libs/httpjson/httpjson.kio`, used by examples/monitor; re-copied at LIB40, where it declares `mod url;` |
+| httpjson.kio | kiolang `libs/httpjson/httpjson.kio`, used by examples/monitor; re-copied at LIB40, where it declares `mod url;`; re-copied at LIB73 (kiolang a120515, LIB72: `get_text_all`, monitor's probes in rounds) |
 | url.kio | kiolang `libs/url/url.kio` (LIB40), declared by router and httpjson; pinned by flow, monitor and etl (`# url: declared by router`); used directly by examples/shortlinks (LIB41); re-copied at LIB42 (`normalize`, `parse_http`); re-copied at LIB52 (`form_parse`) |
-| retry.kio | kiolang `libs/retry/retry.kio`, used by examples/monitor |
+| retry.kio | kiolang `libs/retry/retry.kio`, used by examples/monitor; re-copied at LIB73 (kiolang a120515, LIB72: `decide`, `failed` unchanged in behaviour) |
 | jwt.kio | kiolang `libs/jwt/jwt.kio` (LIB28), used by examples/monitor and examples/shortlinks; examples/filedrop |
 | template.kio | kiolang `libs/template/template.kio`, used by examples/monitor; examples/board; re-copied at LIB52 (`render_in`) |
 | markdown.kio | kiolang `libs/markdown/markdown.kio`, used by examples/monitor; examples/board; re-copied at P23 (worst case 4,306 -> 1,455 fuel a byte) and LIB53 (emphasis no longer crosses a link's bounds); re-copied at P25, LIB55 and P26 (kiolang 476eca6): fuel a byte tested to at most N = 8,000 for any input (costliest found, tabbed list items, about 6,200), nesting capped at 8 levels, lazy lines decided once for all levels |

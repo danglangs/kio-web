@@ -20,6 +20,9 @@ GET /flaky
 GET /down
 unreachable
 ---
+GET /slow
+timeout
+---
 GET /degraded
 200
 

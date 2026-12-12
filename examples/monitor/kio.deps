@@ -2,8 +2,8 @@
 # a name a program does not declare is ignored.
 config      ../../vendor/config.kio  sha256:1cb13b05eef0f98a6b5215a7e9504e0e9cb01b800e676919eee9550592f01381
 cron        ../../vendor/cron.kio  sha256:b12c9491569ba95508f9a8dde587b505893b1064bdbcb6f398f049051d88f62a
-httpjson    ../../vendor/httpjson.kio  sha256:7d5f746a8b1a53dcc38dcdee4229093235b0af6b71ecc0eb1716a508300d52db
-retry       ../../vendor/retry.kio  sha256:9ac1168ba61aebfa311ef59d8b86bfc80a37a5298a2ed0e27c9c58f911d2e7ad
+httpjson    ../../vendor/httpjson.kio  sha256:4698787f8a932b6a53f7bd21e7e3817949b8c22b5984ab667c97126d85f0fb86
+retry       ../../vendor/retry.kio  sha256:568b6d27d5ba877a6bd754adeb60ba7e942cd90adc266bf454de6cf94d206b15
 sqlmigrate  ../../vendor/sqlmigrate.kio  sha256:f7d9507045c555ce35f2d026988859e2c8a18e95153fb7241e49b878bf2e4987
 jobqueue    ../../vendor/jobqueue.kio  sha256:d8e2145213e5f12f398b36342f1f8098c139eaf317e39a85960cebab43319933
 jwt         ../../vendor/jwt.kio  sha256:cf6df96888f7c436842178bd5772e7e21a8ee31be28aa1dfe1aca4871c423d61

@@ -1,6 +1,7 @@
-// One pass of the checker: each target whose schedule fired since its last check is probed
-// (httpjson `get_text`, retried with libs/retry); the check, the target's new state and, for a change
-// of state (down, or up again), its alert are written in one transaction.
+// One pass of the checker: every target whose schedule fired since its last check is probed at
+// once (httpjson `get_text_all`, retried in rounds with libs/retry `decide`); per target, the
+// check, its new state and, for a change of state (down, or up again), its alert are written in
+// one transaction.
 // Roots that declare `mod check;` also declare monitor's modules and `mod httpjson; mod retry; mod log;`.
 mod cron;
 mod jobqueue;
@@ -58,28 +59,69 @@ fn judge(t: monitor::Target, r: httpjson::Raw) -> Option<Str> {
   if got == want { None } else { Some("`status` is `" + got + "`, expected `" + want + "`") }
 }
 
-// GET the target's URL, retrying what httpjson calls retryable (no answer, 408, 429, 5xx).
-pub fn probe(target: Http, t: monitor::Target, clock: Clock, rng: Rng) -> monitor::Check {
+fn failure(err: httpjson::Error, why: retry::Reason, last: retry::State, started: Int, now: Int) -> monitor::Check {
+  let msg = httpjson::err_to_str(err) + " (" + last.tries.to_str() + " tries, " + retry::reason_str(why) + ")";
+  monitor::Check { at_ms: started, ok: false, status: status_of(err), ms: now - started, tries: last.tries, error: msg }
+}
+
+// GET every target's URL at once (httpjson `get_text_all`: `send_all` in calls of at most 64),
+// retrying in rounds what httpjson calls retryable (no answer, 408, 429, 5xx): a round sends every
+// target still trying, each with its own timeout cut to its deadline, then sleeps the largest
+// backoff of its retries once. One check per target, in `ts` order.
+pub fn probe_all(target: Http, ts: List<monitor::Target>, clock: Clock, rng: Rng) -> List<monitor::Check> {
   let p = policy();
   let started = clock.now_ms();
-  let mut st = retry::start(clock);
-  loop {
-    let c = httpjson::with_timeout(httpjson::client(), retry::timeout_ms(p, st, t.timeout_ms, clock));
-    let err = match httpjson::get_text(target, c, t.url) {
-      Ok(r) => {
-        let why = judge(t, r);
-        return monitor::Check { at_ms: started, ok: why.is_none(), status: r.status, ms: clock.now_ms() - started, tries: st.tries, error: why.unwrap_or("") };
+  let mut out: List<monitor::Check> = [];
+  let mut sts: List<retry::State> = [];
+  let mut errs: List<httpjson::Error> = [];
+  let mut live: List<Int> = [];
+  for i in 0..ts.len() {
+    out.push(monitor::Check { at_ms: started, ok: false, status: 0, ms: 0, tries: 0, error: "" });
+    sts.push(retry::start(clock));
+    errs.push(httpjson::Error::Http(HttpErr::Invalid));
+    live.push(i);
+  }
+  while live.len() > 0 {
+    let mut sent: List<Int> = [];
+    let mut paths: List<Str> = [];
+    let mut timeouts: List<Int> = [];
+    for i in live {
+      if retry::remaining_ms(p, sts[i], clock).unwrap_or(1) <= 0 {
+        out[i] = failure(errs[i], retry::Reason::Deadline, sts[i], started, clock.now_ms());
+        continue;
       }
-      Err(e) => e,
-    };
-    match retry::failed(p, st, err, httpjson::retryable, clock, rng) {
-      retry::Next::Retry(n) => st = n,
-      retry::Next::Stop(why, last) => {
-        let msg = httpjson::err_to_str(err) + " (" + last.tries.to_str() + " tries, " + retry::reason_str(why) + ")";
-        return monitor::Check { at_ms: started, ok: false, status: status_of(err), ms: clock.now_ms() - started, tries: last.tries, error: msg };
+      sent.push(i);
+      paths.push(ts[i].url);
+      timeouts.push(retry::timeout_ms(p, sts[i], ts[i].timeout_ms, clock));
+    }
+    let rs = httpjson::get_text_all(target, httpjson::client(), paths, timeouts);
+    let now = clock.now_ms();
+    let mut kept: List<Int> = [];
+    let mut wait = 0;
+    for j in 0..sent.len() {
+      let i = sent[j];
+      let err = match rs[j] {
+        Ok(r) => {
+          let why = judge(ts[i], r);
+          out[i] = monitor::Check { at_ms: started, ok: why.is_none(), status: r.status, ms: now - started, tries: sts[i].tries, error: why.unwrap_or("") };
+          continue;
+        }
+        Err(e) => e,
+      };
+      match retry::decide(p, sts[i], err, httpjson::retryable, now, rng) {
+        retry::Next::Retry(n) => {
+          sts[i] = n;
+          errs[i] = err;
+          wait = wait.max(n.last_wait_ms);
+          kept.push(i);
+        }
+        retry::Next::Stop(why, last) => out[i] = failure(err, why, last, started, now),
       }
     }
+    retry::sleep(clock, wait);
+    live = kept;
   }
+  out
 }
 
 pub fn alert_body(t: monitor::Target, o: Outcome, c: monitor::Check) -> Json {
@@ -104,17 +146,25 @@ pub fn record(db: Db, name: Str, c: monitor::Check, s: monitor::Status, alert: O
 
 pub struct Pass { checked: List<Str>, alerts: List<Str> }
 
-// Probe every due target. A change's alert, under the id `<target>:<transitions>`, commits with
-// the state that records the change, so an alert is neither lost nor doubled.
+// Probe every due target at once (`probe_all`), then record each in config order. A change's alert,
+// under the id `<target>:<transitions>`, commits with the state that records the change, so an
+// alert is neither lost nor doubled.
 pub fn pass(db: Db, target: Http, clock: Clock, rng: Rng, out: Log, s: monitor::Settings) -> Result<Pass, Str> {
   let lg = log::logger(log::Format::Logfmt, log::Level::Info);
-  let mut checked: List<Str> = [];
-  let mut alerts: List<Str> = [];
+  let now = clock.now_ms();
+  let mut ts: List<monitor::Target> = [];
+  let mut lasts: List<Option<monitor::Status>> = [];
   for t in s.targets {
     let last = monitor::status(db, t.name).map_err(|e| "reading " + t.name + ": " + e.to_str())?;
-    if !due(t, last, clock.now_ms()) { continue; }
-    let c = probe(target, t, clock, rng);
-    let o = next(last, t.name, c.ok, c.at_ms, s.alert_after);
+    if due(t, last, now) { ts.push(t); lasts.push(last); }
+  }
+  let cs = probe_all(target, ts, clock, rng);
+  let mut checked: List<Str> = [];
+  let mut alerts: List<Str> = [];
+  for i in 0..ts.len() {
+    let t = ts[i];
+    let c = cs[i];
+    let o = next(lasts[i], t.name, c.ok, c.at_ms, s.alert_after);
     let id = t.name + ":" + o.status.transitions.to_str();
     let mut job: Option<jobqueue::Stmt> = None;
     if o.event.is_some() {

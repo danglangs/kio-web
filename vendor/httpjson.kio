@@ -90,6 +90,29 @@ pub fn get_text(api: Http, c: Client, path: Str) -> Result<Raw, Error> {
   decode_raw(api.send("GET", path, headers(c, ""), "".to_bytes(), c.timeout_ms))
 }
 
+// `get_text` of each `paths[i]` with timeout `timeouts_ms[i]` (0: the host's 10 s), all at once:
+// `send_all` in calls of at most 64, in order; result `i` is path `i`'s. Lists of unequal length
+// send nothing and give `Http(Invalid)` for each path.
+pub fn get_text_all(api: Http, c: Client, paths: List<Str>, timeouts_ms: List<Int>) -> List<Result<Raw, Error>> {
+  let mut out: List<Result<Raw, Error>> = [];
+  if paths.len() != timeouts_ms.len() {
+    for _ in paths { out.push(Err(Error::Http(HttpErr::Invalid))); }
+    return out;
+  }
+  let hs = headers(c, "");
+  let mut i = 0;
+  while i < paths.len() {
+    let end = (i + 64).min(paths.len());
+    let mut reqs: List<HttpRequest> = [];
+    for j in i..end {
+      reqs.push(HttpRequest { method: "GET", path: paths[j], headers: hs, body: "".to_bytes(), timeout_ms: timeouts_ms[j] });
+    }
+    for r in api.send_all(reqs) { out.push(decode_raw(r)); }
+    i = end;
+  }
+  out
+}
+
 // What `send` returned, as a Raw (any 2xx) or an Error.
 pub fn decode_raw(r: Result<HttpResponse, HttpErr>) -> Result<Raw, Error> {
   let res = match r { Ok(res) => res, Err(e) => return Err(Error::Http(e)) };
@@ -122,13 +145,15 @@ pub fn retryable(e: Error) -> Bool {
   }
 }
 
-// `get` in libs/retry's loop: a `retryable` failure is tried again after `p`'s backoff, slept on
-// `clock` with jitter from `rng`, each try's timeout (`c.timeout_ms`) cut to what is left of the
-// deadline; once `p` stops, the last error.
-pub fn get_retrying(api: Http, c: Client, path: Str, p: retry::Policy, clock: Clock, rng: Rng) -> Result<Reply, Error> {
+// `op(api, c, path)` in libs/retry's loop: a `retryable` failure is tried again after `p`'s
+// backoff, slept on `clock` with jitter from `rng`, each try's timeout (`c.timeout_ms`) cut to
+// what is left of the deadline; once `p` stops, the last error. `op` is a verb of this library
+// (`get`, `delete`, `get_text`) or a closure around one (`|a, c, p| put(a, c, p, body)`): this
+// function sends nothing itself (its line: `api via op`), the caller's line names the verb.
+pub fn retrying<T>(op: fn(Http, Client, Str) -> Result<T, Error>, api: Http, c: Client, path: Str, p: retry::Policy, clock: Clock, rng: Rng) -> Result<T, Error> {
   let mut st = retry::start(clock);
   loop {
-    let err = match get(api, with_timeout(c, retry::timeout_ms(p, st, c.timeout_ms, clock)), path) {
+    let err = match op(api, with_timeout(c, retry::timeout_ms(p, st, c.timeout_ms, clock)), path) {
       Ok(r) => return Ok(r),
       Err(e) => e,
     };
@@ -137,6 +162,11 @@ pub fn get_retrying(api: Http, c: Client, path: Str, p: retry::Policy, clock: Cl
       retry::Next::Stop(_, _) => return Err(err),
     }
   }
+}
+
+// `retrying(get, ..)`.
+pub fn get_retrying(api: Http, c: Client, path: Str, p: retry::Policy, clock: Clock, rng: Rng) -> Result<Reply, Error> {
+  retrying(get, api, c, path, p, clock, rng)
 }
 
 pub fn err_to_str(e: Error) -> Str {

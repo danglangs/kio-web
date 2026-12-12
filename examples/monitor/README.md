@@ -14,13 +14,14 @@ migrate.kio (at deploy): the schema, the only CREATE
 | Program | Libraries | What it does |
 |---|---|---|
 | [migrate.kio](migrate.kio) | sqlmigrate, jobqueue (schema steps) | applies [monitor.kio](monitor.kio)'s migrations: checks, target state, the alert queue |
-| [checker.kio](checker.kio) | config, cron, httpjson, retry, jobqueue, log | one pass: each target whose schedule fired since its last check is probed, recorded, and on a state change an alert is queued ([check.kio](check.kio)) |
+| [checker.kio](checker.kio) | config, cron, httpjson, retry, jobqueue, log | one pass: every target whose schedule fired since its last check is probed at once, each recorded, and on a state change an alert is queued ([check.kio](check.kio)) |
 | [notifier.kio](notifier.kio) | config, jobqueue, httpjson, jwt | one pass: each due alert POSTed with a token signed by the host's key, then done or retried with backoff ([alert.kio](alert.kio)) |
 | [server.kio](server.kio) | router, ratelimit, template, markdown, log, config, jobqueue | the status page and API, read-only ([site.kio](site.kio)) |
 
 ## Design
 
-- **A target is down** after `alert_after` failed checks in a row (default 2) and up again on the first success; each change is one alert, `{"target","url","event":"down"|"up","at","status","error","fails","seq"}`. A check is a `GET` through libs/httpjson `get_text`, retried by libs/retry (3 tries, 250 ms full-jitter backoff, 8 s deadline) on what `httpjson::retryable` names (no answer, 408, 429, 5xx); a 418 is one try. Any 2xx is up, a text `OK` too, unless the target sets `expect`, which the JSON reply's `status` field must equal ([FRICTION.md](FRICTION.md) 4).
+- **A target is down** after `alert_after` failed checks in a row (default 2) and up again on the first success; each change is one alert, `{"target","url","event":"down"|"up","at","status","error","fails","seq"}`. A check is a `GET`, retried by libs/retry (3 tries, 250 ms full-jitter backoff, 8 s deadline) on what `httpjson::retryable` names (no answer, 408, 429, 5xx); a 418 is one try. Any 2xx is up, a text `OK` too, unless the target sets `expect`, which the JSON reply's `status` field must equal ([FRICTION.md](FRICTION.md) 4).
+- **Every due target is probed at once**, in rounds (`check::probe_all`): a round sends every target still trying in one libs/httpjson `get_text_all` (`send_all`, at most 64 requests a call, so 70 targets are two calls), each with its own timeout cut to what is left of its 8 s deadline; each failure goes through libs/retry `decide`, and the round sleeps the largest backoff of its retries once. So a pass takes about as long as its slowest target (3 tries of `timeout_ms`, about 7 s at 2 s), not the sum of its targets, and a hung target delays no other: every due target is checked every pass, well inside `--timeout 60`. For a target host this means up to 64 concurrent connections from one pass (all its due targets, and again on each retry round), where it used to see one at a time. Then each target is recorded in config order, as before (state, alert, log line). Measured below ("Pass time").
 - **Settings** are read with libs/config `parse_doc`: an error names the key by its path at the line and column monitor.toml writes it (`monitor.toml: line 34, column 14: \`targets.1.timeout_ms\` must be an integer, found a string`), the monitor's own checks too (`config::err_at`) ([FRICTION.md](FRICTION.md) 2, 3).
 - **Due** is `cron::prev(schedule, now + 1) > last check`: a missed minute is caught once, not replayed. The checker has no loop or sleep; the operator runs it every minute, one pass at a time.
 - **No lost or doubled alert.** The check row, the target's state and, for a change, its alert (`jobqueue::enqueue_stmt`, id `<target>:<transitions>`) are one `transaction` (the outbox): the change and its alert commit together or not at all ([FRICTION.md](FRICTION.md) 1).
@@ -46,24 +47,24 @@ sqlmigrate::status  : db query
 
 ```
 $ kio check checker.kio --grants checker.grants
-main                   : conf read, db query transaction, target send GET, clock now_ms sleep_ms, rng int, out write
-check::pass            : db query transaction, target send GET, clock now_ms sleep_ms, rng int, out write
-check::probe           : target send GET, clock now_ms sleep_ms, rng int
+main                   : conf read, db query transaction, target send_all GET, clock now_ms sleep_ms, rng int, out write
+check::pass            : db query transaction, target send_all GET, clock now_ms sleep_ms, rng int, out write
+check::probe_all       : target send_all GET, clock now_ms sleep_ms, rng int
 check::record          : db transaction
-httpjson::get_text     : api send GET
+httpjson::get_text_all : api send_all GET
 log::write             : out write
 monitor::load          : conf read
 monitor::ready         : db query
 monitor::status        : db query
+retry::decide          : rng int
 retry::delay           : rng int
-retry::failed          : clock now_ms sleep_ms, rng int
 retry::remaining_ms    : clock now_ms
 retry::sleep           : clock sleep_ms
 retry::start           : clock now_ms
 retry::timeout_ms      : clock now_ms
 sqlmigrate::is_current : db query
 
-146 more use no capability, 91 are unreached (32 use a capability); --all lists every function
+147 more use no capability, 263 are unreached (45 use a capability); --all lists every function
 target: Http https://api.example:443, https://search.example:443 (GET)
 ```
 
@@ -115,7 +116,7 @@ sqlmigrate::is_current : db query
 251 more use no capability, 173 are unreached (19 use a capability); --all lists every function
 ```
 
-Read together: only migrate.kio and the checker hold `transaction`, and the checker writes through nothing else (no `exec`); only the checker reaches the targets (GET only, on the origins its grants file lists: the last line, which `kio check --grants` adds for an origin set) and only the notifier the webhook (POST only) and the key (`sign`), each through one verb's call (`get_text`, `post_bytes`: httpjson's any-method `send` is unreached); the server holds `db query` alone, so the host refuses it any writable use of the database; none of them can write `conf`, and the server reads it only in `init`, once at startup. test.sh holds the split: the checker on a `:ro` database and the notifier on a `:verify` key are refused at startup.
+Read together: only migrate.kio and the checker hold `transaction`, and the checker writes through nothing else (no `exec`); only the checker reaches the targets (GET only, on the origins its grants file lists: the last line, which `kio check --grants` adds for an origin set) and only the notifier the webhook (POST only) and the key (`sign`), each through one verb's call (`get_text_all`, `post_bytes`: httpjson's any-method `send` is unreached); `send_all` of GETs needs only the GET grant, so the probes in rounds changed no grant (`kio review` against the previous commit: `send_all GET is covered by send GET`, `checker.grants: unchanged`); the server holds `db query` alone, so the host refuses it any writable use of the database; none of them can write `conf`, and the server reads it only in `init`, once at startup. test.sh holds the split: the checker on a `:ro` database and the notifier on a `:verify` key are refused at startup.
 
 ## Run
 
@@ -138,12 +139,13 @@ kio run server.kio --grants server.grants                     # http://127.0.0.1
 
 ## Tests
 
-`kio test suite.kio --grants tests.grants`: 16 tests, one a property (100 cases). suite.kio declares the modules; the tests are tests.kio ([FRICTION.md](FRICTION.md) 12). [target.http](target.http) and [hook.http](hook.http) are fakes; `--http-record hook=sent` keeps each webhook request byte for byte.
+`kio test suite.kio --grants tests.grants`: 18 tests, one a property (100 cases). suite.kio declares the modules; the tests are tests.kio ([FRICTION.md](FRICTION.md) 12). [target.http](target.http) and [hook.http](hook.http) are fakes; `--http-record hook=sent` keeps each webhook request byte for byte.
 
 - settings: the shipped file; eighteen bad files, each error at its line and column naming the key by path (`line 12, column 8: \`targets.1.name\` \`a\` is used twice`, a cron error with its byte, a missing key at its table's header)
 - schedules: due at a fire, not before it, a missed fire caught once
 - state changes: the sequence `up up up up down!down down up!up up`; property: over any results and `alert_after` 1-4, alerts alternate down/up starting with down, a down fires only after that many failures in a row and an up only on a success, and `transitions` counts them
 - checker pass against the fake target: a retried 503 then 200 (2 tries), unreachable (3 tries, `out of tries`), `degraded` against `expect`, a 418 not retried, a text `OK`, two origins told apart (b.example's `/ok` answers `degraded`) and a third `denied` without a retry, nothing due in the same minute, two alerts a minute later; recovery alerts once; an alert kept only with its state (a transaction that fails keeps neither, the next pass queues the change once)
+- probes at once, in rounds: a target timing out on every try (3 tries, `timed out (3 tries, out of tries)`), a 200, a 503 then 200 (2 tries) and an unreachable one in one pass, all recorded and their alerts in config order; the rounds sleep once each (fixed clock: `ms` 0, 197, 494, 494, and the pass moved the clock 494 ms, not each target's own waits added up); 70 due targets, 12 of them hanging (two `send_all` calls a round), every one recorded within the deadline. `kio review` of this change against the previous commit (`--entry suite.kio --entry-test-grants tests.grants`): 13 of 20 mutants killed; the 7 survivors are the placeholder `Check` values every target overwrites, the round-start deadline stop (unreachable on a fixed clock: `decide` already stops a retry whose wait would reach the deadline, and targets of one pass share their start) and three log keys (test.sh reads the log)
 - delivery against the fake webhook: the recorded request's method, path, `idempotency-key` and body, the queued bytes unchanged (spaces and key order kept); its token verified with `jwt::verify_at` (issuer, audience, `exp` = now + 300 s, `body_sha256` equal to the sha256 of the recorded body), expired past `ttl_s` and the leeway; a 500 retried after the 5 s backoff with the same key
 - API and page: states, uptime, since, a limited check list, the queue; 404, 405 with `allow`, 400s, 503 before migrating; the page's markdown, links and an error holding `<script>` escaped in the cell and the strip; the CSP and nosniff headers; rate limits per bucket (an anonymous one per address, an IPv6 client by its /64) and the refill; the alert queue newest first, paged by `before`
 - request ids: a plain `x-request-id` kept, a missing or unsafe one replaced by 16 random hex digits, the response and the access line carrying it; the migration list valid and idempotent
@@ -156,12 +158,26 @@ Code lines (no blanks or comments), from `grep -cvE '^\s*(//.*)?$'`:
 
 | | Lines |
 |---|---|
-| app: monitor.kio 137, check.kio 101, site.kio 141, alert.kio 35, four mains 58 | **472** |
-| app tests: tests.kio, suite.kio | 354 |
+| app: monitor.kio 140, check.kio 151, site.kio 147, alert.kio 39, four mains 33 | **510** |
+| app tests: tests.kio, suite.kio | 383 |
 | libraries vendored and loaded (kiolang 65dcd5a): config 705, cron 366, httpjson 209, retry 92, sqlmigrate 152, jobqueue 176, jwt 94, template 231, markdown 826, router 262, ratelimit 125, log 204 | **3,442** |
 | test.sh, target.py, hook.py (lines) | 322 |
 
-So 1 line of app for 7.3 of library (482 lines before LIB35's move to config `parse_doc`, httpjson `get_text`/`post_bytes`, jobqueue `list_before` and log `request_id_of`). The app is mostly settings validation (monitor.kio), the API's JSON (site.kio) and the check-and-record pass (check.kio).
+So 1 line of app for 6.7 of library (482 lines before LIB35's move to config `parse_doc`, httpjson `get_text`/`post_bytes`, jobqueue `list_before` and log `request_id_of`). The app is mostly settings validation (monitor.kio), the API's JSON (site.kio) and the check-and-record pass (check.kio).
+
+## Pass time
+
+One checker pass on the real clock, `--timeout 60` (checker.grants), over 20 targets with `timeout_ms` 2000 and `expect = "ok"`, the first k of them answering after 5 s (so each of their tries times out), against a local threaded Python server; wall of `kio run checker.kio`, targets with a row in `checks`, the largest `ms`. kio 0.1.33 (kiolang a120515), release, M3 Max, `nice -n 10`, a shared machine.
+
+| Targets hanging | 0 | 1 | 4 | 8 | 12 | 0 of 100 |
+|---|---|---|---|---|---|---|
+| One at a time (before) | 0.2 s | 6.9 s | 25.9 s | 50.7 s | stopped at 60.2 s | 0.4 s |
+| checked | 20 | 20 | 20 | 20 | **9** | 100 |
+| In rounds (now) | 0.2-0.4 s | 6.7 s | 6.9 s | 6.9 s | 7.1 s | 0.4-0.5 s |
+| checked | 20 | 20 | 20 | 20 | 20 | 100 |
+| Slowest target (now) | 17 ms | 6.5 s | 6.7 s | 6.6 s | 6.8 s | 31 ms |
+
+The hung columns match kiolang's plan (next-2026-12.md section 1: 7.5, 27.7, 51.8 s, 9 checked at 12); its healthy passes (1.4 s for 20, 6.0 s for 100) were not reproduced here, where both versions take under half a second.
 
 ## Cost
 
