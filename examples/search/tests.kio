@@ -1,0 +1,182 @@
+// search's tests (root: suite.kio): kio test suite.kio --grants tests.grants
+// Terms, sections, ln and BM25 against values computed by hand (Python's math.log), snippets, the
+// index over a test directory (reindexing touches only changed files), and the site through
+// pages::handle.
+mod sqlmigrate;
+mod router;
+mod template;
+mod search;
+mod pages;
+
+fn near(a: Float, b: Float) -> Bool { (a - b).abs() < 0.000000000001 }
+
+#[test]
+fn terms_lowercase_and_split() {
+  assert_eq(search::terms("Capability-typed GRANTS: --dir input=/data, x_2 v0.1.34"),
+    ["capability", "typed", "grants", "dir", "input", "data", "x", "2", "v0", "1", "34"]);
+  // non-ASCII letters stay in a word; punctuation, arrows and box drawing split, and so does
+  // anything in U+0080-U+00BF, the letter µ too (search::spans)
+  assert_eq(search::terms("Café→straße — ┌─┐ µs"), ["café", "straße", "s"]);
+  assert_eq(search::terms(""), []);
+  assert_eq(search::terms("  ,.;  "), []);
+}
+
+#[test]
+fn spans_are_byte_ranges() {
+  let s = "é a→b";
+  let sp = search::spans(s);
+  assert_eq(sp.map(|p| s.slice(p.start, p.end)), ["é", "a", "b"]);
+}
+
+// A term is never empty and holds no ASCII byte but a lowercase letter or a digit.
+#[test]
+fn terms_are_words(s: Str) {
+  for t in search::terms(s) {
+    assert(t != "", "an empty term");
+    let b = t.to_bytes();
+    for i in 0..b.len() {
+      let c = b[i];
+      assert(c >= 128 || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9'), "term `" + t + "` has a separator");
+    }
+  }
+}
+
+#[test]
+fn query_terms_rules() {
+  assert_eq(search::query_terms("Fuel fuel  FUEL"), Ok(["fuel"]));
+  assert_eq(search::query_terms("capability grant"), Ok(["capability", "grant"]));
+  assert_eq(search::query_terms(" -- "), Err("the query has no words to search for; try `capability grant`"));
+  assert_eq(search::query_terms("a b c d e f g h"), Ok(["a", "b", "c", "d", "e", "f", "g", "h"]));
+  assert_eq(search::query_terms("a b c d e f g h i"), Err("a query has at most 8 terms, this one 9; every term must match, so drop the least specific"));
+}
+
+#[test]
+fn sections_by_heading() {
+  let text = "intro line\n# One\nbody 1\n```\n# not a heading\n```\n## Two ##\n#hashtag\n####### seven\n# Three";
+  let s = search::sections(text, "a.md");
+  assert_eq(s.map(|x| x.heading), ["a.md", "One", "Two ##", "Three"]);
+  assert_eq(s[0].body, "intro line");
+  assert_eq(s[1].body, "body 1\n```\n# not a heading\n```");
+  assert_eq(s[2].body, "#hashtag\n####### seven");
+  assert_eq(s[3].body, "");
+  // a blank preamble is no section
+  assert_eq(search::sections("\n\n# A\nx", "b.md").map(|x| x.heading), ["A"]);
+  assert_eq(search::sections("no headings", "c.md").map(|x| x.heading), ["c.md"]);
+}
+
+#[test]
+fn ln_matches_math_log() {
+  assert(near(search::ln(1.0), 0.0), "ln 1");
+  assert(near(search::ln(10.0), 2.302585092994046), "ln 10");
+  assert(near(search::ln(2.5), 0.9162907318741551), "ln 2.5");
+  assert((search::ln(0.000000000001) - -27.631021115928547).abs() < 0.000000000001, "ln 1e-12");
+}
+
+// Three sections, lengths 4, 6 and 2 (avgdl 4); `fuel` twice in the first, once in the second:
+// idf = ln((3 - 2 + 0.5) / (2 + 0.5) + 1) = ln 1.6;
+// first  = idf * 2 * 2.2 / (2 + 1.2 * (0.25 + 0.75 * 4 / 4)),
+// second = idf * 1 * 2.2 / (1 + 1.2 * (0.25 + 0.75 * 6 / 4)).
+#[test]
+fn bm25_by_hand() {
+  let idf = search::idf(3, 2);
+  assert(near(idf, 0.47000362924573563), "idf " + idf.to_str());
+  assert(near(search::bm25([idf], [2], 4, 4.0), 0.6462549902128865), "first");
+  assert(near(search::bm25([idf], [1], 6, 4.0), 0.39019169220400696), "second");
+  // two terms add
+  assert(near(search::bm25([idf, idf], [2, 1], 6, 4.0), search::bm25([idf], [2], 6, 4.0) + 0.39019169220400696), "sum");
+}
+
+fn corpus(docs: Dir) {
+  docs.write("a.md", "# one\nfuel fuel x".to_bytes()).unwrap();
+  docs.write("b.md", "# two\nfuel y z w v".to_bytes()).unwrap();
+  docs.create_dir("sub").unwrap();
+  docs.write("sub/c.md", "# three\nq".to_bytes()).unwrap();
+  docs.write("notes.txt", "fuel".to_bytes()).unwrap();
+}
+
+// The SQL score is the hand-computed one, so `search` ranks by `bm25`.
+#[test]
+fn search_scores_in_sql_as_by_hand(docs: Dir, db: Db) {
+  corpus(docs);
+  assert_eq(search::index_all(docs, db).unwrap(), 3);
+  let hs = search::search(db, ["fuel"]).unwrap();
+  assert_eq(hs.map(|h| h.path + " " + h.heading), ["a.md one", "b.md two"]);
+  assert(near(hs[0].score, 0.6462549902128865), "first " + hs[0].score.to_str());
+  assert(near(hs[1].score, 0.39019169220400696), "second " + hs[1].score.to_str());
+  // every term is required; a heading's words count
+  assert_eq(search::search(db, ["fuel", "x"]).unwrap().map(|h| h.path), ["a.md"]);
+  assert_eq(search::search(db, ["fuel", "three"]).unwrap().len(), 0);
+  assert_eq(search::search(db, ["three"]).unwrap().map(|h| h.path), ["sub/c.md"]);
+  assert_eq(search::search(db, ["nowhere"]).unwrap().len(), 0);
+}
+
+#[test]
+fn reindex_touches_changed_files_only(docs: Dir, db: Db) {
+  corpus(docs);
+  assert_eq(search::index_all(docs, db).unwrap(), 3);
+  assert_eq(search::index_all(docs, db).unwrap(), 0);
+  docs.write("b.md", "# two\nnew words".to_bytes()).unwrap();
+  assert_eq(search::index_all(docs, db).unwrap(), 1);
+  assert_eq(search::search(db, ["fuel"]).unwrap().map(|h| h.path), ["a.md"]);
+  assert_eq(search::search(db, ["new", "words"]).unwrap().map(|h| h.path), ["b.md"]);
+  docs.remove("a.md").unwrap();
+  assert_eq(search::index_all(docs, db).unwrap(), 1);
+  assert_eq(search::search(db, ["fuel"]).unwrap().len(), 0);
+  let left = db.query("SELECT count(*) FROM postings WHERE path = 'a.md'", []).unwrap();
+  assert_eq(left[0][0].as_int(), Some(0));
+}
+
+#[test]
+fn snippet_marks_the_densest_window() {
+  let body = "Fuel is counted. " + "filler ".repeat(40) + "a grant of fuel: the capability grant names it. " + "tail ".repeat(30);
+  let ps = search::snippet(body, body.to_lowercase(), ["capability", "grant"]);
+  let html = pages::snippet_html(ps);
+  assert(html.starts_with("… "), html);
+  assert(html.ends_with(" …"), html);
+  assert(html.contains("<mark>grant</mark> of fuel: the <mark>capability</mark> <mark>grant</mark> names it."), html);
+  assert(!html.contains("Fuel is counted"), html);
+}
+
+#[test]
+fn snippet_escapes_and_keeps_case() {
+  let ps = search::snippet("Use <b>Fuel</b> & more", "use <b>fuel</b> & more", ["fuel"]);
+  assert_eq(pages::snippet_html(ps), "Use &lt;b&gt;<mark>Fuel</mark>&lt;/b&gt; &amp; more");
+  // no hit in the body (the heading matched): the body's start
+  assert_eq(pages::snippet_html(search::snippet("plain\ntext", "plain\ntext", ["x"])), "plain text");
+  assert_eq(search::snippet("", "", ["x"]).len(), 0);
+}
+
+fn get(db: Db, st: pages::Startup, target: Str) -> router::Response {
+  pages::handle(db, st, router::parse("GET", target, [], [], "".to_bytes()))
+}
+
+#[test]
+fn site_pages_and_api(conf: Dir, docs: Dir, db: Db) {
+  let st = pages::startup(conf).unwrap();
+  assert_eq(get(db, st, "/?q=fuel").status, 503);
+  corpus(docs);
+  let _ = search::index_all(docs, db).unwrap();
+  let page = get(db, st, "/?q=Fuel");
+  assert_eq(page.status, 200);
+  let html = page.body.to_str();
+  assert(html.contains("<h2>one</h2><p class=\"path\">a.md</p><p><mark>fuel</mark> <mark>fuel</mark> x</p>"), html);
+  assert(html.contains("value=\"Fuel\""), html);
+  let api = get(db, st, "/api?q=fuel+x");
+  assert_eq(api.status, 200);
+  let j = api.body.to_str().parse_json().unwrap();
+  assert_eq(j.get("terms"), Some(Json::Arr([Json::Str("fuel"), Json::Str("x")])));
+  let hits = j.get_list("hits").unwrap();
+  assert_eq(hits.len(), 1);
+  assert_eq(hits[0].get_str("snippet"), Some("<mark>fuel</mark> <mark>fuel</mark> <mark>x</mark>"));
+  // no match, an empty query, too many terms, a bad path
+  assert(get(db, st, "/?q=nowhere").body.to_str().contains("No section holds every term."), "none");
+  assert(!get(db, st, "/").body.to_str().contains("No section"), "empty page");
+  assert_eq(get(db, st, "/api").body.to_str(), "{\"error\":\"`q` is required: /api?q=capability+grant\"}");
+  assert_eq(get(db, st, "/api?q=a+b+c+d+e+f+g+h+i").status, 400);
+  let many = get(db, st, "/?q=a+b+c+d+e+f+g+h+i");
+  assert_eq(many.status, 400);
+  assert(many.body.to_str().contains("at most 8 terms"), "page error");
+  assert_eq(get(db, st, "/nope").status, 404);
+  // the query is escaped on the page
+  assert(get(db, st, "/?q=%3Cscript%3E").body.to_str().contains("value=\"&lt;script&gt;\""), "escaped");
+}

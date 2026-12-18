@@ -1,0 +1,69 @@
+// The HTTP side (site.kio under --listen): `GET /?q=..` a page of the best sections, `GET /api?q=..`
+// the same as JSON. libs/router routes and reads the query, libs/template renders conf/page.html
+// (parsed once, in `init`). Roots that declare `mod pages;` also declare `mod search; mod router;
+// mod template; mod sqlmigrate;`.
+mod search;
+mod router;
+mod template;
+
+pub enum Act { Page, Api }
+
+pub fn routes() -> List<router::Route<Act>> { [router::get("/", Act::Page), router::get("/api", Act::Api)] }
+
+pub struct Startup { page: template::Template }
+
+pub fn startup(conf: Dir) -> Result<Startup, Str> {
+  let bytes = conf.read("page.html").map_err(|e| "conf/page.html: " + e.to_str())?;
+  let src = bytes.try_to_str().ok_or("conf/page.html is not UTF-8")?;
+  Ok(Startup { page: template::parse(src).map_err(|e| "conf/page.html:" + template::err_to_str(e))? })
+}
+
+// A snippet as HTML: every piece escaped, the hits inside `<mark>`.
+pub fn snippet_html(ps: List<search::Piece>) -> Str {
+  ps.map(|p| if p.hit { "<mark>" + template::escape(p.text) + "</mark>" } else { template::escape(p.text) }).join("")
+}
+
+fn hit_json(h: search::Hit, ts: List<Str>) -> Json {
+  Json::obj().with("path", Json::Str(h.path)).with("heading", Json::Str(h.heading))
+    .with("score", Json::Float(h.score)).with("snippet", Json::Str(snippet_html(search::snippet(h.body, h.low, ts))))
+}
+
+// The search `q` asks for: its terms and the hits as JSON, or the status and why not.
+struct Answer { status: Int, q: Str, error: Option<Str>, terms: List<Str>, hits: List<Json> }
+
+fn answer(db: Db, r: router::Request) -> Answer {
+  let none: Answer = Answer { status: 200, q: "", error: None, terms: [], hits: [] };
+  let q = match router::query(r) { Ok(m) => router::first(m, "q").unwrap_or(""), Err(_) => return Answer { status: 400, error: Some("the query string is not valid percent-encoding"), ..none } };
+  let a = Answer { q: q, ..none };
+  if q.trim() == "" { return a; }
+  let ts = match search::query_terms(q) { Ok(x) => x, Err(e) => return Answer { status: 400, error: Some(e), ..a } };
+  match search::search(db, ts) {
+    Ok(hs) => Answer { terms: ts, hits: hs.map(|h| hit_json(h, ts)), ..a },
+    Err(e) => Answer { status: 500, error: Some("database: " + e.to_str()), ..a },
+  }
+}
+
+pub fn handle(db: Db, st: Startup, r: router::Request) -> router::Response {
+  let m = match router::route(routes(), r) { Ok(x) => x, Err(res) => return res };
+  if !search::ready(db) { return router::error(503, "the index has not been built; run index.kio first"); }
+  let a = answer(db, r);
+  let terms = Json::Arr(a.terms.map(|t| Json::Str(t)));
+  match m.action {
+    Act::Api => {
+      if a.q.trim() == "" { return router::error(400, "`q` is required: /api?q=capability+grant"); }
+      match a.error {
+        Some(e) => router::error(a.status, e),
+        None => router::json(200, Json::obj().with("q", Json::Str(a.q)).with("terms", terms).with("hits", Json::Arr(a.hits))),
+      }
+    },
+    Act::Page => {
+      let err = match a.error { Some(e) => Json::Str(e), None => Json::Null };
+      let data = Json::obj().with("q", Json::Str(a.q)).with("error", err).with("hits", Json::Arr(a.hits))
+        .with("none", Json::Bool(a.status == 200 && a.terms.len() > 0 && a.hits.is_empty()));
+      match template::render(st.page, data) {
+        Ok(html) => router::respond(a.status, "text/html; charset=utf-8", html.to_bytes()),
+        Err(e) => router::text(500, "conf/page.html:" + template::err_to_str(e) + "\n"),
+      }
+    },
+  }
+}

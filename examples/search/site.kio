@@ -1,0 +1,18 @@
+// The search site under --listen; conf/page.html is parsed once, at startup (`init`). The index is
+// read-only here: index.kio writes it.
+//   kio run site.kio --grants site.grants
+mod sqlmigrate;
+mod search;
+mod router;
+mod template;
+mod log;
+mod pages;
+
+fn init(conf: Dir) -> Result<pages::Startup, Str> { pages::startup(conf) }
+
+fn main(req: Incoming, res: Outgoing, st: pages::Startup, db: Db, out: Log) -> Result<(), WebErr> {
+  let r = router::request(req);
+  let reply = pages::handle(db, st, r);
+  if let Some(line) = log::request_line(log::logger(log::Format::Logfmt, log::Level::Info), r, reply) { let _ = out.write(line); }
+  router::send(res, reply)
+}

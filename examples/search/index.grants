@@ -1,0 +1,3 @@
+# index.kio: kio run index.kio --grants index.grants
+--dir docs=testdata/docs:ro
+--db db=search.db

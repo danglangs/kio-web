@@ -1,0 +1,6 @@
+# site.kio: kio run site.kio --grants site.grants (after index.kio)
+# The index is read-only: the site only queries it.
+--dir conf=conf:ro
+--db db=search.db:ro
+--log out=server.log
+--listen 127.0.0.1:8080

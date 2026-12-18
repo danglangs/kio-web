@@ -1,0 +1,7 @@
+// Indexes every .md file under `docs` into `db`; a rerun indexes only the files whose sha256
+// changed and drops those that are gone. Prints how many files it indexed or dropped.
+//   kio run index.kio --grants index.grants
+mod sqlmigrate;
+mod search;
+
+fn main(docs: Dir, db: Db) -> Result<Int, Str> { search::index_all(docs, db) }

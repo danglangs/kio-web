@@ -1,0 +1,2 @@
+# kio test suite.kio --grants tests.grants
+--dir conf=conf:ro

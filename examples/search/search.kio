@@ -1,0 +1,355 @@
+// Full-text search over Markdown files: terms, sections, BM25, snippets, and the index's tables.
+// index.kio writes the index (`index_all`); pages.kio reads it (`search`).
+mod sqlmigrate;
+
+pub const K1: Float = 1.2;
+pub const B: Float = 0.75;
+pub const MAX_TERMS: Int = 8;
+pub const TOP: Int = 10;
+// A snippet's window in bytes, and the bytes of context kept before its first hit.
+pub const WIDTH: Int = 160;
+pub const BEFORE: Int = 40;
+const LN2: Float = 0.6931471805599453;
+
+// ---- terms ----
+
+pub struct Span { start: Int, end: Int }
+
+// The byte ranges of the words in `s`. A word is a run of ASCII letters and digits and non-ASCII
+// characters, except U+0080-U+00BF and U+2000-U+2FFF (punctuation, symbols, arrows, box drawing):
+// kio has no Unicode character classes, so those two blocks stand for "not alphanumeric".
+pub fn spans(s: Str) -> List<Span> {
+  let b = s.to_bytes();
+  let mut out: List<Span> = [];
+  let mut start = -1;
+  let mut i = 0;
+  while i < b.len() {
+    let c = b[i];
+    let n = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 };
+    let word = if c < 128 { (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || (c >= b'A' && c <= b'Z') } else { c != 194 && c != 226 };
+    if word {
+      if start < 0 { start = i; }
+    } else if start >= 0 {
+      out.push(Span { start: start, end: i });
+      start = -1;
+    }
+    i += n;
+  }
+  if start >= 0 { out.push(Span { start: start, end: b.len() }); }
+  out
+}
+
+// The terms of `s`, in order: each word lowercased. No stemming.
+pub fn terms(s: Str) -> List<Str> { spans(s).map(|p| s.slice(p.start, p.end).to_lowercase()) }
+
+// A query's terms: as `terms`, each once, at most MAX_TERMS.
+pub fn query_terms(q: Str) -> Result<List<Str>, Str> {
+  let mut out: List<Str> = [];
+  for t in terms(q) { if !out.contains(t) { out.push(t); } }
+  if out.is_empty() { return Err("the query has no words to search for; try `capability grant`"); }
+  if out.len() > MAX_TERMS {
+    return Err("a query has at most " + MAX_TERMS.to_str() + " terms, this one " + out.len().to_str() + "; every term must match, so drop the least specific");
+  }
+  Ok(out)
+}
+
+// ---- sections ----
+
+pub struct Section { heading: Str, body: Str }
+
+// The level of an ATX heading line (`#` to `######`, then a space or the end), else 0.
+fn level(line: Str) -> Int {
+  let mut n = 0;
+  while n < line.len() && line.byte_at(n) == b'#' { n += 1; }
+  if n == 0 || n > 6 || (n < line.len() && line.byte_at(n) != b' ' && line.byte_at(n) != b'\t') { return 0; }
+  n
+}
+
+// `text` split at its headings, outside fenced code (``` or ~~~). A section is a heading and the
+// lines up to the next one; text before the first heading is a section headed `title` (the file's
+// path), left out when blank.
+pub fn sections(text: Str, title: Str) -> List<Section> {
+  let mut out: List<Section> = [];
+  let mut heading = title;
+  let mut body: List<Str> = [];
+  let mut started = false;
+  let mut fenced = false;
+  for line in text.lines() {
+    let t = line.trim();
+    if t.starts_with("```") || t.starts_with("~~~") { fenced = !fenced; }
+    let n = if fenced { 0 } else { level(line) };
+    if n == 0 { body.push(line); continue; }
+    if started || body.join("").trim() != "" { out.push(Section { heading: heading, body: body.join("\n") }); }
+    heading = line.slice(n, line.len()).trim();
+    body = [];
+    started = true;
+  }
+  if started || body.join("").trim() != "" { out.push(Section { heading: heading, body: body.join("\n") }); }
+  out
+}
+
+// ---- ranking ----
+
+// The natural logarithm (kio has none): x = m * 2^e with m in [0.75, 1.5), then
+// ln m = 2 atanh(z) with z = (m - 1) / (m + 1), |z| < 0.2, by its series to z^39.
+#[requires(x > 0.0 && x.is_finite())]
+pub fn ln(x: Float) -> Float {
+  let mut m = x;
+  let mut e = 0;
+  while m >= 1.5 { m = m / 2.0; e += 1; }
+  while m < 0.75 { m = m * 2.0; e -= 1; }
+  let z = (m - 1.0) / (m + 1.0);
+  let mut term = z;
+  let mut sum = 0.0;
+  let mut k = 1;
+  while k < 40 { sum = sum + term / k.to_float(); term = term * z * z; k += 2; }
+  2.0 * sum + e.to_float() * LN2
+}
+
+// A term's weight among `n` sections, `df` of which hold it (Lucene's form, never negative).
+#[requires(n >= df && df > 0)]
+pub fn idf(n: Int, df: Int) -> Float { ln(((n - df).to_float() + 0.5) / (df.to_float() + 0.5) + 1.0) }
+
+// BM25 of a section `len` terms long, holding each query term `tfs[i]` times, the terms weighing
+// `idfs[i]`, sections averaging `avgdl` terms. The same sum as `score_sql`, term by term.
+pub fn bm25(idfs: List<Float>, tfs: List<Int>, len: Int, avgdl: Float) -> Float {
+  let mut s = 0.0;
+  for i in 0..idfs.len() {
+    let tf = tfs[i].to_float();
+    s = s + idfs[i] * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * len.to_float() / avgdl));
+  }
+  s
+}
+
+// ---- snippets ----
+
+pub struct Piece { text: Str, hit: Bool }
+
+// The window of `body` (about WIDTH bytes, from BEFORE bytes ahead of its first hit) where the most
+// distinct query terms occur, as text and hits in order; `…` marks a cut. The terms are found by
+// `find_from` over `low`, the body lowercased (stored by `store`: `to_lowercase` costs about 50 fuel
+// a byte, and a section of guide.md is 43 KB), and words are split only inside the window, so a long
+// section costs about what a short one does.
+pub fn snippet(body: Str, low: Str, ts: List<Str>) -> List<Piece> {
+  // Offsets agree only when lowercasing kept the length; else the snippet shows the lowercased text.
+  let text = if low.len() == body.len() { body } else { low };
+  let lb = low.to_bytes();
+  let mut hits: List<Found> = [];
+  for t in ts {
+    let tb = t.to_bytes();
+    let mut at = 0;
+    let mut n = 0;
+    while n < 64 {
+      let Some(i) = lb.find_from(tb, at) else { break; };
+      if !word_ends_at(lb, i) && !word_starts_at(lb, i + tb.len()) { hits.push(Found { at: i, term: t }); n += 1; }
+      at = i + 1;
+    }
+  }
+  hits.sort_by_key(|f| f.at);
+  let mut best = 0;
+  let mut most = 0;
+  for h in 0..hits.len() {
+    let mut seen: List<Str> = [];
+    let mut j = h;
+    while j < hits.len() && hits[j].at < hits[h].at + WIDTH {
+      if !seen.contains(hits[j].term) { seen.push(hits[j].term); }
+      j += 1;
+    }
+    if seen.len() > most { most = seen.len(); best = hits[h].at; }
+  }
+  let start = boundary(lb, (best - BEFORE).max(0));
+  let end = boundary(lb, (start + WIDTH + BEFORE).min(lb.len()));
+  let part = text.slice(start, end);
+  let mut sp = spans(part);
+  // A word cut by the window's edge is left out.
+  if start > 0 && word_ends_at(lb, start) && !sp.is_empty() && sp[0].start == 0 { sp = sp.slice(1, sp.len()); }
+  if end < lb.len() && word_starts_at(lb, end) && !sp.is_empty() && sp[sp.len() - 1].end == part.len() { sp = sp.slice(0, sp.len() - 1); }
+  if sp.is_empty() { return []; }
+  let mut out: List<Piece> = [];
+  if start + sp[0].start > 0 { out.push(Piece { text: "… ", hit: false }); }
+  let mut at = sp[0].start;
+  for w in sp {
+    let word = part.slice(w.start, w.end);
+    if !ts.contains(word.to_lowercase()) { continue; }
+    if w.start > at { out.push(Piece { text: flat(part.slice(at, w.start)), hit: false }); }
+    out.push(Piece { text: word, hit: true });
+    at = w.end;
+  }
+  let last = sp[sp.len() - 1].end;
+  if last > at { out.push(Piece { text: flat(part.slice(at, last)), hit: false }); }
+  let mut more = start + last;
+  while more < lb.len() && !word_starts_at(lb, more) { more += 1; }
+  if more < lb.len() { out.push(Piece { text: " …", hit: false }); }
+  out
+}
+
+struct Found { at: Int, term: Str }
+
+// Whether the byte at `i` begins a word character (as `spans` counts them); false at the end.
+fn word_starts_at(b: Bytes, i: Int) -> Bool {
+  if i >= b.len() { return false; }
+  let c = b[i];
+  if c < 128 { return (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || (c >= b'A' && c <= b'Z'); }
+  c >= 192 && c != 194 && c != 226
+}
+
+// Whether the character just before byte `i` is a word character; false at the start.
+fn word_ends_at(b: Bytes, i: Int) -> Bool {
+  if i == 0 { return false; }
+  let mut j = i - 1;
+  while j > 0 && b[j] >= 128 && b[j] < 192 { j -= 1; }
+  word_starts_at(b, j)
+}
+
+// `i`, moved back to the start of the character it falls in.
+fn boundary(b: Bytes, i: Int) -> Int {
+  let mut j = i;
+  while j > 0 && j < b.len() && b[j] >= 128 && b[j] < 192 { j -= 1; }
+  j
+}
+
+// Line breaks and tabs as spaces, so a snippet reads as one line.
+fn flat(s: Str) -> Str { s.replace("\r", "").replace("\n", " ").replace("\t", " ") }
+
+// ---- the index's tables ----
+
+// Append only: sqlmigrate refuses an edited or removed step.
+pub fn migrations() -> List<sqlmigrate::Migration> {
+  [
+    sqlmigrate::Migration { version: 1, name: "index", sql: [
+      "CREATE TABLE files (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL)",
+      "CREATE TABLE sections (path TEXT NOT NULL, n INTEGER NOT NULL, heading TEXT NOT NULL, body TEXT NOT NULL, low TEXT NOT NULL, len INTEGER NOT NULL, PRIMARY KEY (path, n))",
+      "CREATE TABLE postings (term TEXT NOT NULL, path TEXT NOT NULL, n INTEGER NOT NULL, tf INTEGER NOT NULL, PRIMARY KEY (term, path, n)) WITHOUT ROWID",
+      "CREATE INDEX postings_path ON postings (path)",
+    ] },
+  ]
+}
+
+// Whether the database has exactly this program's tables (two queries; per request).
+pub fn ready(db: Db) -> Bool { sqlmigrate::is_current(db, migrations()).unwrap_or(false) }
+
+fn dberr(e: DbErr) -> Str { "database: " + e.to_str() }
+
+// Every `.md` file under `dir` (`""`: the root), its path from the root, in sorted order.
+pub fn markdown_files(docs: Dir, dir: Str) -> Result<List<Str>, Str> {
+  let mut out: List<Str> = [];
+  for name in docs.list(dir).map_err(|e| "docs/" + dir + ": " + e.to_str())? {
+    if name.ends_with("/") { out.extend(markdown_files(docs, dir + name)?); }
+    else if name.ends_with(".md") { out.push(dir + name); }
+  }
+  Ok(out)
+}
+
+// `INSERT INTO table (cols) VALUES (?, ..), ..` for `rows` rows of `width` values.
+fn insert_sql(table: Str, cols: Str, width: Int, rows: Int) -> Str {
+  let one = "(" + "?, ".repeat(width - 1) + "?)";
+  let mut tuples: List<Str> = [];
+  for _ in 0..rows { tuples.push(one); }
+  "INSERT INTO " + table + " (" + cols + ") VALUES " + tuples.join(", ")
+}
+
+// Appends `rows` (each `width` values) to a transaction as inserts of at most 1,000 rows (SQLite's
+// 4,096 parameters a statement).
+fn inserts(base: Statements, table: Str, cols: Str, width: Int, rows: List<SqlValue>) -> Statements {
+  let mut s = base;
+  let per = 4000 / width;
+  let mut at = 0;
+  while at < rows.len() {
+    let part = rows.slice(at, (at + per * width).min(rows.len()));
+    s.sqls.push(insert_sql(table, cols, width, part.len() / width));
+    s.params.push(part);
+    at += per * width;
+  }
+  s
+}
+
+struct Statements { sqls: List<Str>, params: List<List<SqlValue>> }
+
+fn removal(path: Str) -> Statements {
+  let p = [SqlValue::Text(path)];
+  Statements { sqls: ["DELETE FROM postings WHERE path = ?", "DELETE FROM sections WHERE path = ?", "DELETE FROM files WHERE path = ?"], params: [p, p, p] }
+}
+
+// Replaces `path`'s rows by `text`'s sections and terms, in one transaction.
+pub fn store(db: Db, path: Str, sha: Str, text: Str) -> Result<(), Str> {
+  let mut secs: List<SqlValue> = [];
+  let mut posts: List<SqlValue> = [];
+  let all = sections(text, path);
+  for n in 0..all.len() {
+    let ts = terms(all[n].heading + "\n" + all[n].body);
+    secs.extend([SqlValue::Text(path), SqlValue::Int(n), SqlValue::Text(all[n].heading), SqlValue::Text(all[n].body), SqlValue::Text(all[n].body.to_lowercase()), SqlValue::Int(ts.len())]);
+    let mut tf: HashMap<Str, Int> = HashMap::new();
+    for t in ts { tf.insert(t, tf.get(t).unwrap_or(0) + 1); }
+    for t in tf.keys() { posts.extend([SqlValue::Text(t), SqlValue::Text(path), SqlValue::Int(n), SqlValue::Int(tf.get(t).unwrap_or(0))]); }
+  }
+  let mut s = removal(path);
+  s.sqls.push("INSERT INTO files (path, sha256) VALUES (?, ?)");
+  s.params.push([SqlValue::Text(path), SqlValue::Text(sha)]);
+  s = inserts(s, "sections", "path, n, heading, body, low, len", 6, secs);
+  s = inserts(s, "postings", "term, path, n, tf", 4, posts);
+  db.transaction(s.sqls, s.params).map_err(|e| path + ": " + dberr(e))?;
+  Ok(())
+}
+
+// Brings the index in line with the `.md` files under `docs`: a file whose sha256 changed (or is
+// new) is indexed again, one that is gone is dropped. The number of files indexed or dropped.
+pub fn index_all(docs: Dir, db: Db) -> Result<Int, Str> {
+  sqlmigrate::migrate(db, migrations()).map_err(sqlmigrate::err_to_str)?;
+  let mut known: HashMap<Str, Str> = HashMap::new();
+  for row in db.query("SELECT path, sha256 FROM files", []).map_err(dberr)? { known.insert(row[0].as_str().unwrap_or(""), row[1].as_str().unwrap_or("")); }
+  let paths = markdown_files(docs, "")?;
+  let mut changed = 0;
+  for p in paths {
+    let bytes = docs.read(p).map_err(|e| "docs/" + p + ": " + e.to_str())?;
+    let Some(text) = bytes.try_to_str() else { return Err("docs/" + p + " is not UTF-8; convert it or move it out of docs"); };
+    let sha = bytes.sha256().to_hex();
+    if known.get(p) == Some(sha) { continue; }
+    store(db, p, sha, text)?;
+    changed += 1;
+  }
+  for p in known.keys() {
+    if paths.contains(p) { continue; }
+    let r = removal(p);
+    db.transaction(r.sqls, r.params).map_err(|e| p + ": " + dberr(e))?;
+    changed += 1;
+  }
+  Ok(changed)
+}
+
+// ---- queries ----
+
+pub struct Hit { path: Str, heading: Str, score: Float, body: Str, low: Str }
+
+// The BM25 sum over `k` terms in SQL, as `bm25` computes it: ?1 avgdl, ?2 k1, ?3 b, term i's idf
+// ?(4 + 2i), its postings `p<i>`.
+fn score_sql(k: Int) -> Str {
+  let mut parts: List<Str> = [];
+  for i in 0..k {
+    let p = "p" + i.to_str();
+    parts.push("?" + (4 + 2 * i).to_str() + " * " + p + ".tf * (?2 + 1) / (" + p + ".tf + ?2 * (1 - ?3 + ?3 * s.len / ?1))");
+  }
+  parts.join(" + ")
+}
+
+// The TOP sections holding every term of `ts`, best first by BM25 (ties by path, then order).
+// Scored in SQL, so a query's fuel does not grow with the sections that match.
+pub fn search(db: Db, ts: List<Str>) -> Result<List<Hit>, DbErr> {
+  let st = db.query("SELECT count(*), total(len) FROM sections", [])?;
+  let n = st[0][0].as_int().unwrap_or(0);
+  if n == 0 { return Ok([]); }
+  let avgdl = st[0][1].as_float().unwrap_or(0.0) / n.to_float();
+  let mut params = [SqlValue::Float(avgdl), SqlValue::Float(K1), SqlValue::Float(B)];
+  let mut joins = "";
+  for i in 0..ts.len() {
+    let df = db.query("SELECT count(*) FROM postings WHERE term = ?", [SqlValue::Text(ts[i])])?[0][0].as_int().unwrap_or(0);
+    if df == 0 { return Ok([]); }
+    params.extend([SqlValue::Float(idf(n, df)), SqlValue::Text(ts[i])]);
+    let p = "p" + i.to_str();
+    let on = if i == 0 { "" } else { " AND " + p + ".path = p0.path AND " + p + ".n = p0.n" };
+    joins = joins + (if i == 0 { " FROM postings p0" } else { " JOIN postings " + p + " ON " + p + ".term = ?" + (5 + 2 * i).to_str() + on });
+  }
+  let sql = "SELECT s.path, s.heading, " + score_sql(ts.len()) + " AS score, s.body, s.low" + joins
+    + " JOIN sections s ON s.path = p0.path AND s.n = p0.n WHERE p0.term = ?5 ORDER BY score DESC, s.path, s.n LIMIT " + TOP.to_str();
+  let rows = db.query(sql, params)?;
+  Ok(rows.map(|r| Hit { path: r[0].as_str().unwrap_or(""), heading: r[1].as_str().unwrap_or(""), score: r[2].as_float().unwrap_or(0.0), body: r[3].as_str().unwrap_or(""), low: r[4].as_str().unwrap_or("") }))
+}
