@@ -150,6 +150,8 @@ worker() {
     "$KIO" run worker.kio --grants "$store/worker.grants" --db db="$store/flow.db" \
         --http dest=$dest_url 2>>"$store/stderr" | tail -1
 }
+# asleep: wall-clock ms minus ms of a clock that stops while the machine sleeps; it grows by the sleep.
+asleep() { python3 -c 'import time; print(int((time.time() - time.monotonic()) * 1000))'; }
 want() { [ "$2" = "$3" ] || { echo "FAIL $1: want '$3', got '$2'"; exit 1; }; w=$((w + 1)); }
 state() { python3 db.py "$store/flow.db" "SELECT state,attempts FROM jobs WHERE id='$1'"; }
 recv() { grep -c "^RECV $1 " "$dlog" || true; }
@@ -202,19 +204,29 @@ want "e6 seen twice, applied once" "$(recv e6) $(apply e6)" "2 1"
 want "same key both times" "$(grep -c '^RECV e6 ' "$dlog")" 2
 
 # Two workers on one database: each job is POSTed once (the POST takes 0.3 s, far inside a lease).
+# A lease is wall-clock time, so a machine that sleeps mid-POST wakes with the lease expired and the
+# other worker attempts that job again (`lease expired`, same Idempotency-Key, applied once; LIB78).
+# The checks allow such a repeat only when the machine slept.
 for i in 0 1 2 3 4 5 6 7 8 9; do ingest j$i; done
 mode slow
+z0=$(asleep)
 ( worker >"$store/w1" ) &
 p1=$!
 ( worker >"$store/w2" ) &
 p2=$!
 wait $p1 $p2
-want "all attempted once between them" "$(( $(cat "$store/w1") + $(cat "$store/w2") ))" 10
+slept=$(( $(asleep) - z0 ))
+jq() { python3 db.py "$store/flow.db" "$1"; }
+want "attempts counted" "$(( $(cat "$store/w1") + $(cat "$store/w2") ))" "$(jq "SELECT sum(attempts) FROM jobs WHERE id LIKE 'j%'")"
+want "a repeat only over an expired lease" "$(jq "SELECT count(*) FROM jobs WHERE id LIKE 'j%' AND attempts > 1 AND last_error IS NOT 'lease expired'")" 0
 want "both workers took part" "$(cat "$store/w1" "$store/w2" | grep -cx 0 || true)" 0
 for i in 0 1 2 3 4 5 6 7 8 9; do
-    want "j$i posted once" "$(recv j$i)" 1
+    want "j$i posted per attempt, applied once" "$(recv j$i) $(apply j$i)" "$(jq "SELECT attempts FROM jobs WHERE id='j$i'") 1"
 done
-want "all done" "$(python3 db.py "$store/flow.db" "SELECT count(*) FROM jobs WHERE state='done' AND attempts=1 AND id LIKE 'j%'")" 10
+want "all done" "$(jq "SELECT count(*) FROM jobs WHERE state='done' AND id LIKE 'j%'")" 10
+# Without a sleep, nothing is repeated (after one, the count is the one checked above).
+wn=$(( $(cat "$store/w1") + $(cat "$store/w2") ))
+want "all attempted once between them" "$wn" "$([ $slept -ge 1000 ] && echo $wn || echo 10)"
 echo "ok: $w worker checks"
 
 # ---- F1.3: the API. The server and worker share the database; tokens are read from tokens.kv.
@@ -373,6 +385,7 @@ for i in range(40):
 c.commit()
 PY
 mode slow
+z0=$(asleep)
 kp=
 for i in 1 2 3 4; do
     ( "$KIO" run worker.kio --grants "$store/worker.grants" --db db="$kdb" --http dest=$dest_url \
@@ -380,13 +393,20 @@ for i in 1 2 3 4; do
     kp="$kp $!"
 done
 wait $kp
+slept=$(( $(asleep) - z0 ))
 kw() { [ "$2" = "$3" ] || { echo "FAIL $1: want '$3', got '$2'"; exit 1; }; k=$((k + 1)); }
+kq() { python3 db.py "$kdb" "$1"; }
+kn=$(( $(tail -1 "$store/k1") + $(tail -1 "$store/k2") + $(tail -1 "$store/k3") + $(tail -1 "$store/k4") ))
 kw "every worker exited 0" "$(cat "$store"/k?.rc | tr '\n' ' ')" "0 0 0 0 "
 kw "no Busy" "$(cat "$store"/k?.err | grep -ci -e busy -e locked -e 'another writer' || true)" 0
-kw "40 attempted between them" "$(( $(tail -1 "$store/k1") + $(tail -1 "$store/k2") + $(tail -1 "$store/k3") + $(tail -1 "$store/k4") ))" 40
+kw "attempts counted" "$kn" "$(kq "SELECT sum(attempts) FROM jobs")"
+kw "a repeat only over an expired lease" "$(kq "SELECT count(*) FROM jobs WHERE attempts > 1 AND last_error IS NOT 'lease expired'")" 0
 kw "all four took part" "$(tail -qn1 "$store"/k? | grep -cx 0 || true)" 0
-kw "each job done on attempt 1" "$(python3 db.py "$kdb" "SELECT state, attempts, count(*) FROM jobs GROUP BY state, attempts")" "done|1|40"
-kw "each job posted once, applied once" "$(grep -E '^(RECV|APPLY) q[0-9]+( |$)' "$dlog" | awk '{print $1, $2}' | sort | uniq -c | awk '$1 == 1' | wc -l | tr -d ' ')" 80
-kw "no other post of them" "$(grep -cE '^(RECV|APPLY) q[0-9]+( |$)' "$dlog")" 80
+kw "each job done" "$(kq "SELECT state, count(*) FROM jobs GROUP BY state")" "done|40"
+kw "each job applied once" "$(grep -E '^APPLY q[0-9]+$' "$dlog" | sort | uniq -c | awk '$1 == 1' | wc -l | tr -d ' ')" 40
+kw "each job posted per attempt" "$(grep -cE '^RECV q[0-9]+ ' "$dlog")" "$kn"
+# Without a sleep, nothing is repeated.
+kw "40 attempted between them" "$kn" "$([ $slept -ge 1000 ] && echo $kn || echo 40)"
+kw "no job attempted twice" "$(kq "SELECT count(*) FROM jobs WHERE attempts > 1")" "$([ $slept -ge 1000 ] && kq "SELECT count(*) FROM jobs WHERE attempts > 1" || echo 0)"
 echo "ok: $k four-worker checks"
 status=0
