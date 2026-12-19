@@ -1,6 +1,7 @@
 // Full-text search over Markdown files: terms, sections, BM25, snippets, and the index's tables.
 // index.kio writes the index (`index_all`); pages.kio reads it (`search`).
 mod sqlmigrate;
+mod markdown;
 
 pub const K1: Float = 1.2;
 pub const B: Float = 0.75;
@@ -57,35 +58,28 @@ pub fn query_terms(q: Str) -> Result<List<Str>, Str> {
 
 pub struct Section { heading: Str, body: Str }
 
-// The level of an ATX heading line (`#` to `######`, then a space or the end), else 0.
-fn level(line: Str) -> Int {
-  let mut n = 0;
-  while n < line.len() && line.byte_at(n) == b'#' { n += 1; }
-  if n == 0 || n > 6 || (n < line.len() && line.byte_at(n) != b' ' && line.byte_at(n) != b'\t') { return 0; }
-  n
+// `text` split at its headings, as libs/markdown renders them (`markdown::headings`: ATX and
+// setext, in quotes and list items, never in code). A section is a heading and the text up to the
+// next one, its line ends at the end dropped; text before the first heading is a section headed
+// `title` (the file's path), left out when blank.
+pub fn sections(text: Str, title: Str) -> List<Section> {
+  let hs = markdown::headings(text);
+  let mut out: List<Section> = [];
+  let first = if hs.len() == 0 { text.len() } else { hs[0].start };
+  let pre = body_of(text, 0, first);
+  if pre.trim() != "" { out.push(Section { heading: title, body: pre }); }
+  for k in 0..hs.len() {
+    let end = if k + 1 < hs.len() { hs[k + 1].start } else { text.len() };
+    out.push(Section { heading: hs[k].text, body: body_of(text, hs[k].end, end) });
+  }
+  out
 }
 
-// `text` split at its headings, outside fenced code (``` or ~~~). A section is a heading and the
-// lines up to the next one; text before the first heading is a section headed `title` (the file's
-// path), left out when blank.
-pub fn sections(text: Str, title: Str) -> List<Section> {
-  let mut out: List<Section> = [];
-  let mut heading = title;
-  let mut body: List<Str> = [];
-  let mut started = false;
-  let mut fenced = false;
-  for line in text.lines() {
-    let t = line.trim();
-    if t.starts_with("```") || t.starts_with("~~~") { fenced = !fenced; }
-    let n = if fenced { 0 } else { level(line) };
-    if n == 0 { body.push(line); continue; }
-    if started || body.join("").trim() != "" { out.push(Section { heading: heading, body: body.join("\n") }); }
-    heading = line.slice(n, line.len()).trim();
-    body = [];
-    started = true;
-  }
-  if started || body.join("").trim() != "" { out.push(Section { heading: heading, body: body.join("\n") }); }
-  out
+// `text` from `a` to `e` without the line ends at its end.
+fn body_of(text: Str, a: Int, e: Int) -> Str {
+  let mut z = e;
+  while z > a && (text.byte_at(z - 1) == b'\n' || text.byte_at(z - 1) == b'\r') { z -= 1; }
+  text.slice(a, z)
 }
 
 // ---- ranking ----
