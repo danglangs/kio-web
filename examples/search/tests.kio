@@ -14,9 +14,9 @@ fn near(a: Float, b: Float) -> Bool { (a - b).abs() < 0.000000000001 }
 fn terms_lowercase_and_split() {
   assert_eq(search::terms("Capability-typed GRANTS: --dir input=/data, x_2 v0.1.34"),
     ["capability", "typed", "grants", "dir", "input", "data", "x", "2", "v0", "1", "34"]);
-  // non-ASCII letters stay in a word; punctuation, arrows and box drawing split, and so does
-  // anything in U+0080-U+00BF, the letter µ too (search::spans)
-  assert_eq(search::terms("Café→straße — ┌─┐ µs"), ["café", "straße", "s"]);
+  // letters and digits of any script stay in a word; punctuation, symbols, arrows, box drawing,
+  // combining marks and emoji split (search::spans, Str.is_alphanumeric)
+  assert_eq(search::terms("Café→straße — ┌─┐ µs 日本·٣ x×y e\u{301} 🦀ok"), ["café", "straße", "µs", "日本", "٣", "x", "y", "e", "ok"]);
   assert_eq(search::terms(""), []);
   assert_eq(search::terms("  ,.;  "), []);
 }

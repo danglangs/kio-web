@@ -15,9 +15,8 @@ pub const BEFORE: Int = 40;
 
 pub struct Span { start: Int, end: Int }
 
-// The byte ranges of the words in `s`. A word is a run of ASCII letters and digits and non-ASCII
-// characters, except U+0080-U+00BF and U+2000-U+2FFF (punctuation, symbols, arrows, box drawing):
-// kio has no Unicode character classes, so those two blocks stand for "not alphanumeric".
+// The byte ranges of the words in `s`. A word is a run of alphanumeric characters in any script
+// (`Str.is_alphanumeric`, L61, asked of non-ASCII characters only).
 pub fn spans(s: Str) -> List<Span> {
   let b = s.to_bytes();
   let mut out: List<Span> = [];
@@ -26,7 +25,7 @@ pub fn spans(s: Str) -> List<Span> {
   while i < b.len() {
     let c = b[i];
     let n = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 };
-    let word = if c < 128 { (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || (c >= b'A' && c <= b'Z') } else { c != 194 && c != 226 };
+    let word = if c < 128 { (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || (c >= b'A' && c <= b'Z') } else { s.slice(i, i + n).is_alphanumeric() };
     if word {
       if start < 0 { start = i; }
     } else if start >= 0 {
