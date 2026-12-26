@@ -136,3 +136,10 @@ fn hello_zip(archive: Dir) {
   let under = zip::Archive { entries: [a.entries[0], zip::Entry { name: "hello.txt/x", ..a.entries[0] }], ..a };
   assert_eq(zip::check(under).unwrap_err(), "entry \"hello.txt/x\": \"hello.txt\" is a file in this archive");
 }
+
+// Any bytes decode or give a message; never a runtime error, never past the declared size.
+#[test]
+fn inflate_any_bytes(b: Bytes, size: Int) {
+  let want = size.within(0, 5000);
+  if let Ok(out) = inflate::inflate(inflate::coder(), b, want) { assert_eq(out.len(), want); }
+}
