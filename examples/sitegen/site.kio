@@ -5,6 +5,9 @@ mod markdown;
 mod template;
 
 pub const GITHUB: Str = "https://github.com/danglangs/kiolang";
+// build.py's one ASSET: a link to it goes to its copy.
+const MASCOT: Str = "docs/assets/kio-unicorn.svg";
+const MASCOT_OUT: Str = "assets/kio-unicorn.svg";
 
 // A page: its Markdown in the repo, its file in the output, its title and nav label.
 pub struct Page { src: Str, out: Str, title: Str, label: Str }
@@ -28,7 +31,7 @@ pub struct Copy { src: Str, out: Str }
 pub fn copies() -> List<Copy> {
   [
     Copy { src: "site/style.css", out: "style.css" },
-    Copy { src: "docs/assets/kio-unicorn.svg", out: "assets/kio-unicorn.svg" },
+    Copy { src: MASCOT, out: MASCOT_OUT },
   ]
 }
 
@@ -262,7 +265,7 @@ pub fn lookup(url: Str, base: Str) -> Option<Str> {
   if has_scheme(url) || url.starts_with("#") { return None; }
   let path = match url.find("#") { Some(i) => url.slice(0, i), None => url };
   let rel = normpath(base, path);
-  if pages().any(|p| p.src == rel) || rel == "docs/assets/kio-unicorn.svg" { return None; }
+  if pages().any(|p| p.src == rel) || rel == MASCOT { return None; }
   if rel.starts_with("..") || rel.starts_with("/") { return None; }
   Some(rel)
 }
@@ -277,7 +280,7 @@ pub fn resolve(url: Str, base: Str, kinds: Map<Str, Kind>) -> Result<Str, Str> {
   let frag = url.slice(cut, url.len());
   let rel = normpath(base, path);
   for p in pages() { if p.src == rel { return Ok(p.out + frag); } }
-  if rel == "docs/assets/kio-unicorn.svg" { return Ok("assets/kio-unicorn.svg"); }
+  if rel == MASCOT { return Ok(MASCOT_OUT); }
   let kind = if rel.starts_with("..") { Kind::Missing } else { kinds.get(rel).unwrap_or(Kind::Missing) };
   match kind {
     Kind::File => Ok(GITHUB + "/blob/main/" + rel + frag),

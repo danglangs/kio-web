@@ -69,7 +69,7 @@ The rendering differs where libs/markdown and build.py's Markdown subset differ.
 
 ## Size and cost
 
-Code lines (no blanks or comments): site.kio 372, sitegen.kio 51, so **423** of app. tests.kio 119, test.sh 51 lines, compare.py 52.
+Code lines (no blanks or comments): site.kio 374, sitegen.kio 51, so **425** of app. tests.kio 119, test.sh 51 lines, compare.py 52.
 
 Measured with kio 0.1.35 (Apple M3 Max) on testdata/repo (383 KB of Markdown):
 
