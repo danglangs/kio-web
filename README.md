@@ -193,6 +193,8 @@ KIO=../kiolang/target/release/kio ./test.sh
 
 [examples/logstats](examples/logstats) reports on access logs larger than memory with one kiolang library (template): every `*.log` read in 1 MB pieces with `read_range`, NDJSON or the common log format per file, and per route the requests, error rates, exact p50/p95/p99 and bytes, per hour counts, the slowest requests and the bad lines. The logs are granted read-only; 200 MB runs in 4.2 MB of memory. test.sh checks its report against a Python reference on generated logs.
 
+[examples/unzip](examples/unzip) extracts zip archives with no library: the central directory, DEFLATE (stored, fixed and dynamic Huffman blocks) and CRC-32 written in kio. Every entry is checked before anything is written (zip-slip names, encryption, methods, a declared size over 64 MB), and each entry is decoded and its CRC checked before it is written. The archive is granted read-only; `out` is written only. test.sh compares its trees with Python's zipfile and refuses 16 malformed zips.
+
 ## License
 
 MIT or Apache-2.0, as kiolang.

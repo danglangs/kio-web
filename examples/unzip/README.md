@@ -1,0 +1,71 @@
+# unzip
+
+A zip reader and DEFLATE decoder in kio (kiolang LIB84), with no library: the central directory, RFC 1951 (stored, fixed and dynamic Huffman blocks) and CRC-32 are the app's own. `unzip.kio` extracts the zip `name` from `archive` into `out`, or with `mode` `list` lists it.
+
+```
+archive (:ro) ──> end record, found from the end ──> central directory ──> every entry checked
+                                                                            │ names, encryption,
+                                                                            │ method, sizes
+                                                                            ▼
+out <── write (parent dirs first) <── CRC-32 and size checked <── inflate <── local header, data
+```
+
+| File | What it does |
+|---|---|
+| [unzip.kio](unzip.kio) | `fn main(archive: Dir, out: Dir, name: Value, mode: Value) -> Result<Str, Str>`: `N files, B bytes`, or the listing |
+| [zip.kio](zip.kio) | the end record and central directory, the checks on each entry, an entry's bytes |
+| [inflate.kio](inflate.kio) | Huffman tables, `inflate`, CRC-32 |
+| [mkzips.py](mkzips.py) | the test zips: good ones from Python's `zipfile`, malformed ones written byte by byte |
+| [compare.py](compare.py) | `zipfile.extractall` beside unzip.kio's output, byte for byte |
+
+## Rules
+
+- **Archive**: the end of central directory record is searched from the end, and must be followed by exactly its comment. ZIP64 (a ZIP64 locator, or a field at its 16- or 32-bit maximum) and multi-disk archives are refused. The central directory is read in one `read_range`, so at most 10 MB (about 100,000 entries of short names).
+- **Checked before anything is written**, for every entry: the name (below), the name appearing once (`a` and `a/` are the same name), not encrypted, method stored (0) or deflate (8), a declared size of at most 64 MB (`MAX_ENTRY`: a zip bomb is refused by what it declares), a stored entry's two sizes equal, a directory without data. A name that is not UTF-8 refuses the archive (no CP437).
+- **Names**: refused when empty, absolute, starting with a drive letter (`C:`), holding a backslash, a `..` part, an empty or `.` part (`a//b`, `./a`), or a control character. The `Dir` grant confines writes anyway (`..` and absolute paths are `InvalidPath`); the check names the entry and refuses before the first write.
+- **Each entry** is read whole (in 8 MB pieces), inflated, and its size and CRC-32 compared with the central directory's before it is written; output past the declared size stops the decoder at once. So a damaged entry (truncated, a wrong CRC, a bad Huffman table, a distance before the start, a bomb that lies about its size) writes nothing of itself; the entries before it stay written.
+- **Huffman tables**: an over-subscribed table is refused, an incomplete one too unless it has a single code (a block with one distance); literal/length symbols 286-287 and distance symbols 30-31 are refused when met.
+- **Writing**: `create_dir` for each parent, once (one that exists is fine); `write`, which replaces a file already there. Directory entries make directories.
+- **Listing** checks nothing first: each entry with size, compressed size, method, and why extracting would refuse it, control characters shown as `?`.
+
+## Authority
+
+```
+$ kio check unzip.kio --grants unzip.grants
+main      : archive read_range stat, out create_dir write, name get, mode get
+zip::data : dir read_range
+zip::open : dir read_range stat
+zip::read : dir read_range
+```
+
+The archive is only read (`stat` for its size, `read_range` for the rest); `out` is only written, never read or listed. test.sh checks the line, and checks that a `:ro` grant of `out` is refused.
+
+## Run
+
+```
+mkdir -p out && kio run unzip.kio --grants unzip.grants      # 2 files, 132 bytes, from testdata/hello.zip
+kio run unzip.kio --dir archive=dl:ro --dir out=x --value name=site.zip --value mode=list
+kio run unzip.kio --dir archive=dl:ro --dir out=x --value name=big.zip --value mode=extract --fuel 20000000000 --io 200
+```
+
+Fuel is about 165 M a MB of output (130 M on text-heavy archives of 1 MB), so the default 10 G stops near 60 MB; at the 64 MB cap pass `--fuel 20000000000`. `--io` (100 MB by default) counts the compressed bytes read plus the bytes written. About 3 host calls an entry: past about 3,000 entries raise `--calls`. A 50 MB entry peaks at 186 MB of memory (its compressed bytes and its output, held whole), under the default 256 MB.
+
+## Tests
+
+`kio test suite.kio --grants tests.grants`: 9 tests. CRC-32 known vectors and pieces at every split (a property); Huffman tables from lengths, over-subscribed, incomplete, a lone code, codes longer than the 10-bit lookup; a stored, a fixed and a dynamic block from zlib, and a stored block followed by a fixed one; each decoder error (truncated, block type 3, stored length check, past the declared size, short of it, a distance before the start, an over-subscribed code length code); the name check, and a property that no accepted name is absolute or has a `..` part; little-endian fields; testdata/hello.zip's central directory, a wrong CRC and a repeated name.
+
+`KIO=path/to/kio ./test.sh`: the check, the tests, the authority line and `out` refused on `:ro`. Then mkzips.py's zips: stored, deflate levels 1, 6 and 9 of one tree (text, random bytes, zeros, runs, empty files, empty directories, unicode names, a deep path), 1,000 entries in 37 directories and an empty archive, each extracted and compared with `zipfile.extractall` byte for byte, directories included; the listing; and 16 malformed zips, each refused with its message and leaving only the files before the refused entry: cut in half, a truncated deflate stream, a wrong CRC, an over-subscribed code length code, no end-of-block code, a distance before the start, a declared 100 MB bomb, a bomb declaring 1,000 bytes that inflates to 10 MB, five zip-slip names, encrypted, bzip2 and ZIP64. `KIO_FULL=1` adds a 50 MB entry and times Python's zipfile and unzip on it. The zips are generated, never committed (but testdata/hello.zip, which test.sh checks mkzips.py makes byte for byte); `UNZIP_DATA=dir` keeps them between runs. 44 checks with `KIO_FULL=1`, 43 without.
+
+## Size and cost
+
+Code lines (no blanks or comments): inflate.kio 278, zip.kio 125, unzip.kio 45, so **448** of kio. tests.kio 113, test.sh 96 lines, mkzips.py 172, compare.py 23.
+
+Measured with kio 0.1.36 (Apple M3 Max): kio's own run time from `--json` (startup, about 80 ms, not counted), Python 3.13's zipfile (`extractall`, zlib in C) and Info-ZIP unzip 6.00 (a process) best of 5, on the same zips:
+
+| Zip | Out | Fuel | Fuel a MB | kio | MB/s | zipfile | MB/s | unzip | MB/s |
+|---|---|---|---|---|---|---|---|---|---|
+| big.zip: 1 entry, 24.8 MB of deflate | 50 MB | 8.13 G | 163 M | 350 ms | 143 | 53 ms | 940 | 245 ms | 204 |
+| deflate6.zip: 11 entries | 1.06 MB | 139 M | 131 M | 10.1 ms | 105 | 1.9 ms | 560 | 8.8 ms | 120 |
+| many.zip: 1,000 entries | 1.49 MB | 607 M | 407 M | 253 ms | 5.9 | 73 ms | 20 | 135 ms | 11 |
+
+Where the fuel goes (big.zip, `--fuel-profile`): `inflate` 69% (literals about 165 fuel each, a copied byte about 45), `crc32` 31% (50 fuel a byte), building tables 2%. On many.zip each entry costs about 600 K fuel of tables and headers, and its three host calls most of the time. The decoder reads 4 bytes at once into its bit buffer (a checked `+` costs about 22 fuel, a bit operation 1 or 2: 220 to 167 fuel a literal), copies a match over 8 bytes with `slice` and `extend` and a shorter one byte by byte, and uses a single CRC table: slicing by 8 ran twice as fast but took 64% more fuel.
