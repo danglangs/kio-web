@@ -10,7 +10,7 @@ cookie      ../../vendor/cookie.kio  sha256:fc3b568a7154ffe2200135545f4dddf0d96d
 datetime    ../../vendor/datetime.kio  sha256:41bdc3be0c7c8df8e9174fdcaf68732831258348d4edacda9f066f54d0c514e1
 csrf        ../../vendor/csrf.kio  sha256:f85c11db2ee6e791921bb1d94be8132cce231ba52d7ba7a4c7d6cf721a07e3da
 template    ../../vendor/template.kio  sha256:8280cce9f672aa931b0a5f4d3c2abc10f9a938dd6d208fbe9bb44f8c4bafb90a
-markdown    ../../vendor/markdown.kio  sha256:8fb76c70d4001485f9024a871437ec9444c10b9b21ba150d5c0b7c78d4163c11
+markdown    ../../vendor/markdown.kio  sha256:3aaee24e636a12665ee0b0015fbfb3801990278a3709248ebaf0ae92455937f5
 ratelimit   ../../vendor/ratelimit.kio  sha256:84b9b4065e2d0ee30976a64ae418e1c5f2f7732ec3ac1bcf2d9a54149cddb45b
 log         ../../vendor/log.kio  sha256:b33d9e691a80678efc65ed06718c22243d917c8b5471ab67677e8777eaeaf6ab
 form        ../../vendor/form.kio  sha256:3318e9555416582844ca11b590d269faaa103bb9510543960362e5b314238e93
