@@ -1,0 +1,137 @@
+// sitegen's tests (root: suite.kio): kio test suite.kio
+// Anchors as GitHub (and build.py) make them, links resolved as build.py's `resolve`, raw HTML,
+// the layout, and the link check.
+mod markdown;
+mod site;
+
+#[test]
+fn slug_as_github() {
+  assert_eq(site::slug("Where fuel goes"), "where-fuel-goes");
+  assert_eq(site::slug("`kio check` --grants: the report!"), "kio-check---grants-the-report");
+  assert_eq(site::slug("**Bold** and [a link](guide.md#x)"), "bold-and-a-link");
+  assert_eq(site::slug("  Rng, Clock, Log  "), "rng-clock-log");
+  assert_eq(site::slug("snake_case & co."), "snake_case--co");
+  // letters and digits of any script stay; other symbols go (Python's `\w`)
+  assert_eq(site::slug("Café → Straße 日本"), "café--straße-日本");
+  assert_eq(site::slug("C. A change that stays inside its authority, and is wrong"), "c-a-change-that-stays-inside-its-authority-and-is-wrong");
+}
+
+#[test]
+fn repeats_are_numbered() {
+  assert_eq(site::ids(["Tests", "Run", "Tests", "Tests", "tests"]), ["tests", "run", "tests-1", "tests-2", "tests-3"]);
+  assert_eq(site::ids([]), []);
+}
+
+// An anchor holds only what `slug` keeps: no space, no ASCII punctuation but `-` and `_`.
+#[test]
+fn slugs_are_anchors(s: Str) {
+  for c in site::slug(s).to_bytes() {
+    assert(c >= 128 || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'-' || c == b'_', "slug of `" + s + "` keeps byte " + c.to_str());
+  }
+}
+
+#[test]
+fn headings_get_ids_and_links() {
+  let html = site::render("# Top\n\n## Run\n\ntext\n\n- ## Run\n\n```\n# not a heading\n```\n");
+  assert(html.contains("<h1 id=\"top\">Top<a class=\"anchor\" href=\"#top\" aria-label=\"link to this section\">#</a></h1>"), "h1");
+  assert(html.contains("<h2 id=\"run\">Run<a class=\"anchor\""), "h2");
+  assert(html.contains("<h2 id=\"run-1\">Run<a class=\"anchor\" href=\"#run-1\""), "the repeat, in a list item");
+  assert(html.contains("<pre><code># not a heading\n</code></pre>"), "code is no heading");
+}
+
+#[test]
+fn raw_html_and_comments() {
+  let html = site::render("<div class=\"hero\">\n<img src=\"docs/a.svg\">\n</div>\n\n<!-- a note\nover lines -->\n```\nkept\n```\n\nSee <b>this</b>.\n");
+  assert(html.starts_with("<div class=\"hero\">\n<img src=\"docs/a.svg\">\n</div>\n"), "a raw block as written");
+  assert(!html.contains("a note"), "a comment dropped");
+  assert(html.contains("<pre><code>kept\n</code></pre>"), "the code after a comment kept");
+  assert(html.contains("<p>See &lt;b&gt;this&lt;/b&gt;.</p>"), "inline HTML is text");
+  let a = site::render("1. item\n\n   <a id=\"init\"></a>`fn init` runs once.\n");
+  assert(a.contains("<a id=\"init\"></a><code>fn init</code> runs once."), "an explicit anchor");
+  assert(site::render("x <a id=\"x y\"></a> no").contains("&lt;a id="), "a name that is not one stays text");
+}
+
+fn kinds() -> Map<Str, site::Kind> {
+  let mut k: Map<Str, site::Kind> = Map::new();
+  k.insert("caps.wit", site::Kind::File);
+  k.insert("docs/proposals/trust.md", site::Kind::File);
+  k.insert("examples/review", site::Kind::Folder);
+  k
+}
+
+#[test]
+fn resolve_as_build_py() {
+  let k = kinds();
+  assert_eq(site::resolve("https://x.example/a.md", "docs", k), Ok("https://x.example/a.md"));
+  assert_eq(site::resolve("mailto:a@b.example", "docs", k), Ok("mailto:a@b.example"));
+  assert_eq(site::resolve("#tests", "docs", k), Ok("#tests"));
+  assert_eq(site::resolve("language.md#init", "docs", k), Ok("language.html#init"));
+  assert_eq(site::resolve("../README.md", "docs", k), Ok("readme.html"));
+  assert_eq(site::resolve("docs/guide.md#fuel", "", k), Ok("guide.html#fuel"));
+  assert_eq(site::resolve("./guide.md", "docs", k), Ok("guide.html"));
+  assert_eq(site::resolve("assets/kio-unicorn.svg#x", "docs", k), Ok("assets/kio-unicorn.svg"));
+  assert_eq(site::resolve("proposals/trust.md#why", "docs", k), Ok(site::GITHUB + "/blob/main/docs/proposals/trust.md#why"));
+  assert_eq(site::resolve("../caps.wit", "docs", k), Ok(site::GITHUB + "/blob/main/caps.wit"));
+  assert_eq(site::resolve("../examples/review/", "docs", k), Ok(site::GITHUB + "/tree/main/examples/review"));
+  assert_eq(site::resolve("nope.md", "docs", k), Err("link to missing file: nope.md (from docs/)"));
+  assert_eq(site::resolve("../../etc/passwd", "docs", k), Err("link to missing file: ../../etc/passwd (from docs/)"));
+  assert_eq(site::resolve("NOPE", "", k), Err("link to missing file: NOPE (from ./)"));
+}
+
+#[test]
+fn lookup_asks_only_for_other_files() {
+  assert_eq(site::lookup("proposals/trust.md#x", "docs"), Some("docs/proposals/trust.md"));
+  assert_eq(site::lookup("guide.md", "docs"), None);
+  assert_eq(site::lookup("https://x.example", "docs"), None);
+  assert_eq(site::lookup("#a", "docs"), None);
+  assert_eq(site::lookup("../../x", "docs"), None);
+  assert_eq(site::normpath("docs", "../examples/./review/"), "examples/review");
+  assert_eq(site::normpath("", "a/../.."), "..");
+}
+
+#[test]
+fn rewrite_resolves_markdown_and_raw_links() {
+  let html = site::render("<p><img src=\"docs/assets/kio-unicorn.svg\"></p>\n\nSee [trust](docs/proposals/trust.md), [gone](gone.md) and [a](https://a.example/?x=1&y=2).\n");
+  let r = site::rewrite(html, "", kinds());
+  assert(r.html.contains("<img src=\"assets/kio-unicorn.svg\">"), "a raw src");
+  assert(r.html.contains("<a href=\"" + site::GITHUB + "/blob/main/docs/proposals/trust.md\">trust</a>"), "a repo file to GitHub");
+  assert(r.html.contains("<a href=\"https://a.example/?x=1&amp;y=2\">a</a>"), "escaped once");
+  assert_eq(r.errors, ["link to missing file: gone.md (from ./)"]);
+}
+
+#[test]
+fn layout_from_string_template() -> Result<(), Str> {
+  let t = site::layout("<title>$title</title><body class=\"${cls}\">$nav$body</body> $$5 <a href=\"$source\">")?;
+  let p = site::pages()[3];
+  let html = site::page(t, p, "<p>hi & bye</p>")?;
+  assert(html.starts_with("<title>Guide · kio</title><body class=\"doc\"><a href=\"index.html\">Home</a>"), html);
+  assert(html.contains("<a href=\"guide.html\" aria-current=page>Guide</a>"), "the current page marked");
+  assert(html.contains("<p>hi & bye</p></body> $5 <a href=\"https://github.com/danglangs/kiolang/blob/main/docs/guide.md\">"), "body raw, $$");
+  assert_eq(site::layout("a $ b").err(), Some("site/template.html: the `$` at byte 2 names nothing; write `$$` for a `$`"));
+  assert(site::layout("{{x}}").is_err(), "mustache text refused");
+  Ok(())
+}
+
+fn out(name: Str, html: Str) -> site::Out { site::Out { name: name, html: html } }
+
+#[test]
+fn link_check_lists_each_broken_link() {
+  let pages = [
+    out("index.html", "<link rel=\"stylesheet\" href=\"style.css\"><img src='assets/kio-unicorn.svg'><a href=\"guide.html#fuel\">f</a><a href=https://x.example/#nope>x</a>"),
+    out("guide.html", "<h2 id=\"fuel\">Fuel</h2><!-- <a href=\"gone.html\"> --><a href=\"#no-such-anchor\">a</a><a href=\"index.html#top\">b</a><a href=\"gone.html\">c</a><a href=\"#fuel\">d</a><a href=\"assets\">e</a>"),
+  ];
+  assert_eq(site::check(pages, ["style.css", "assets/kio-unicorn.svg"]), [
+    "guide.html: #no-such-anchor (no #no-such-anchor)",
+    "guide.html: index.html#top (no #top)",
+    "guide.html: gone.html (no file)",
+  ]);
+  assert_eq(site::check([out("a.html", "<a href=\"style.css#x\">s</a><p id='x'>")], ["style.css"]), ["a.html: style.css#x (no #x)"]);
+  assert_eq(site::check([out("a.html", "<a href=\"a.html#x\" id=\"x\">s</a><a href=\"\">e</a>")], []), []);
+}
+
+#[test]
+fn parse_reads_attributes() {
+  let p = site::parse("<A HREF=\"a.html?x=1&amp;y\" ID=one><img\nsrc = 'b.svg' alt=\"a > b\"/><p id=\"two\">x &lt;a href=\"no\"&gt;</p>");
+  assert_eq(p.refs, ["a.html?x=1&y", "b.svg"]);
+  assert(p.ids.get("one").is_some() && p.ids.get("two").is_some(), "both ids");
+}

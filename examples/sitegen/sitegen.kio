@@ -1,0 +1,60 @@
+// Builds kio's website from the repo into `out`, as kiolang's `site/build.py --no-playground`
+// does, then checks that every relative link and #anchor resolves; a broken one fails the run and
+// nothing is written. Prints the number of pages written.
+//   kio run sitegen.kio --grants sitegen.grants
+mod site;
+
+fn main(repo: Dir, out: Dir) -> Result<Int, Str> {
+  let tpl = site::layout(text(repo, "site/template.html")?)?;
+  let ps = site::pages();
+  let mut kinds: Map<Str, site::Kind> = Map::new();
+  let mut bodies: List<Str> = [];
+  for p in ps {
+    let body = site::render(text(repo, p.src)?);
+    for u in site::urls(body) {
+      let Some(rel) = site::lookup(u, site::base(p)) else { continue; };
+      if kinds.get(rel).is_none() { kinds.insert(rel, kind(repo, rel)?); }
+    }
+    bodies.push(body);
+  }
+  let mut errors: List<Str> = [];
+  let mut outs: List<site::Out> = [];
+  for i in 0..ps.len() {
+    let r = site::rewrite(bodies[i], site::base(ps[i]), kinds);
+    for e in r.errors { errors.push(ps[i].src + ": " + e); }
+    outs.push(site::Out { name: ps[i].out, html: site::page(tpl, ps[i], r.html)? });
+  }
+  if !errors.is_empty() { return Err("build:\n  " + errors.join("\n  ")); }
+  let bad = site::check(outs, site::copies().map(|c| c.out));
+  if !bad.is_empty() { return Err("broken links:\n  " + bad.join("\n  ")); }
+  for o in outs { out.write(o.name, o.html.to_bytes()).map_err(|e| o.name + ": " + e.to_str())?; }
+  for c in site::copies() {
+    if let Some(slash) = c.out.rfind("/") {
+      match out.create_dir(c.out.slice(0, slash)) {
+        Ok(_) => {},
+        Err(IoErr::Exists) => {},
+        Err(e) => return Err(c.out + ": " + e.to_str()),
+      }
+    }
+    let data = repo.read(c.src).map_err(|e| c.src + ": " + e.to_str())?;
+    out.write(c.out, data).map_err(|e| c.out + ": " + e.to_str())?;
+  }
+  Ok(outs.len())
+}
+
+// The UTF-8 file `path` of the repo.
+fn text(repo: Dir, path: Str) -> Result<Str, Str> {
+  let b = repo.read(path).map_err(|e| path + ": " + e.to_str())?;
+  b.try_to_str().ok_or(path + ": not UTF-8")
+}
+
+// Whether `rel` is a file, a directory or missing in the repo.
+fn kind(repo: Dir, rel: Str) -> Result<site::Kind, Str> {
+  match repo.exists(rel) {
+    Ok(false) => return Ok(site::Kind::Missing),
+    Ok(true) => {},
+    Err(IoErr::InvalidPath) => return Ok(site::Kind::Missing),
+    Err(e) => return Err(rel + ": " + e.to_str()),
+  }
+  if repo.list(rel).is_ok() { Ok(site::Kind::Folder) } else { Ok(site::Kind::File) }
+}

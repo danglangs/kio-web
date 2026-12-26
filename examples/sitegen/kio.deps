@@ -1,0 +1,3 @@
+# kiolang libs/, vendored unchanged (../../vendor/README.md).
+markdown    ../../vendor/markdown.kio  sha256:e2637173573e03c3ddbf9e013b598923cb6f221b58ee913f968e539bc40c4d27
+template    ../../vendor/template.kio  sha256:8280cce9f672aa931b0a5f4d3c2abc10f9a938dd6d208fbe9bb44f8c4bafb90a

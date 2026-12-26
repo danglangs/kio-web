@@ -1,0 +1,3 @@
+# kio run sitegen.kio --grants sitegen.grants
+--dir repo=testdata/repo:ro
+--dir out=out

@@ -1,0 +1,3 @@
+// The test root: kio test suite.kio
+// The tests are in tests.kio, which declares the modules they use; `unwrap` is allowed there.
+mod tests;
