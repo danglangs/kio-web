@@ -277,12 +277,7 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
       let at = out.len();
       if back > at { return Err("distance " + back.to_str() + " goes back past the start (" + at.to_str() + " decoded)"); }
       if at + len > want { return Err("inflates past its declared size"); }
-      let from = at - back;
-      if back >= len && len > 8 {
-        out.extend(out.slice(from, from + len));
-      } else {
-        for k in from..from + len { out.push(out[k]); }
-      }
+      out.extend_back(back, len);
     }
   }
   if out.len() != want { return Err("inflates to " + out.len().to_str() + " bytes, declared " + want.to_str()); }
