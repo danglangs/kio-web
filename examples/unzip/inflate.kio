@@ -309,6 +309,7 @@ pub fn crc_table() -> List<Int> {
 
 // CRC-32 (ISO-HDLC, zip's and zlib's) of `b`, continuing from `crc` (0 to start); `t` is crc_table().
 pub fn crc32(t: List<Int>, crc: Int, b: Bytes) -> Int {
+  if t.len() < 256 { return -1; }  // not crc_table(): a CRC no entry has; the guard lets the compiler drop t[..]'s bounds check
   let mut c = crc.bit_xor(4294967295);
   for x in b { c = t[c.bit_xor(x).bit_and(255)].bit_xor(c.shr(8)); }
   c.bit_xor(4294967295)
