@@ -15,7 +15,7 @@ pub struct Entry { name: Str, flags: Int, method: Int, crc: Int, csize: Int, siz
 pub struct Archive { entries: List<Entry>, cd_offset: Int }
 
 // `n` bytes from `at`, little-endian (zip's order); `at + n` must be inside `b`.
-pub fn le(b: Bytes, at: Int, n: Int) -> Int { b.slice(at, at + n).reverse().be_int(0, n) }
+pub fn le(b: Bytes, at: Int, n: Int) -> Int { b.le_int(at, n) }
 
 fn read(dir: Dir, file: Str, at: Int, len: Int) -> Result<Bytes, Str> {
   dir.read_range(file, at, len).map_err(|e| file + ": " + e.to_str())
