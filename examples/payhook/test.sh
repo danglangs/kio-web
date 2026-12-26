@@ -187,8 +187,8 @@ done
 evt_g other.thing stored" ] || { echo "FAIL log after restart"; cat "$store/app.log"; exit 1; }
 # Nothing rejected or unknown is logged.
 ! grep -q 'evt_e\|evt_3' "$store/app.log" || { echo "FAIL log has a rejected event"; exit 1; }
-# Rejected requests are not logged: every line is `<id> <type> <outcome>`.
-! grep -qv '^req [0-9]*: evt_[a-z0-9]* [a-z_.]* \(stored\|notified\|pending\|duplicate\)$' "$store/app.log" || { echo "FAIL log has other lines"; cat "$store/app.log"; exit 1; }
+# Rejected requests are not logged: every line is `<id> <type> <outcome>` (`retried` when a slow notify is retried by a later request).
+! grep -qv '^req [0-9]*: evt_[a-z0-9]* [a-z_.]* \(stored\|notified\|pending\|duplicate\|retried\)$' "$store/app.log" || { echo "FAIL log has other lines"; cat "$store/app.log"; exit 1; }
 n=$((n + 7))
 # The chat: one message per new notifying event (evt_1, a, b, c, d), none for replays, none for
 # other types, each with the Authorization the host injects (the stand-in answers 401 without it).
