@@ -31,6 +31,7 @@ build() { { "$KIO" run sitegen.kio --dir repo="$1:ro" --dir out="$2" --json 2>/d
 want "pages" "$(build "$tmp/repo" "$tmp/kio")" 7
 python3 compare.py "$tmp/py" "$tmp/kio" || { echo "FAIL compare"; exit 1; }
 n=$((n + 1))
+want "tables" "$(cat "$tmp"/kio/*.html | grep -o '<table>' | wc -l | tr -d ' ')" 35
 want "a rerun" "$(build "$tmp/repo" "$tmp/kio")" 7
 
 # ---- planted breaks: each fails with its line, and nothing is written

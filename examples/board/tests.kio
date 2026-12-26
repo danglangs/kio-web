@@ -303,6 +303,21 @@ fn threads_and_replies(env: site::Env, conf: Dir) {
   assert_eq(post(env, st, b, "/t/99", "csrf_token=" + token_in(get(env, st, b, "/")) + "&body=x").status, 404);
 }
 
+// A post may hold a GFM table (libs/markdown, LIB81): cells rendered as Markdown, aligned, `\|`
+// a pipe; a short row padded; markup in a cell escaped like any other text.
+#[test]
+fn a_post_holds_a_table(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let id = start(env, st, c, "Plan", "Before:\r\n\r\n| Step | Who |\r\n|:-----|----:|\r\n| *draft* | `a\\|b` |\r\n| <b>ship</b> |\r\n\r\nAfter.");
+  let page = body(get(env, st, c, "/t/" + id.to_str()));
+  assert(page.contains("<div class=\"body\"><p>Before:</p>\n<table>\n<thead>\n<tr>\n<th align=\"left\">Step</th>\n<th align=\"right\">Who</th>\n</tr>\n</thead>\n<tbody>\n"
+    + "<tr>\n<td align=\"left\"><em>draft</em></td>\n<td align=\"right\"><code>a|b</code></td>\n</tr>\n"
+    + "<tr>\n<td align=\"left\">&lt;b&gt;ship&lt;/b&gt;</td>\n<td align=\"right\"></td>\n</tr>\n</tbody>\n</table>\n<p>After.</p>\n</div>"), page);
+  inert(bodies(page)[0]);
+}
+
 #[test]
 fn pages_of_posts(env: site::Env, conf: Dir) {
   migrated(env);
@@ -574,7 +589,8 @@ fn access_lines_name_the_user(env: site::Env, conf: Dir) {
 fn tags() -> List<Str> {
   ["p>", "/p>", "em>", "/em>", "strong>", "/strong>", "code>", "code class=\"language-", "/code>", "pre>", "/pre>",
   "a href=\"", "/a>", "h1>", "/h1>", "h2>", "/h2>", "h3>", "/h3>", "h4>", "/h4>", "h5>", "/h5>", "h6>", "/h6>",
-  "ul>", "/ul>", "ol>", "ol start=\"", "/ol>", "li>", "/li>", "blockquote>", "/blockquote>", "hr />", "br />"]
+  "ul>", "/ul>", "ol>", "ol start=\"", "/ol>", "li>", "/li>", "blockquote>", "/blockquote>", "hr />", "br />",
+  "table>", "/table>", "thead>", "/thead>", "tbody>", "/tbody>", "tr>", "/tr>", "th>", "th align=\"", "/th>", "td>", "td align=\"", "/td>"]
 }
 
 // Each post's HTML on a thread page.

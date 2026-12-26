@@ -46,13 +46,13 @@ testdata/repo is a copy of kiolang at 5859fad: the seven pages, site/template.ht
 
 ## Compared with build.py
 
-test.sh builds testdata/repo with both programs. [compare.py](compare.py) then checks that both write the same files, and that each page has the same anchors and the same links. On the copy and on kiolang itself, all seven pages match: 113 anchors, 304 distinct links, the same count of each per page.
+test.sh builds testdata/repo with both programs. [compare.py](compare.py) then checks that both write the same files, and that each page has the same anchors, the same links and the same tables (as many, each with as many rows). On the copy and on kiolang itself, all seven pages match: 113 anchors, 304 distinct links, 35 tables of 307 rows, the same count of each per page.
 
 The rendering differs where libs/markdown and build.py's Markdown subset differ. Neither is changed here:
 
 | Where | build.py | sitegen (libs/markdown) |
 |---|---|---|
-| tables: 35 in the seven pages, 307 rows | `<table>` | paragraphs of `\|` text (libs/markdown has no tables); links in cells still links |
+| tables (35 in the seven pages, 307 rows; GFM's, as cmark-gfm renders them, since LIB81) | `<table>`, cells split at every unescaped `\|` | `<table>`, the same rows and cells, but: a row of more cells than the header loses the extra ones (primer.md in the copy: `` `move \|\| client` ``, an unescaped `\|\|` in a code span, which kiolang now escapes), emphasis in cells as below |
 | language.md: the code blocks after `<!-- reserved-names -->` and `<!-- clause-reserved-names -->` | dropped: its comment runs to the next blank line | rendered (CommonMark: the comment ends at `-->`) |
 | language.md: the paragraph opening `<a id="init"></a>` | passed through raw, its backticks literal | Markdown, with the anchor |
 | a code span holding backticks (3 in guide.md) | mispaired: text and code swapped from there to the line's end | CommonMark's pairing |
@@ -65,17 +65,17 @@ The rendering differs where libs/markdown and build.py's Markdown subset differ.
 
 `kio test suite.kio`: 11 tests, one of them a property. They cover `slug` (punctuation, code, links, any script) and a property that a slug holds only anchor characters; repeats numbered; ids and `#` links on headings, one in a list item, none in code; raw HTML, comments and explicit anchors; `resolve` against build.py's cases (schemes, `#`, pages, `../`, the mascot, `blob` and `tree`, missing files, paths outside the repo); `rewrite` over Markdown and raw links, escaped once; the layout (`$name`, `${name}`, `$$`, a bare `$`); and the link check (a missing file, a missing anchor on the page and on another page, comments, quoting, an anchor on a file that is not a page).
 
-`KIO=path/to/kio ./test.sh`: the check, the tests, the authority line and `out` refused on `:ro`. Then both builds of a copy, compare.py, and a rerun into the same `out`. Then four planted breaks in guide.md, each of which fails with its line and writes nothing: a missing file, a missing anchor, a missing anchor on first-job.html, and two at once, both listed. 17 checks.
+`KIO=path/to/kio ./test.sh`: the check, the tests, the authority line and `out` refused on `:ro`. Then both builds of a copy, compare.py, the 35 tables in kio's pages, and a rerun into the same `out`. Then four planted breaks in guide.md, each of which fails with its line and writes nothing: a missing file, a missing anchor, a missing anchor on first-job.html, and two at once, both listed. 19 checks.
 
 ## Size and cost
 
 Code lines (no blanks or comments): site.kio 374, sitegen.kio 51, so **425** of app. tests.kio 119, test.sh 51 lines, compare.py 52.
 
-Measured with kio 0.1.35 (Apple M3 Max) on testdata/repo (383 KB of Markdown):
+Measured with kio 0.1.35 (Apple M3 Max) on testdata/repo (383 KB of Markdown), before LIB81's tables:
 
 | | Fuel | Wall time |
 |---|---|---|
 | `kio run sitegen.kio` | 141.7 M (of `kio run`'s 10 G) | 0.10-0.11 s (the run itself 15 ms) |
 | `python3 site/build.py --no-playground` | | 0.06 s |
 
-Where the fuel goes: `markdown::to_html` 69.6 M (49%), the link check 21.8 M (15%), `markdown::headings` 16.1 M (11%; it parses the blocks a second time to find the headings), raw-HTML splitting 7.6 M, link rewriting 7.6 M, anchors 5.5 M. A first version cut `html.slice(0, j)` at every attribute to test what came before it, which was quadratic and cost 215.6 M.
+Where the fuel goes: `markdown::to_html` 69.6 M (49%), the link check 21.8 M (15%), `markdown::headings` 16.1 M (11%; it parses the blocks a second time to find the headings), raw-HTML splitting 7.6 M, link rewriting 7.6 M, anchors 5.5 M. A first version cut `html.slice(0, j)` at every attribute to test what came before it, which was quadratic and cost 215.6 M. With tables (LIB81) the run is 156.2 M (+10%): `to_html` renders 35 tables of cells where it wrote paragraphs (+8% on its own), and the pages it hands to the link check are larger; wall time unchanged.

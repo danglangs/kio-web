@@ -1,4 +1,5 @@
-"""Compares two builds of the site: the same files, and per page the same anchors and links.
+"""Compares two builds of the site: the same files, and per page the same anchors, links and tables
+(as many, each with as many rows).
     python3 compare.py PY_OUT KIO_OUT [--detail]"""
 import os, sys
 from html.parser import HTMLParser
@@ -7,9 +8,13 @@ from html.parser import HTMLParser
 class Links(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.ids, self.refs = set(), []
+        self.ids, self.refs, self.tables = set(), [], []
 
     def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self.tables.append(0)
+        elif tag == "tr":
+            self.tables[-1] += 1
         a = dict(attrs)
         if "id" in a:
             self.ids.add(a["id"])
@@ -47,6 +52,9 @@ for name in files(a):
         print(f"{name}: links: only build.py {sorted(set(pa.refs) - set(pb.refs))[:20]}, only kio {sorted(set(pb.refs) - set(pa.refs))[:20]}")
     elif detail and sorted(pa.refs) != sorted(pb.refs):
         print(f"{name}: link counts differ: build.py {len(pa.refs)}, kio {len(pb.refs)}")
+    if pa.tables != pb.tables:
+        bad += 1
+        print(f"{name}: tables: build.py {len(pa.tables)}, kio {len(pb.tables)} (rows: {pa.tables} against {pb.tables})")
     if detail:
-        print(f"{name}: {len(pa.ids)} anchors, {len(set(pa.refs))} distinct links")
+        print(f"{name}: {len(pa.ids)} anchors, {len(set(pa.refs))} distinct links, {len(pa.tables)} tables, {sum(pa.tables)} rows")
 sys.exit(1 if bad else 0)
