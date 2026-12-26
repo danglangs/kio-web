@@ -351,13 +351,14 @@ fn may_fence(c: Int) -> Bool { c == 96 || c == 126 }
 fn may_hr(c: Int) -> Bool { c == 42 || c == 45 || c == 95 }
 fn may_marker(c: Int) -> Bool { c == 45 || c == 43 || c == 42 || (c >= 48 && c <= 57) }
 
-// A line that is paragraph text wherever it is: no block can start with it (`raw`: with HTML
-// blocks, which start with `<`).
+// A line that is paragraph text wherever it is: no block can start with it (`raw`: nor an HTML
+// block).
 fn plain(l: L, raw: Bool) -> Bool {
   if is_blank(l) || indented(l, 4) { return false; }
   let c = lead(l);
-  !may_start(c) && !(raw && c == 60)
+  !may_start(c) && !(raw && c == 60 && html_start(l, true) > 0)
 }
+
 
 // A line that ends a paragraph in the same container, `depth` containers deep (at MAX_DEPTH a
 // quote or list marker is the paragraph's text); `raw`: an HTML block of kinds 1-6 too.
@@ -381,8 +382,28 @@ fn starts_block(l: L, raw: Bool) -> Bool {
 
 // ---------------------------------------------------------------- HTML blocks (raw_html only)
 
-// The tag names of an HTML block of kind 6, each between `|`s.
-const BLOCK_TAGS: Str = "|address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul|";
+// Whether lowercase `name` (not empty) is a tag name of an HTML block of kind 6, by its first
+// letter first: a line of `<x` is asked on every line of a paragraph.
+fn block_tag(name: Str) -> Bool {
+  match name.byte_at(0) {
+    b'a' => name == "address" || name == "article" || name == "aside",
+    b'b' => name == "base" || name == "basefont" || name == "blockquote" || name == "body",
+    b'c' => name == "caption" || name == "center" || name == "col" || name == "colgroup",
+    b'd' => name == "dd" || name == "details" || name == "dialog" || name == "dir" || name == "div" || name == "dl" || name == "dt",
+    b'f' => name == "fieldset" || name == "figcaption" || name == "figure" || name == "footer" || name == "form" || name == "frame" || name == "frameset",
+    b'h' => name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6" || name == "head" || name == "header" || name == "hr" || name == "html",
+    b'i' => name == "iframe",
+    b'l' => name == "legend" || name == "li" || name == "link",
+    b'm' => name == "main" || name == "menu" || name == "menuitem",
+    b'n' => name == "nav" || name == "noframes",
+    b'o' => name == "ol" || name == "optgroup" || name == "option",
+    b'p' => name == "p" || name == "param",
+    b's' => name == "search" || name == "section" || name == "summary",
+    b't' => name == "table" || name == "tbody" || name == "td" || name == "tfoot" || name == "th" || name == "thead" || name == "title" || name == "tr" || name == "track",
+    b'u' => name == "ul",
+    _ => false,
+  }
+}
 
 // The kind of HTML block `l` starts, CommonMark's 1-7 (kind 7, a whole tag alone on the line,
 // only when `seven`: it cannot interrupt a paragraph), or 0.
@@ -406,9 +427,10 @@ fn html_start(l: L, seven: Bool) -> Int {
   let name = s.slice(a, e).to_lowercase();
   let after = if e < n { s.byte_at(e) } else { 32 };
   if c != 47 && (is_ws(after) || after == 62) && (name == "pre" || name == "script" || name == "style" || name == "textarea") { return 1; }
-  if (is_ws(after) || after == 62 || (after == 47 && e + 1 < n && s.byte_at(e + 1) == 62)) && BLOCK_TAGS.contains("|" + name + "|") { return 6; }
+  if (is_ws(after) || after == 62 || (after == 47 && e + 1 < n && s.byte_at(e + 1) == 62)) && block_tag(name) { return 6; }
   if seven {
-    let t = tag_end(s.to_bytes(), i, n, n);
+    let t = tag_end(s.to_bytes(), i);
+
     if t > 0 && t + ws_len_at(s, t) == n { return 7; }
   }
   0
@@ -521,7 +543,6 @@ enum Block {
   Items(Bool, Int, Bool, List<List<Block>>),        // ordered, start, tight, items
   Table(List<Int>, List<List<Str>>),                // alignments, rows (the header first)
   Html(Str),                                        // raw HTML lines, each with its line end
-  Titled(Int, Str, Str),                            // a heading with an id: level, id, its HTML
 }
 
 
@@ -1254,7 +1275,7 @@ fn inline(out: List<Str>, s: Str, raw: Bool) -> List<Str> {
   // run of `k` from there on starts (-1 for none), so a later run with no closer costs
   // nothing: searching again for each run would cost the rest of the text each time.
   let mut last = brackets;   // the same empty list until either is pushed to
-  let mut ends = brackets;   // raw HTML's terminators' last offsets (`raw_ends`), once needed
+  let mut ends = brackets;   // raw HTML's terminators' last offsets (`raw_ends`), when first needed
   let mut searched = false;
   // Whether a `*` (`_`) run that can open has been read, and whether a later one can close:
   // without such a pair `emphasis` changes nothing.
@@ -1371,8 +1392,8 @@ fn inline(out: List<Str>, s: Str, raw: Bool) -> List<Str> {
     if c == 60 {
       if let Some(a) = autolink(s, b, i) { buf.extend(a.html.to_bytes()); i = a.end; continue; }
       if raw {
-        if ends.len() == 0 { ends = raw_ends(s); }
-        let e = raw_at(b, i, ends);
+        let mut e = raw_at(b, i, ends);
+        if e == -2 { ends = raw_ends(s); e = raw_at(b, i, ends); }
         if e > 0 { buf.extend(b.slice(i, e)); i = e; continue; }
       }
       buf.extend(LT.to_bytes());
@@ -1406,43 +1427,46 @@ fn inline(out: List<Str>, s: Str, raw: Bool) -> List<Str> {
 
 // ---------------------------------------------------------------- raw HTML (raw_html only)
 
-// Where the last `"`, `'`, `-->`, `?>`, `>` and `]]>` of `s` start (-1 for none). A search for one
-// from past its last start fails at once: without that, text of many `<!--` (or `<a b="`) with no
-// end would be read to its end from each.
+// Where the last `-->`, `?>`, `>` and `]]>` of `s` start (-1 for none). A search for one from past
+// its last start fails at once: without that, text of many `<!--` with no `-->` would be read to
+// its end from each. (A quoted attribute value needs none: each start holds its own quote, so a
+// search for the closing one stops at the next start's.)
 fn raw_ends(s: Str) -> List<Int> {
   let mut out: List<Int> = [];
-  for t in ["\"", "'", "-->", "?>", ">", "]]>"] { out.push(match s.rfind(t) { Some(k) => k, None => -1 }); }
+  for t in ["-->", "?>", ">", "]]>"] { out.push(match s.rfind(t) { Some(k) => k, None => -1 }); }
   out
 }
 
-// The end of `t` (k its index in `raw_ends`) found from `from`, or -1.
+// The end of `t` (k its index in `raw_ends`) found from `from`, or -1; -2 when `ends` is not
+// yet known.
 fn raw_find(b: Bytes, from: Int, t: Str, k: Int, ends: List<Int>) -> Int {
+  if ends.len() == 0 { return -2; }
   if from > ends[k] { return -1; }
   match b.find_from(t.to_bytes(), from) { Some(e) => e + t.len(), None => -1 }
 }
 
 // The end of the raw HTML at `b[i]` (a `<`): an open or closing tag, a comment, a processing
-// instruction, a declaration or CDATA, as CommonMark reads them; -1 when none starts there.
+// instruction, a declaration or CDATA, as CommonMark reads them; -1 when none starts there, -2
+// when it takes `ends` and they are not yet known (`[]`).
 fn raw_at(b: Bytes, i: Int, ends: List<Int>) -> Int {
   let n = b.len();
   if i + 1 >= n { return -1; }
   let c = b[i + 1];
-  if c == 63 { return raw_find(b, i + 2, "?>", 3, ends); }
-  if c != 33 { return tag_end(b, i, ends[0], ends[1]); }
+  if c == 63 { return raw_find(b, i + 2, "?>", 1, ends); }
+  if c != 33 { return tag_end(b, i); }
   if i + 3 < n && b[i + 2] == 45 && b[i + 3] == 45 {
     if i + 4 < n && b[i + 4] == 62 { return i + 5; }
     if i + 5 < n && b[i + 4] == 45 && b[i + 5] == 62 { return i + 6; }
-    return raw_find(b, i + 4, "-->", 2, ends);
+    return raw_find(b, i + 4, "-->", 0, ends);
   }
-  if i + 8 < n && b.slice(i, i + 9) == "<![CDATA[".to_bytes() { return raw_find(b, i + 9, "]]>", 5, ends); }
-  if i + 2 < n && is_letter(b[i + 2]) { return raw_find(b, i + 3, ">", 4, ends); }
+  if i + 8 < n && b.slice(i, i + 9) == "<![CDATA[".to_bytes() { return raw_find(b, i + 9, "]]>", 3, ends); }
+  if i + 2 < n && is_letter(b[i + 2]) { return raw_find(b, i + 3, ">", 2, ends); }
   -1
 }
 
 // The end of the open or closing tag at `b[i]`, or -1: `<name`, attributes (` name`, ` name=v`,
 // `v` unquoted, in `'` or in `"`), then `>` or `/>`; `</name>`. Whitespace may hold one line end.
-// `q2`, `q1`: where the last `"` and `'` start (`b.len()` when not known).
-fn tag_end(b: Bytes, i: Int, q2: Int, q1: Int) -> Int {
+fn tag_end(b: Bytes, i: Int) -> Int {
   let n = b.len();
   let close = i + 1 < n && b[i + 1] == 47;
   let mut j = if close { i + 2 } else { i + 1 };
@@ -1467,7 +1491,6 @@ fn tag_end(b: Bytes, i: Int, q2: Int, q1: Int) -> Int {
       if v >= n { return -1; }
       let q = b[v];
       if q == 34 || q == 39 {
-        if v + 1 > (if q == 34 { q2 } else { q1 }) { return -1; }
         let Some(e) = b.find_from(b.slice(v, v + 1), v + 1) else { return -1; };
         j = e + 1;
       } else {
@@ -1499,8 +1522,9 @@ fn cr(out: List<Str>) -> List<Str> {
   o
 }
 
-// `raw`: raw HTML passed through.
-fn render(out: List<Str>, b: Block, tight: Bool, raw: Bool) -> List<Str> {
+// `raw`: raw HTML passed through; `ids`: a heading is one piece for `number` to give its id, NUL
+// (never in the text: `lines_in` replaces it), its level, its HTML, and then a line end.
+fn render(out: List<Str>, b: Block, tight: Bool, raw: Bool, ids: Bool) -> List<Str> {
   let mut o = out;
   match b {
     Block::Para(t) => {
@@ -1512,14 +1536,13 @@ fn render(out: List<Str>, b: Block, tight: Bool, raw: Bool) -> List<Str> {
     }
     Block::Heading(n, t, _, _) => {
       o = cr(o);
+      if ids {
+        o.push("\0" + n.to_str() + inline([], t, raw).join(""));
+        o.push("\n");
+        return o;
+      }
       o.push("<h" + n.to_str() + ">");
       o = inline(o, t, raw);
-      o.push("</h" + n.to_str() + ">\n");
-    }
-    Block::Titled(n, id, h) => {
-      o = cr(o);
-      o.push("<h" + n.to_str() + " id=\"" + escape(id) + "\">");
-      o = put(o, h);
       o.push("</h" + n.to_str() + ">\n");
     }
     Block::Html(t) => { o = cr(o); o.push(t); }
@@ -1533,7 +1556,7 @@ fn render(out: List<Str>, b: Block, tight: Bool, raw: Bool) -> List<Str> {
     Block::Quote(bs) => {
       o = cr(o);
       o.push("<blockquote>\n");
-      for x in bs { o = render(o, x, false, raw); }
+      for x in bs { o = render(o, x, false, raw, ids); }
       o = cr(o);
       o.push("</blockquote>\n");
     }
@@ -1543,7 +1566,7 @@ fn render(out: List<Str>, b: Block, tight: Bool, raw: Bool) -> List<Str> {
       else { o.push(if ordered { "<ol>\n" } else { "<ul>\n" }); }
       for item in items {
         o.push("<li>");
-        for x in item { o = render(o, x, tight2, raw); }
+        for x in item { o = render(o, x, tight2, raw, ids); }
         o.push("</li>\n");
       }
       o.push(if ordered { "</ol>\n" } else { "</ul>\n" });
@@ -1605,10 +1628,10 @@ pub fn to_html(src: Str) -> Str { to_html_with(src, Options { ids: false, raw_ht
 pub struct Options { ids: Bool, raw_html: Bool }
 
 pub fn to_html_with(src: Str, o: Options) -> Str {
-  let mut bs = parse(split_lines(src), 0, 0, o.raw_html).blocks;
-  if o.ids { bs = titled(bs, Map::new(), o.raw_html).blocks; }
+  let p = parse(split_lines(src), 0, 0, o.raw_html);
   let mut out: List<Str> = [];
-  for b in bs { out = render(out, b, false, o.raw_html); }
+  for b in p.blocks { out = render(out, b, false, o.raw_html, o.ids); }
+  if o.ids { out = number(out); }
   out.join("")
 }
 
@@ -1663,40 +1686,21 @@ fn named(s: Str, seen: Map<Str, Int>) -> Named {
   Named { id: if k > 0 { s + "-" + k.to_str() } else { s }, seen: m }
 }
 
-struct Titles { blocks: List<Block>, seen: Map<Str, Int> }
-
-// `bs` with every heading, in document order, a `Titled` with its id and inline HTML.
-fn titled(bs: List<Block>, seen: Map<Str, Int>, raw: Bool) -> Titles {
-  let mut out: List<Block> = [];
-  let mut m = seen;
-  for b in bs {
-    match b {
-      Block::Heading(n, t, _, _) => {
-        let h = inline([], t, raw).join("");
-        let x = named(slug(h), m);
-        m = x.seen;
-        out.push(Block::Titled(n, x.id, h));
-      }
-      Block::Quote(xs) => {
-        let r = titled(xs, m, raw);
-        m = r.seen;
-        out.push(Block::Quote(r.blocks));
-      }
-      Block::Items(ordered, start, tight, items) => {
-        let mut its: List<List<Block>> = [];
-        for item in items {
-          let r = titled(item, m, raw);
-          m = r.seen;
-          its.push(r.blocks);
-        }
-        out.push(Block::Items(ordered, start, tight, its));
-      }
-      _ => out.push(b),
-    }
+// `render`'s pieces with each heading's (`ids`) as `<hN id="..">..</hN>`, in document order.
+fn number(ps: List<Str>) -> List<Str> {
+  let mut out = ps;
+  let mut seen: Map<Str, Int> = Map::new();
+  for k in 0..ps.len() {
+    let p = ps[k];
+    if p.byte_at(0) != 0 { continue; }
+    let n = p.slice(1, 2);
+    let h = p.slice(2, p.len());
+    let x = named(slug(h), seen);
+    seen = x.seen;
+    out[k] = ["<h", n, " id=\"", escape(x.id), "\">", h, "</h", n, ">"].join("");
   }
-  Titles { blocks: out, seen: m }
+  out
 }
-
 
 // ---------------------------------------------------------------- outline
 
