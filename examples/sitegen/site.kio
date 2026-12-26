@@ -41,197 +41,32 @@ pub fn base(p: Page) -> Str {
   match p.src.rfind("/") { Some(i) => p.src.slice(0, i), None => "" }
 }
 
-// ---- anchors
+// ---- the body
 
-// GitHub's heading anchor, as build.py's `slug`: links reduced to their text, backticks and
-// `**` dropped, lowercased, every character but letters, digits, `_`, `-` and spaces dropped,
-// spaces to `-`. Repeats are numbered by `ids`.
-pub fn slug(text: Str) -> Str {
-  let low = unlink(text).replace("`", "").replace("**", "").trim().to_lowercase();
-  let b = low.to_bytes();
-  let mut out = "".to_bytes();
-  let mut i = 0;
-  while i < b.len() {
-    let c = b[i];
-    let n = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 };
-    if c == b' ' { out.push(b'-'); }
-    else if c < 128 {
-      if (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'_' || c == b'-' { out.push(c); }
-    } else if low.slice(i, i + n).is_alphanumeric() { out.extend(low.slice(i, i + n).to_bytes()); }
-    i += n;
-  }
-  out.to_str()
+// A page's body before its links are resolved: libs/markdown with GitHub's heading ids and raw
+// HTML passed through (the repo's own docs: trusted), each heading given a link to itself.
+pub fn render(src: Str) -> Str {
+  anchor_links(markdown::to_html_with(src, markdown::Options { ids: true, raw_html: true }))
 }
 
-// `[text](url)` as `text`, as build.py's `\[([^\]]*)\]\([^)]*\)`.
-fn unlink(s: Str) -> Str {
-  let b = s.to_bytes();
-  let mut out = "".to_bytes();
-  let mut i = 0;
-  while i < b.len() {
-    if b[i] == b'[' {
-      if let Some(close) = b.find_from("]".to_bytes(), i + 1) {
-        if close + 1 < b.len() && b[close + 1] == b'(' {
-          if let Some(end) = b.find_from(")".to_bytes(), close + 2) {
-            out.extend(b.slice(i + 1, close));
-            i = end + 1;
-            continue;
-          }
-        }
-      }
-    }
-    out.push(b[i]);
-    i += 1;
-  }
-  out.to_str()
-}
-
-// The anchors of a page's headings, in order: each `slug`, a repeat numbered `-1`, `-2`.
-pub fn ids(texts: List<Str>) -> List<Str> {
-  let mut seen: Map<Str, Int> = Map::new();
-  let mut out: List<Str> = [];
-  for t in texts {
-    let s = slug(t);
-    let n = seen.get(s).unwrap_or(0);
-    seen.insert(s, n + 1);
-    out.push(if n > 0 { s + "-" + n.to_str() } else { s });
-  }
-  out
-}
-
-// `html` with the k-th `<hN>` given `id="ids[k]"` and a link to it before its `</hN>`, as
-// build.py writes them. Only the renderer writes `<h`: libs/markdown escapes every `<` of text.
-pub fn with_ids(html: Str, ids: List<Str>) -> Str {
-  let b = html.to_bytes();
-  let mut out: List<Str> = [];
-  let mut at = 0;
-  let mut k = 0;
-  while k < ids.len() {
-    let Some(open) = next_heading(b, at) else { break; };
-    let n = html.slice(open + 2, open + 3);
-    let Some(close) = b.find_from(("</h" + n + ">").to_bytes(), open) else { break; };
-    let id = ids[k];
-    out.push(html.slice(at, open));
-    out.push("<h" + n + " id=\"" + markdown::escape(id) + "\">");
-    out.push(html.slice(open + 4, close));
-    out.push("<a class=\"anchor\" href=\"#" + markdown::escape(id) + "\" aria-label=\"link to this section\">#</a>");
-    at = close;
-    k += 1;
-  }
-  out.push(html.slice(at, html.len()));
-  out.join("")
-}
-
-// The offset of the next `<h1>`..`<h6>` at or after `at`.
-fn next_heading(b: Bytes, at: Int) -> Option<Int> {
-  let mut i = at;
-  loop {
-    let Some(j) = b.find_from("<h".to_bytes(), i) else { return None; };
-    if j + 3 < b.len() && b[j + 2] >= b'1' && b[j + 2] <= b'6' && b[j + 3] == b'>' { return Some(j); }
-    i = j + 2;
-  }
-}
-
-// An anchor written in the Markdown as `<a id="name"></a>` (name of letters, digits, `_`, `-`),
-// which libs/markdown shows as text, made a real anchor again.
-pub fn explicit_anchors(html: Str) -> Str {
-  let open = "&lt;a id=&quot;";
-  let close = "&quot;&gt;&lt;/a&gt;";
-  if !html.contains(open) { return html; }
+// `html` with a link to each `<hN id="..">`'s id before its `</hN>`, as build.py writes them.
+fn anchor_links(html: Str) -> Str {
   let b = html.to_bytes();
   let mut out: List<Str> = [];
   let mut at = 0;
   let mut from = 0;
   loop {
-    let Some(i) = b.find_from(open.to_bytes(), from) else { break; };
-    let name_at = i + open.len();
-    from = name_at;
-    let Some(name_end) = b.find_from(close.to_bytes(), name_at) else { break; };
-    let name = html.slice(name_at, name_end);
-    if name == "" || !name.to_bytes().all(|c| (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_' || c == b'-') { continue; }
-    out.push(html.slice(at, i));
-    out.push("<a id=\"" + name + "\"></a>");
-    at = name_end + close.len();
-    from = at;
+    let Some(j) = b.find_from(" id=\"".to_bytes(), from) else { break; };
+    from = j + 5;
+    if j < 3 || b[j - 3] != b'<' || b[j - 2] != b'h' || b[j - 1] < b'1' || b[j - 1] > b'6' { continue; }
+    let Some(q) = b.find_from("\"".to_bytes(), from) else { break; };
+    let Some(close) = b.find_from(("</h" + html.slice(j - 1, j) + ">").to_bytes(), q) else { break; };
+    out.push(html.slice(at, close));
+    out.push("<a class=\"anchor\" href=\"#" + html.slice(from, q) + "\" aria-label=\"link to this section\">#</a>");
+    at = close;
+    from = close;
   }
   out.push(html.slice(at, html.len()));
-  out.join("")
-}
-
-// ---- raw HTML
-
-// A piece of a page's Markdown: raw HTML (passed through) or Markdown (rendered).
-pub struct Chunk { raw: Bool, text: Str }
-
-// `src` split as build.py reads it at the top level: a line starting `<` at the start of a block
-// (the first line, or after a blank one), outside fenced code, begins raw HTML up to the next blank
-// line, but an HTML comment ends at its `-->` line and is dropped (CommonMark's rule; build.py
-// drops all up to the blank line). The rest is Markdown.
-pub fn chunks(src: Str) -> List<Chunk> {
-  let lines = src.split("\n");
-  let mut out: List<Chunk> = [];
-  let mut md: List<Str> = [];
-  let mut fence = 0;
-  let mut i = 0;
-  while i < lines.len() {
-    let l = lines[i];
-    let t = l.trim();
-    if fence > 0 {
-      if t.len() >= fence && ticks(t) == t.len() { fence = 0; }
-      md.push(l);
-      i += 1;
-    } else if ticks(t) >= 3 {
-      fence = ticks(t);
-      md.push(l);
-      i += 1;
-    } else if l.starts_with("<") && (i == 0 || lines[i - 1].trim() == "") {
-      if !md.is_empty() { out.push(Chunk { raw: false, text: md.join("\n") }); md = []; }
-      if l.starts_with("<!--") {
-        while i < lines.len() && !lines[i].contains("-->") { i += 1; }
-        i += 1;
-        continue;
-      }
-      let mut raw: List<Str> = [];
-      while i < lines.len() && lines[i].trim() != "" { raw.push(lines[i]); i += 1; }
-      out.push(Chunk { raw: true, text: raw.join("\n") });
-    } else {
-      md.push(l);
-      i += 1;
-    }
-  }
-  if !md.is_empty() { out.push(Chunk { raw: false, text: md.join("\n") }); }
-  out
-}
-
-// The backticks `s` starts with.
-fn ticks(s: Str) -> Int {
-  let mut n = 0;
-  while n < s.len() && s.byte_at(n) == b'`' { n += 1; }
-  n
-}
-
-// A page's body before its links are resolved: raw HTML as written, Markdown through
-// libs/markdown with heading anchors (numbered across the page) and explicit anchors.
-pub fn render(src: Str) -> Str {
-  let cs = chunks(src);
-  let mut texts: List<Str> = [];
-  let mut htmls: List<Str> = [];
-  let mut counts: List<Int> = [];
-  for c in cs {
-    if c.raw { htmls.push(c.text + "\n"); counts.push(0); continue; }
-    let hs = markdown::headings(c.text);
-    for h in hs { texts.push(h.text.replace("\n", " ")); }
-    htmls.push(markdown::to_html(c.text));
-    counts.push(hs.len());
-  }
-  let all = ids(texts);
-  let mut out: List<Str> = [];
-  let mut k = 0;
-  for j in 0..htmls.len() {
-    let n = counts[j];
-    out.push(if cs[j].raw { htmls[j] } else { explicit_anchors(with_ids(htmls[j], all.slice(k, k + n))) });
-    k += n;
-  }
   out.join("")
 }
 

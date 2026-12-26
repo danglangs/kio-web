@@ -318,6 +318,20 @@ fn a_post_holds_a_table(env: site::Env, conf: Dir) {
   inert(bodies(page)[0]);
 }
 
+// A post's raw HTML stays text: board renders with `markdown::to_html`, never `to_html_with`'s
+// `raw_html` (LIB82: for trusted sources only). A script block, an inline tag and a comment.
+#[test]
+fn a_posts_script_stays_escaped(env: site::Env, conf: Dir) {
+  migrated(env);
+  let st = startup(conf);
+  let c = login(env, st, "alice");
+  let id = start(env, st, c, "Hi", "<script>alert(1)</script>\n\nsee <img src=x onerror=alert(1)> <!-- c -->");
+  let page = body(get(env, st, c, "/t/" + id.to_str()));
+  assert(page.contains("<div class=\"body\"><p>&lt;script&gt;alert(1)&lt;/script&gt;</p>\n<p>see &lt;img src=x onerror=alert(1)&gt; &lt;!-- c --&gt;</p>\n</div>"), page);
+  assert(!page.contains("<script>alert"), "no script tag");
+  inert(bodies(page)[0]);
+}
+
 #[test]
 fn pages_of_posts(env: site::Env, conf: Dir) {
   migrated(env);

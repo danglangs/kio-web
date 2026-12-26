@@ -5,4 +5,4 @@ url         ../../vendor/url.kio  sha256:8a2c5e0ae520a365741e3fc8f15304f4a79abf5
 router      ../../vendor/router.kio  sha256:0398f567008f211e73b732fc5633fdca58bb1ec625996139d50514c08b43f837
 template    ../../vendor/template.kio  sha256:8280cce9f672aa931b0a5f4d3c2abc10f9a938dd6d208fbe9bb44f8c4bafb90a
 log         ../../vendor/log.kio  sha256:b33d9e691a80678efc65ed06718c22243d917c8b5471ab67677e8777eaeaf6ab
-markdown    ../../vendor/markdown.kio  sha256:4f10e0e3b0d6486fff2308c302fad37b2ad1093ead632863c133cd7efe7776a9
+markdown    ../../vendor/markdown.kio  sha256:70f9bba2a593c34d73b7dd665c3736259f8859730225b792aebe04a1e067a726

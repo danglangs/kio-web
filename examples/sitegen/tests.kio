@@ -1,34 +1,8 @@
 // sitegen's tests (root: suite.kio): kio test suite.kio
-// Anchors as GitHub (and build.py) make them, links resolved as build.py's `resolve`, raw HTML,
+// Heading anchors and links, links resolved as build.py's `resolve`, raw HTML,
 // the layout, and the link check.
 mod markdown;
 mod site;
-
-#[test]
-fn slug_as_github() {
-  assert_eq(site::slug("Where fuel goes"), "where-fuel-goes");
-  assert_eq(site::slug("`kio check` --grants: the report!"), "kio-check---grants-the-report");
-  assert_eq(site::slug("**Bold** and [a link](guide.md#x)"), "bold-and-a-link");
-  assert_eq(site::slug("  Rng, Clock, Log  "), "rng-clock-log");
-  assert_eq(site::slug("snake_case & co."), "snake_case--co");
-  // letters and digits of any script stay; other symbols go (Python's `\w`)
-  assert_eq(site::slug("Café → Straße 日本"), "café--straße-日本");
-  assert_eq(site::slug("C. A change that stays inside its authority, and is wrong"), "c-a-change-that-stays-inside-its-authority-and-is-wrong");
-}
-
-#[test]
-fn repeats_are_numbered() {
-  assert_eq(site::ids(["Tests", "Run", "Tests", "Tests", "tests"]), ["tests", "run", "tests-1", "tests-2", "tests-3"]);
-  assert_eq(site::ids([]), []);
-}
-
-// An anchor holds only what `slug` keeps: no space, no ASCII punctuation but `-` and `_`.
-#[test]
-fn slugs_are_anchors(s: Str) {
-  for c in site::slug(s).to_bytes() {
-    assert(c >= 128 || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'-' || c == b'_', "slug of `" + s + "` keeps byte " + c.to_str());
-  }
-}
 
 #[test]
 fn headings_get_ids_and_links() {
@@ -39,16 +13,15 @@ fn headings_get_ids_and_links() {
   assert(html.contains("<pre><code># not a heading\n</code></pre>"), "code is no heading");
 }
 
+// Raw HTML as CommonMark passes it (libs/markdown's `raw_html`): blocks, comments and inline tags.
 #[test]
 fn raw_html_and_comments() {
   let html = site::render("<div class=\"hero\">\n<img src=\"docs/a.svg\">\n</div>\n\n<!-- a note\nover lines -->\n```\nkept\n```\n\nSee <b>this</b>.\n");
   assert(html.starts_with("<div class=\"hero\">\n<img src=\"docs/a.svg\">\n</div>\n"), "a raw block as written");
-  assert(!html.contains("a note"), "a comment dropped");
-  assert(html.contains("<pre><code>kept\n</code></pre>"), "the code after a comment kept");
-  assert(html.contains("<p>See &lt;b&gt;this&lt;/b&gt;.</p>"), "inline HTML is text");
+  assert(html.contains("<!-- a note\nover lines -->\n<pre><code>kept\n</code></pre>"), "a comment, to its end, then the code after it");
+  assert(html.contains("<p>See <b>this</b>.</p>"), "inline HTML");
   let a = site::render("1. item\n\n   <a id=\"init\"></a>`fn init` runs once.\n");
   assert(a.contains("<a id=\"init\"></a><code>fn init</code> runs once."), "an explicit anchor");
-  assert(site::render("x <a id=\"x y\"></a> no").contains("&lt;a id="), "a name that is not one stays text");
 }
 
 fn kinds() -> Map<Str, site::Kind> {
