@@ -1,0 +1,316 @@
+// DEFLATE (RFC 1951) and CRC-32 for zip entries. No capability: bytes in, bytes or a message out.
+
+pub const FAST: Int = 10;       // at most this many bits looked up at once; a longer code is read bit by bit
+const CRC_POLY: Int = 3988292384;  // 0xEDB88320, the reflected CRC-32 polynomial
+
+// A canonical Huffman code. `fast[bits & mask]` is sym * 16 + length for a code of at most
+// log2(mask + 1) bits (the stream's next bits, least significant first; the longest code's length,
+// at most FAST), else 0. `count[l]` codes have length l; `syms` lists the symbols in code order,
+// for the codes longer than that.
+pub struct Huff { fast: List<Int>, mask: Int, count: List<Int>, syms: List<Int> }
+
+// The fixed codes of block type 1 and CRC-32's table, built once for every entry.
+// `lpack[sym]` for a length symbol and `dpack[sym]` for a distance symbol pack the base, the mask
+// of the extra bits and their count: base * 2^24 + mask * 16 + count.
+pub struct Coder { lit: Huff, dist: Huff, crc: List<Int>, lpack: List<Int>, dpack: List<Int> }
+
+pub fn coder() -> Coder {
+  let lbase = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+  let lext = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+  let dbase = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+  let dext = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+  let mut lpack = zeros(257);
+  for i in 0..29 { lpack.push(pack(lbase[i], lext[i])); }
+  let mut dpack: List<Int> = [];
+  for i in 0..30 { dpack.push(pack(dbase[i], dext[i])); }
+  Coder { lit: fixed_lit(), dist: fixed_dist(), crc: crc_table(), lpack: lpack, dpack: dpack }
+}
+
+fn pack(base: Int, extra: Int) -> Int { base.shl(24) + (1.shl(extra) - 1).shl(4) + extra }
+
+// n zeros, by doubling (`extend` copies far faster than a loop of `push`)
+fn zeros(n: Int) -> List<Int> {
+  let mut xs: List<Int> = [0];
+  while xs.len() * 2 <= n { xs.extend(xs); }
+  if xs.len() < n { xs.extend(xs.slice(0, n - xs.len())); }
+  xs
+}
+
+// The code whose symbol s has length lens[s] (0: unused). Refused when over-subscribed, or
+// incomplete with more than one code (a lone code may stand: a block with one distance).
+pub fn build(lens: List<Int>) -> Result<Huff, Str> {
+  let mut count = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for l in lens { count[l] += 1; }
+  count[0] = 0;
+  let mut left = 1;
+  let mut codes = 0;
+  for l in 1..16 {
+    codes += count[l];
+    left = left.shl(1) - count[l];
+    if left < 0 { return Err("over-subscribed"); }
+  }
+  if left > 0 && codes > 1 { return Err("incomplete"); }
+  // offs[l]: where the codes of length l start in `syms`; next[l]: the next code of length l
+  let mut offs = count;
+  let mut next = count;
+  offs[1] = 0;
+  let mut code = 0;
+  for l in 1..16 {
+    if l > 1 { offs[l] = offs[l - 1] + count[l - 1]; }
+    code = (code + count[l - 1]).shl(1);
+    next[l] = code;
+  }
+  let mut bits = FAST;
+  while bits > 1 && count[bits] == 0 { bits -= 1; }
+  for l in bits + 1..16 { if count[l] > 0 { bits = FAST; } }
+  let size = 1.shl(bits);
+  let mut syms = zeros(codes);
+  let mut fast = zeros(size);
+  for s in 0..lens.len() {
+    let l = lens[s];
+    if l > 0 {
+      syms[offs[l]] = s;
+      offs[l] += 1;
+      if l <= bits {
+        // the stream holds the code's bits most significant first: index by the reversed code
+        let mut c = next[l];
+        let mut r = 0;
+        for k in 0..l { r = r.shl(1).bit_or(c.bit_and(1)); c = c.shr(1); }
+        let step = 1.shl(l);
+        let v = s.shl(4).bit_or(l);
+        while r < size { fast[r] = v; r += step; }
+      }
+      next[l] += 1;
+    }
+  }
+  Ok(Huff { fast: fast, mask: size - 1, count: count, syms: syms })
+}
+
+// A code longer than FAST bits, or none: sym * 16 + length from the low bits of `buf`, or -1.
+pub fn slow(h: Huff, buf0: Int) -> Int {
+  let mut buf = buf0;
+  let mut code = 0;
+  let mut first = 0;
+  let mut index = 0;
+  for l in 1..16 {
+    code = code.bit_or(buf.bit_and(1));
+    buf = buf.shr(1);
+    let c = h.count[l];
+    if code - c < first { return h.syms[index + code - first].shl(4).bit_or(l); }
+    index += c;
+    first = (first + c).shl(1);
+    code = code.shl(1);
+  }
+  -1
+}
+
+fn fixed_lit() -> Huff {
+  let mut lens: List<Int> = [];
+  for s in 0..288 { lens.push(if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 }); }
+  build(lens).unwrap_or(empty())
+}
+
+fn fixed_dist() -> Huff {
+  let mut lens: List<Int> = [];
+  for s in 0..32 { lens.push(5); }
+  build(lens).unwrap_or(empty())
+}
+
+fn empty() -> Huff { Huff { fast: [], mask: 0, count: [], syms: [] } }
+
+const ORDER: Str = "\x10\x11\x12\x00\x08\x07\x09\x06\x0a\x05\x0b\x04\x0c\x03\x0d\x02\x0e\x01\x0f";
+
+// `src`, a raw DEFLATE stream, decoded; `want` is the size it must decode to (an entry's declared
+// size): output past it is refused at once, so a bomb never grows past what was declared.
+pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
+  let lpack = c.lpack;
+  let dpack = c.dpack;
+  let order = ORDER.to_bytes();
+  let n = src.len();
+  let lim = n - 4;   // a refill of 4 bytes at once while pos <= lim
+  let mut out = "".to_bytes();
+  // the bit reader: `cnt` bits of `buf` not yet used, least significant first; `pos` the next byte
+  // to load. Past the end nothing is loaded and `cnt` goes negative: the stream was truncated.
+  let mut pos = 0;
+  let mut buf = 0;
+  let mut cnt = 0;
+  let mut last = false;
+  while !last {
+    while cnt <= 48 && pos < src.len() { buf = buf.bit_or(src[pos].shl(cnt)); pos += 1; cnt += 8; }
+    last = buf.bit_and(1) == 1;
+    let kind = buf.shr(1).bit_and(3);
+    buf = buf.shr(3);
+    cnt -= 3;
+    if cnt < 0 { return Err("truncated"); }
+    if kind == 0 {
+      // stored: skip to a byte boundary, hand back whole bytes the reader holds
+      buf = buf.shr(cnt % 8);
+      pos -= cnt / 8;
+      buf = 0;
+      cnt = 0;
+      if pos + 4 > n { return Err("truncated"); }
+      let len = src[pos].bit_or(src[pos + 1].shl(8));
+      if len.bit_xor(src[pos + 2].bit_or(src[pos + 3].shl(8))) != 65535 { return Err("stored block length does not match its complement"); }
+      pos += 4;
+      if pos + len > n { return Err("truncated"); }
+      if out.len() + len > want { return Err("inflates past its declared size"); }
+      out.extend(src.slice(pos, pos + len));
+      pos += len;
+      continue;
+    }
+    if kind == 3 { return Err("invalid block type 3"); }
+    let mut lit = c.lit;
+    let mut dist = c.dist;
+    if kind == 2 {
+      while cnt <= 48 && pos < src.len() { buf = buf.bit_or(src[pos].shl(cnt)); pos += 1; cnt += 8; }
+      let hlit = buf.bit_and(31) + 257;
+      let hdist = buf.shr(5).bit_and(31) + 1;
+      let hclen = buf.shr(10).bit_and(15) + 4;
+      buf = buf.shr(14);
+      cnt -= 14;
+      if hlit > 286 { return Err("dynamic block: " + hlit.to_str() + " literal/length codes (at most 286)"); }
+      if hdist > 30 { return Err("dynamic block: " + hdist.to_str() + " distance codes (at most 30)"); }
+      let mut cl = zeros(19);
+      for i in 0..hclen {
+        while cnt <= 48 && pos < src.len() { buf = buf.bit_or(src[pos].shl(cnt)); pos += 1; cnt += 8; }
+        cl[order[i]] = buf.bit_and(7);
+        buf = buf.shr(3);
+        cnt -= 3;
+      }
+      if cnt < 0 { return Err("truncated"); }
+      let clh = build(cl).map_err(|e| "bad code length code: " + e)?;
+      let mut lens: List<Int> = [];
+      while lens.len() < hlit + hdist {
+        while cnt <= 48 && pos < src.len() { buf = buf.bit_or(src[pos].shl(cnt)); pos += 1; cnt += 8; }
+        let mut e = clh.fast[buf.bit_and(clh.mask)];
+        if e == 0 { e = slow(clh, buf); }
+        if e < 0 { return Err("bad code length code"); }
+        buf = buf.shr(e.bit_and(15));
+        cnt -= e.bit_and(15);
+        let sym = e.shr(4);
+        if sym < 16 {
+          lens.push(sym);
+        } else {
+          let mut rep = 0;
+          let mut val = 0;
+          if sym == 16 {
+            if lens.is_empty() { return Err("bad code lengths: a repeat with nothing before it"); }
+            val = lens[lens.len() - 1];
+            rep = 3 + buf.bit_and(3);
+            buf = buf.shr(2);
+            cnt -= 2;
+          } else if sym == 17 {
+            rep = 3 + buf.bit_and(7);
+            buf = buf.shr(3);
+            cnt -= 3;
+          } else {
+            rep = 11 + buf.bit_and(127);
+            buf = buf.shr(7);
+            cnt -= 7;
+          }
+          if lens.len() + rep > hlit + hdist { return Err("bad code lengths: a repeat past the last code"); }
+          for k in 0..rep { lens.push(val); }
+        }
+        if cnt < 0 { return Err("truncated"); }
+      }
+      if lens[256] == 0 { return Err("bad literal/length code: no end-of-block code"); }
+      lit = build(lens.slice(0, hlit)).map_err(|e| "bad literal/length code: " + e)?;
+      dist = build(lens.slice(hlit, hlit + hdist)).map_err(|e| "bad distance code: " + e)?;
+    }
+    // the block's symbols. Each refill leaves at least 32 bits (but near the end): enough for a
+    // literal/length code and its extra bits, then for a distance code and its extra bits.
+    let lfast = lit.fast;
+    let lmask = lit.mask;
+    let dfast = dist.fast;
+    let dmask = dist.mask;
+    loop {
+      if cnt < 32 {
+        if pos <= lim {
+          let w = src[pos].bit_or(src[pos + 1].shl(8)).bit_or(src[pos + 2].shl(16)).bit_or(src[pos + 3].shl(24));
+          buf = buf.bit_or(w.shl(cnt));
+          pos += 4;
+          cnt += 32;
+        } else {
+          while cnt <= 48 && pos < src.len() { buf = buf.bit_or(src[pos].shl(cnt)); pos += 1; cnt += 8; }
+        }
+      }
+      let mut e = lfast[buf.bit_and(lmask)];
+      if e == 0 {
+        e = slow(lit, buf);
+        if e < 0 { return Err("invalid literal/length code"); }
+      }
+      let l = e.bit_and(15);
+      buf = buf.shr(l);
+      cnt -= l;
+      let sym = e.shr(4);
+      if sym < 256 {
+        if cnt < 0 { return Err("truncated"); }
+        if out.len() >= want { return Err("inflates past its declared size"); }
+        out.push(sym);
+        continue;
+      }
+      if sym == 256 {
+        if cnt < 0 { return Err("truncated"); }
+        break;
+      }
+      if sym > 285 { return Err("invalid length symbol " + sym.to_str()); }
+      // a packed entry: base * 2^24 + mask of the extra bits * 16 + their count
+      let lp = lpack[sym];
+      let len = lp.shr(24) + buf.bit_and(lp.shr(4).bit_and(65535));
+      buf = buf.shr(lp.bit_and(15));
+      cnt -= lp.bit_and(15);
+      if cnt < 32 {
+        if pos <= lim {
+          let w = src[pos].bit_or(src[pos + 1].shl(8)).bit_or(src[pos + 2].shl(16)).bit_or(src[pos + 3].shl(24));
+          buf = buf.bit_or(w.shl(cnt));
+          pos += 4;
+          cnt += 32;
+        } else {
+          while cnt <= 48 && pos < src.len() { buf = buf.bit_or(src[pos].shl(cnt)); pos += 1; cnt += 8; }
+        }
+      }
+      let mut d = dfast[buf.bit_and(dmask)];
+      if d == 0 {
+        d = slow(dist, buf);
+        if d < 0 { return Err("invalid distance code"); }
+      }
+      buf = buf.shr(d.bit_and(15));
+      cnt -= d.bit_and(15);
+      let ds = d.shr(4);
+      if ds > 29 { return Err("invalid distance symbol " + ds.to_str()); }
+      let dp = dpack[ds];
+      let back = dp.shr(24) + buf.bit_and(dp.shr(4).bit_and(65535));
+      buf = buf.shr(dp.bit_and(15));
+      cnt -= dp.bit_and(15);
+      if cnt < 0 { return Err("truncated"); }
+      let at = out.len();
+      if back > at { return Err("distance " + back.to_str() + " goes back past the start (" + at.to_str() + " decoded)"); }
+      if at + len > want { return Err("inflates past its declared size"); }
+      let from = at - back;
+      if back >= len && len > 8 {
+        out.extend(out.slice(from, from + len));
+      } else {
+        for k in from..from + len { out.push(out[k]); }
+      }
+    }
+  }
+  if out.len() != want { return Err("inflates to " + out.len().to_str() + " bytes, declared " + want.to_str()); }
+  Ok(out)
+}
+
+pub fn crc_table() -> List<Int> {
+  let mut t: List<Int> = [];
+  for n in 0..256 {
+    let mut c = n;
+    for k in 0..8 { c = if c.bit_and(1) == 1 { c.shr(1).bit_xor(CRC_POLY) } else { c.shr(1) }; }
+    t.push(c);
+  }
+  t
+}
+
+// CRC-32 (ISO-HDLC, zip's and zlib's) of `b`, continuing from `crc` (0 to start); `t` is crc_table().
+pub fn crc32(t: List<Int>, crc: Int, b: Bytes) -> Int {
+  let mut c = crc.bit_xor(4294967295);
+  for x in b { c = t[c.bit_xor(x).bit_and(255)].bit_xor(c.shr(8)); }
+  c.bit_xor(4294967295)
+}

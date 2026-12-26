@@ -1,0 +1,153 @@
+// A zip archive's central directory, its entries' checks, and an entry's bytes. Reads only
+// through `Dir.stat` and `Dir.read_range`; writes nothing.
+mod inflate;
+
+pub const MAX_ENTRY: Int = 67108864;    // 64 MB: a larger declared size is refused (zip bombs)
+pub const MAX_ENTRIES: Int = 65535;     // past this a zip needs ZIP64
+const PIECE: Int = 8388608;             // bytes per read_range of an entry's data
+const TAIL: Int = 65557;                // the end record (22) and the longest comment (65535)
+const U16: Int = 65535;
+const U32: Int = 4294967295;
+
+// One central directory record: what the archive says about an entry.
+pub struct Entry { name: Str, flags: Int, method: Int, crc: Int, csize: Int, size: Int, offset: Int }
+
+pub struct Archive { entries: List<Entry>, cd_offset: Int }
+
+// `n` bytes from `at`, little-endian (zip's order); `at + n` must be inside `b`.
+pub fn le(b: Bytes, at: Int, n: Int) -> Int { b.slice(at, at + n).reverse().be_int(0, n) }
+
+fn read(dir: Dir, file: Str, at: Int, len: Int) -> Result<Bytes, Str> {
+  dir.read_range(file, at, len).map_err(|e| file + ": " + e.to_str())
+}
+
+// The archive's entries, from its central directory, which the end record (found from the end of
+// the file, before any comment) locates.
+pub fn open(dir: Dir, file: Str) -> Result<Archive, Str> {
+  let size = dir.stat(file).map_err(|e| file + ": " + e.to_str())?.size;
+  let t0 = (size - TAIL).max(0);
+  let tail = read(dir, file, t0, size - t0)?;
+  let sig = "PK\x05\x06".to_bytes();
+  let mut at = -1;
+  let mut from = tail.len() - 22;
+  while from >= 0 {
+    let Some(i) = tail.slice(0, from + 4).rfind(sig) else { break; };
+    // the record's comment must end the file; else these four bytes are inside data or a comment
+    if i + 22 + le(tail, i + 20, 2) == tail.len() { at = i; break; }
+    from = i - 1;
+  }
+  if at < 0 { return Err(file + ": not a zip file (no end of central directory record)"); }
+  let disk = le(tail, at + 4, 2);
+  let cd_disk = le(tail, at + 6, 2);
+  let here = le(tail, at + 8, 2);
+  let total = le(tail, at + 10, 2);
+  let cd_size = le(tail, at + 12, 4);
+  let cd_offset = le(tail, at + 16, 4);
+  let zip64 = at >= 20 && tail.slice(at - 20, at - 16) == "PK\x06\x07".to_bytes();
+  if zip64 || total == U16 || here == U16 || cd_size == U32 || cd_offset == U32 {
+    return Err(file + ": ZIP64 archives are not supported (over 65,535 entries or 4 GB)");
+  }
+  if disk != 0 || cd_disk != 0 || here != total { return Err(file + ": multi-disk archives are not supported"); }
+  let end = t0 + at;
+  if cd_offset + cd_size > end { return Err(file + ": the central directory runs past the end record"); }
+  if cd_size > 10485760 { return Err(file + ": the central directory is over 10 MB"); }
+  let cd = read(dir, file, cd_offset, cd_size)?;
+  let mut entries: List<Entry> = [];
+  let mut p = 0;
+  let csig = "PK\x01\x02".to_bytes();
+  while entries.len() < total {
+    if p + 46 > cd.len() || cd.slice(p, p + 4) != csig {
+      return Err(file + ": central directory record " + (entries.len() + 1).to_str() + " is damaged");
+    }
+    let nlen = le(cd, p + 28, 2);
+    let xlen = le(cd, p + 30, 2);
+    let clen = le(cd, p + 32, 2);
+    let next = p + 46 + nlen + xlen + clen;
+    if next > cd.len() { return Err(file + ": central directory record " + (entries.len() + 1).to_str() + " is damaged"); }
+    let raw = cd.slice(p + 46, p + 46 + nlen);
+    let Some(name) = raw.try_to_str() else {
+      return Err(file + ": entry " + (entries.len() + 1).to_str() + "'s name is not UTF-8 (" + raw.to_str_lossy() + ")");
+    };
+    entries.push(Entry { name: name, flags: le(cd, p + 8, 2), method: le(cd, p + 10, 2), crc: le(cd, p + 16, 4),
+                         csize: le(cd, p + 20, 4), size: le(cd, p + 24, 4), offset: le(cd, p + 42, 4) });
+    p = next;
+  }
+  Ok(Archive { entries: entries, cd_offset: cd_offset })
+}
+
+// Why a name may not be extracted, if it may not: absolute, a drive letter, a backslash, a `..`
+// part, an empty part, or a control character. `Dir` refuses a path out of the grant anyway; this
+// says which entry.
+pub fn bad_name(name: Str) -> Option<Str> {
+  if name.is_empty() { return Some("the name is empty"); }
+  if name.to_bytes().any(|b| b < 32 || b == 127) { return Some("the name has a control character"); }
+  if name.starts_with("/") { return Some("the name is absolute"); }
+  if name.contains("\\") { return Some("the name has a backslash"); }
+  if name.len() >= 2 && name.byte_at(1) == b':' {
+    let c = name.byte_at(0);
+    if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') { return Some("the name starts with a drive letter"); }
+  }
+  let parts = name.strip_suffix("/").unwrap_or(name).split("/");
+  for s in parts {
+    if s == ".." { return Some("the name has a `..` part"); }
+    if s == "" || s == "." { return Some("the name has an empty or `.` part"); }
+  }
+  None
+}
+
+// Why an entry may not be extracted, if it may not: its name, encryption, method or sizes.
+pub fn refusal(e: Entry) -> Option<Str> {
+  if let Some(why) = bad_name(e.name) { return Some(why); }
+  if e.flags.bit_and(1) == 1 { return Some("encrypted entries are not supported"); }
+  if e.method != 0 && e.method != 8 { return Some("compression method " + e.method.to_str() + " is not supported (stored and deflate are)"); }
+  if e.size == U32 || e.csize == U32 || e.offset == U32 { return Some("ZIP64 entries are not supported"); }
+  if e.size > MAX_ENTRY { return Some("declares " + e.size.to_str() + " bytes, over the cap of " + MAX_ENTRY.to_str()); }
+  if e.method == 0 && e.csize != e.size { return Some("stored, but its sizes differ (" + e.csize.to_str() + " and " + e.size.to_str() + ")"); }
+  if e.name.ends_with("/") && e.size != 0 { return Some("a directory with data"); }
+  None
+}
+
+// Every entry checked before anything is written; a name may appear once (`a` and `a/` too).
+pub fn check(a: Archive) -> Result<(), Str> {
+  let mut seen: HashMap<Str, Int> = HashMap::new();
+  for e in a.entries {
+    if let Some(why) = refusal(e) { return Err("entry " + quote(e.name) + ": " + why); }
+    let key = e.name.strip_suffix("/").unwrap_or(e.name);
+    if seen.get(key).is_some() { return Err("entry " + quote(e.name) + ": the name appears twice"); }
+    seen.insert(key, 1);
+  }
+  Ok(())
+}
+
+// A name in quotes for a message or the listing, each control character as `?`.
+pub fn quote(s: Str) -> Str { "\"" + printable(s) + "\"" }
+
+pub fn printable(s: Str) -> Str {
+  if !s.to_bytes().any(|b| b < 32 || b == 127) { return s; }
+  let mut out = "".to_bytes();
+  for b in s.to_bytes() { out.push(if b < 32 || b == 127 { b'?' } else { b }); }
+  out.to_str()
+}
+
+// The entry's bytes: its local header read, its data read in pieces, inflated if need be, its
+// size and CRC-32 checked.
+pub fn data(dir: Dir, file: Str, a: Archive, e: Entry, c: inflate::Coder) -> Result<Bytes, Str> {
+  let at = "entry " + quote(e.name) + ": ";
+  let h = read(dir, file, e.offset, 30)?;
+  if h.len() < 30 || h.slice(0, 4) != "PK\x03\x04".to_bytes() { return Err(at + "no local header at offset " + e.offset.to_str()); }
+  let start = e.offset + 30 + le(h, 26, 2) + le(h, 28, 2);
+  if start + e.csize > a.cd_offset { return Err(at + "its data runs past the central directory"); }
+  let mut comp = "".to_bytes();
+  while comp.len() < e.csize {
+    let got = read(dir, file, start + comp.len(), (e.csize - comp.len()).min(PIECE))?;
+    if got.is_empty() { return Err(at + "truncated"); }
+    comp.extend(got);
+  }
+  let out = if e.method == 0 { comp } else { inflate::inflate(c, comp, e.size).map_err(|m| at + m)? };
+  if out.len() != e.size { return Err(at + "is " + out.len().to_str() + " bytes, declared " + e.size.to_str()); }
+  let crc = inflate::crc32(c.crc, 0, out);
+  if crc != e.crc { return Err(at + "CRC-32 mismatch (computed " + hex8(crc) + ", declared " + hex8(e.crc) + ")"); }
+  Ok(out)
+}
+
+pub fn hex8(x: Int) -> Str { x.to_be_bytes(4).to_hex() }

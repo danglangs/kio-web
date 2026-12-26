@@ -1,0 +1,54 @@
+// Extracts the zip `name` from `archive` into `out`, or with `mode` `list` lists it. Every entry
+// is checked before anything is written (names, encryption, methods, declared sizes); each entry
+// is decoded and its CRC-32 checked before it is written, so a bad entry leaves nothing of itself.
+//   kio run unzip.kio --grants unzip.grants
+mod zip;
+mod inflate;
+
+fn main(archive: Dir, out: Dir, name: Value, mode: Value) -> Result<Str, Str> {
+  let file = name.get();
+  let m = mode.get();
+  if m != "extract" && m != "list" { return Err("mode must be `extract` or `list`, not " + zip::quote(m)); }
+  let a = zip::open(archive, file)?;
+  if m == "list" { return Ok(listing(a)); }
+  zip::check(a)?;
+  let c = inflate::coder();
+  let mut made: HashMap<Str, Int> = HashMap::new();
+  let mut files = 0;
+  let mut bytes = 0;
+  for e in a.entries {
+    let b = zip::data(archive, file, a, e, c)?;
+    // each parent directory, once; one that exists already is fine
+    let parts = e.name.split("/");
+    let mut dir = "";
+    for i in 0..parts.len() - 1 {
+      dir = dir + parts[i];
+      if made.get(dir).is_none() {
+        match out.create_dir(dir) {
+          Ok(_) | Err(IoErr::Exists) => {}
+          Err(x) => { return Err("entry " + zip::quote(e.name) + ": directory " + dir + ": " + x.to_str()); }
+        }
+        made.insert(dir, 1);
+      }
+      dir = dir + "/";
+    }
+    if !e.name.ends_with("/") {
+      out.write(e.name, b).map_err(|x| "entry " + zip::quote(e.name) + ": " + x.to_str())?;
+      files += 1;
+      bytes += e.size;
+    }
+  }
+  Ok(files.to_str() + " files, " + bytes.to_str() + " bytes")
+}
+
+// One line an entry: size, compressed size, method, name, and why extracting would refuse it.
+// Nothing is checked first: a listing shows what a refused archive holds.
+fn listing(a: zip::Archive) -> Str {
+  let mut s = "      size  compressed  method   name\n";
+  for e in a.entries {
+    let m = if e.method == 0 { "stored " } else if e.method == 8 { "deflate" } else { e.method.to_str().pad_start(7, " ") };
+    let why = match zip::refusal(e) { Some(w) => "  (refused: " + w + ")", None => "" };
+    s = s + e.size.to_str().pad_start(10, " ") + "  " + e.csize.to_str().pad_start(10, " ") + "  " + m + "  " + zip::printable(e.name) + why + "\n";
+  }
+  s + a.entries.len().to_str() + " entries"
+}
