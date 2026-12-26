@@ -59,13 +59,11 @@ fn log_files(logs: Dir, dir: Str) -> Result<List<Str>, Str> {
 // The lines of `file` folded into `st0`. A line may span pieces: its start is carried, up to
 // MAX_LINE bytes; past that the line is bad and its bytes are dropped up to its end.
 pub fn read_file(logs: Dir, file: Str, piece: Int, st0: St) -> Result<St, Str> {
-  let mut st = st0;
-  let mut sum = FileSum { name: file, format: "", lines: 0, requests: 0, bad: 0 };
+  let mut t = Took { st: st0, sum: FileSum { name: file, format: "", lines: 0, requests: 0, bad: 0 }, fmt: None };
   let nl = "\n".to_bytes();
   let mut carry = "".to_bytes();
   let mut long = false;
   let mut off = 0;
-  let mut fmt: Option<Format> = None;
   loop {
     let got = logs.read_range(file, off, piece).map_err(|e| file + ": " + e.to_str())?;
     off += got.len();
@@ -79,17 +77,8 @@ pub fn read_file(logs: Dir, file: Str, piece: Int, st0: St) -> Result<St, Str> {
         line = whole;
         carry = "".to_bytes();
       }
-      sum.lines += 1;
-      if long || line.len() > MAX_LINE {
-        st = bad(st, file, sum.lines, "line over 65536 bytes", line);
-        sum.bad += 1;
-        long = false;
-      } else {
-        let r = take(st, sum, fmt, line);
-        st = r.st;
-        sum = r.sum;
-        fmt = r.fmt;
-      }
+      t = take(t, line, long);
+      long = false;
       start = i + 1;
     }
     if !long {
@@ -98,30 +87,27 @@ pub fn read_file(logs: Dir, file: Str, piece: Int, st0: St) -> Result<St, Str> {
     }
     if got.len() < piece { break; }
   }
-  if long || !carry.is_empty() {
-    sum.lines += 1;
-    if long {
-      st = bad(st, file, sum.lines, "line over 65536 bytes", carry);
-      sum.bad += 1;
-    } else {
-      let r = take(st, sum, fmt, carry);
-      st = r.st;
-      sum = r.sum;
-      fmt = r.fmt;
-    }
-  }
-  sum.format = match fmt { Some(Format::Ndjson) => "ndjson", Some(Format::Clf) => "clf", None => "" };
+  if long || !carry.is_empty() { t = take(t, carry, long); }
+  let mut st = t.st;
+  let mut sum = t.sum;
+  sum.format = match t.fmt { Some(Format::Ndjson) => "ndjson", Some(Format::Clf) => "clf", None => "" };
   st.files.push(sum);
   Ok(st)
 }
 
 struct Took { st: St, sum: FileSum, fmt: Option<Format> }
 
-// One complete line (without its `\n`), numbered `sum.lines`.
-fn take(st0: St, sum0: FileSum, fmt0: Option<Format>, raw: Bytes) -> Took {
-  let mut st = st0;
-  let mut sum = sum0;
-  let mut fmt = fmt0;
+// One complete line (without its `\n`; only its first 100 bytes when `long`), folded in.
+fn take(t: Took, raw: Bytes, long: Bool) -> Took {
+  let mut st = t.st;
+  let mut sum = t.sum;
+  let mut fmt = t.fmt;
+  sum.lines += 1;
+  if long || raw.len() > MAX_LINE {
+    st = bad(st, sum.name, sum.lines, "line over 65536 bytes", raw);
+    sum.bad += 1;
+    return Took { st: st, sum: sum, fmt: fmt };
+  }
   let mut b = raw;
   if !b.is_empty() && b[b.len() - 1] == 13 { b = b.slice(0, b.len() - 1); }
   let parsed = match b.try_to_str() {

@@ -57,14 +57,14 @@ Fuel is about 215 M a MB, so the default 10 G stops near 45 MB; `--io` (100 MB b
 
 ## Size and cost
 
-Code lines (no blanks or comments): report.kio 352 and its HTML template 38, logstats.kio 8, so **360** of kio. tests.kio 111, test.sh 61 lines, reference.py 198, gen.py 60.
+Code lines (no blanks or comments): report.kio 338 and its HTML template 38, logstats.kio 8, so **346** of kio. tests.kio 111, test.sh 61 lines, reference.py 198, gen.py 60.
 
 Measured with kio 0.1.36 (Apple M3 Max), the run's own time from `--json`, Python 3 on the same files:
 
 | | Fuel | Fuel a MB | kio | MB/s | reference.py | MB/s | Peak memory, kio / Python |
 |---|---|---|---|---|---|---|---|
 | 10 MB, 87,930 requests | 2.19 G | 219 M | 0.14 s | 71 | 0.68 s | 15 | 3.3 MB / 110 MB |
-| 200 MB, 1,757,044 requests | 42.6 G | 213 M | 2.72 s | 73 | 14.1 s | 14 | 4.2 MB / 1.8 GB |
+| 200 MB, 1,757,044 requests | 42.6 G | 213 M | 2.76 s | 72 | 14.1 s | 14 | 4.2 MB / 1.8 GB |
 
 reference.py reads each file whole and keeps every latency; it is the rules' reference, not a tuned Python.
 
