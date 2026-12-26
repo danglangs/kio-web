@@ -4,7 +4,7 @@
 mod inflate;
 mod zip;
 
-fn crc(s: Str) -> Int { inflate::crc32(inflate::crc_table(), 0, s.to_bytes()) }
+fn crc(s: Str) -> Int { s.to_bytes().crc32(0) }
 
 fn inflate_hex(hex: Str, want: Int) -> Result<Bytes, Str> {
   inflate::inflate(inflate::coder(), hex.from_hex().unwrap(), want)
@@ -17,16 +17,14 @@ fn crc32_vectors() {
   assert_eq(crc("123456789"), 3421780262);          // cbf43926, the check value
   assert_eq(crc("The quick brown fox jumps over the lazy dog"), 1095738169);   // 414fa339
   assert_eq(zip::hex8(crc("123456789")), "cbf43926");
-  let t = inflate::crc_table();
-  assert_eq(inflate::crc32(t, inflate::crc32(t, 0, "1234".to_bytes()), "56789".to_bytes()), crc("123456789"));
+  assert_eq("56789".to_bytes().crc32(crc("1234")), crc("123456789"));
 }
 
 // CRC-32 over pieces is the CRC-32 of the whole, at every split.
 #[test]
 fn crc32_pieces(b: Bytes, cut: Int) {
-  let t = inflate::crc_table();
   let at = cut.within(0, b.len() + 1);
-  assert_eq(inflate::crc32(t, inflate::crc32(t, 0, b.slice(0, at)), b.slice(at, b.len())), inflate::crc32(t, 0, b));
+  assert_eq(b.slice(at, b.len()).crc32(b.slice(0, at).crc32(0)), b.crc32(0));
 }
 
 #[test]

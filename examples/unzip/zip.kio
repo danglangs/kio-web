@@ -155,7 +155,7 @@ pub fn data(dir: Dir, file: Str, a: Archive, e: Entry, c: inflate::Coder) -> Res
   }
   let out = if e.method == 0 { comp } else { inflate::inflate(c, comp, e.size).map_err(|m| at + m)? };
   if out.len() != e.size { return Err(at + "is " + out.len().to_str() + " bytes, declared " + e.size.to_str()); }
-  let crc = inflate::crc32(c.crc, 0, out);
+  let crc = out.crc32(0);
   if crc != e.crc { return Err(at + "CRC-32 mismatch (computed " + hex8(crc) + ", declared " + hex8(e.crc) + ")"); }
   Ok(out)
 }

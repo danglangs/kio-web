@@ -1,7 +1,6 @@
-// DEFLATE (RFC 1951) and CRC-32 for zip entries. No capability: bytes in, bytes or a message out.
+// DEFLATE (RFC 1951) for zip entries. No capability: bytes in, bytes or a message out.
 
 pub const FAST: Int = 10;       // at most this many bits looked up at once; a longer code is read bit by bit
-const CRC_POLY: Int = 0xEDB8_8320;  // the reflected CRC-32 polynomial
 
 // A canonical Huffman code. `fast[bits & mask]` is sym * 16 + length for a code of at most
 // log2(mask + 1) bits (the stream's next bits, least significant first; the longest code's length,
@@ -9,10 +8,10 @@ const CRC_POLY: Int = 0xEDB8_8320;  // the reflected CRC-32 polynomial
 // for the codes longer than that.
 pub struct Huff { fast: List<Int>, mask: Int, count: List<Int>, syms: List<Int> }
 
-// The fixed codes of block type 1 and CRC-32's table, built once for every entry.
+// The fixed codes of block type 1, built once for every entry.
 // `lpack[sym]` for a length symbol and `dpack[sym]` for a distance symbol pack the base, the mask
 // of the extra bits and their count: base * 2^24 + mask * 16 + count.
-pub struct Coder { lit: Huff, dist: Huff, crc: List<Int>, lpack: List<Int>, dpack: List<Int> }
+pub struct Coder { lit: Huff, dist: Huff, lpack: List<Int>, dpack: List<Int> }
 
 pub fn coder() -> Coder {
   let lbase = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
@@ -23,7 +22,7 @@ pub fn coder() -> Coder {
   for i in 0..29 { lpack.push(pack(lbase[i], lext[i])); }
   let mut dpack: List<Int> = [];
   for i in 0..30 { dpack.push(pack(dbase[i], dext[i])); }
-  Coder { lit: fixed_lit(), dist: fixed_dist(), crc: crc_table(), lpack: lpack, dpack: dpack }
+  Coder { lit: fixed_lit(), dist: fixed_dist(), lpack: lpack, dpack: dpack }
 }
 
 fn pack(base: Int, extra: Int) -> Int { base.shl(24) + (1.shl(extra) - 1).shl(4) + extra }
@@ -282,22 +281,4 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
   }
   if out.len() != want { return Err("inflates to " + out.len().to_str() + " bytes, declared " + want.to_str()); }
   Ok(out)
-}
-
-pub fn crc_table() -> List<Int> {
-  let mut t: List<Int> = [];
-  for n in 0..256 {
-    let mut c = n;
-    for k in 0..8 { c = if c.bit_and(1) == 1 { c.shr(1).bit_xor(CRC_POLY) } else { c.shr(1) }; }
-    t.push(c);
-  }
-  t
-}
-
-// CRC-32 (ISO-HDLC, zip's and zlib's) of `b`, continuing from `crc` (0 to start); `t` is crc_table().
-pub fn crc32(t: List<Int>, crc: Int, b: Bytes) -> Int {
-  if t.len() < 256 { return -1; }  // not crc_table(): a CRC no entry has; the guard lets the compiler drop t[..]'s bounds check
-  let mut c = crc.bit_xor(0xFFFF_FFFF);
-  for x in b { c = t[c.bit_xor(x).bit_and(0xFF)].bit_xor(c.shr(8)); }
-  c.bit_xor(0xFFFF_FFFF)
 }
