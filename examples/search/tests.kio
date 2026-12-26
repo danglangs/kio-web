@@ -1,5 +1,5 @@
 // search's tests (root: suite.kio): kio test suite.kio --grants tests.grants
-// Terms, sections, ln and BM25 against values computed by hand (Python's math.log), snippets, the
+// Terms, sections and BM25 against values computed by hand (Python's math.log), snippets, the
 // index over a test directory (reindexing touches only changed files), and the site through
 // pages::handle.
 mod sqlmigrate;
@@ -67,14 +67,6 @@ fn sections_by_heading() {
   let t = "Title\n=====\nx\n\n    # code\n\n    ```\n# After\n- # In item\nSub\n---\n";
   assert_eq(search::sections(t, "d.md").map(|x| x.heading), ["Title", "After", "In item", "Sub"]);
   assert_eq(search::sections(t, "d.md")[0].body, "x\n\n    # code\n\n    ```");
-}
-
-#[test]
-fn ln_matches_math_log() {
-  assert(near(search::ln(1.0), 0.0), "ln 1");
-  assert(near(search::ln(10.0), 2.302585092994046), "ln 10");
-  assert(near(search::ln(2.5), 0.9162907318741551), "ln 2.5");
-  assert((search::ln(0.000000000001) - -27.631021115928547).abs() < 0.000000000001, "ln 1e-12");
 }
 
 // Three sections, lengths 4, 6 and 2 (avgdl 4); `fuel` twice in the first, once in the second:

@@ -20,7 +20,7 @@ client ── GET /?q=capability+grant ──> site.kio ── the page, 10 sect
 - **Terms**: each word lowercased, no stemming. A word is a run of ASCII letters and digits and non-ASCII characters, except U+0080-U+00BF and U+2000-U+2FFF (punctuation, symbols, arrows, box drawing), so `café` and `straße` are words and `a→b` is two. kio has no Unicode character classes, so those two blocks stand in for "not alphanumeric": `µs` is `s`.
 - **Sections**: a heading and the text up to the next, the headings being those libs/markdown renders as `<h1>`-`<h6>` (`markdown::headings`, kiolang LIB79: ATX and setext, in quotes and list items too, never in code), so the split and a rendered page cannot disagree; a heading's text is as written, its closing `#`s dropped; text before the first heading is a section named by the file's path, left out when blank. A section's terms are its heading's and its body's.
 - **Queries**: up to 8 distinct terms, all required; a 9th is a 400 naming the count.
-- **Ranking**: BM25 with k1 1.2, b 0.75 and Lucene's idf, `ln((N - df + 0.5) / (df + 0.5) + 1)`, never negative; ties by path, then order in the file. kio has no `ln` (nor SQLite's math functions), so search.kio has one (the atanh series, to 1e-12 of Python's `math.log`, a contract `x > 0`). The sum is computed in SQL over the matching postings, `ORDER BY score DESC LIMIT 10`, so a query's fuel does not grow with how many sections match; `search::bm25` is the same formula in kio, and the tests check the two agree with a hand computation.
+- **Ranking**: BM25 with k1 1.2, b 0.75 and Lucene's idf, `ln((N - df + 0.5) / (df + 0.5) + 1)`, never negative; ties by path, then order in the file. SQLite here has no math functions, so idf is computed in kio with `Float.ln` (L60; it replaced 14 lines of search's own: an atanh series, its contract and `LN2`). The sum is computed in SQL over the matching postings, `ORDER BY score DESC LIMIT 10`, so a query's fuel does not grow with how many sections match; `search::bm25` is the same formula in kio, and the tests check the two agree with a hand computation.
 - **Snippets**: about 160 bytes around the place where the most distinct query terms fall together (40 bytes of context before), cut words dropped, `…` at a cut, every term marked `<mark>`, the rest escaped. The terms are found with `find_from` in a lowercased copy of the body stored at index time (`to_lowercase` costs about 50 fuel a byte, and one section of guide.md is 43 KB).
 - **Reindexing**: a file is read and hashed on every run; one whose hash matches its row is skipped, a changed or new one is replaced in one transaction (its postings, sections and file row), one that is gone is dropped. `Dir` has no modification time, so an unchanged file still costs its read and hash.
 
@@ -66,7 +66,7 @@ testdata/docs is a copy of kiolang's docs/ at 0.1.34 (936609c) without the task 
 
 ## Tests
 
-`kio test suite.kio --grants tests.grants`: 12 tests, one a property. Terms (case, separators, non-ASCII, byte spans) and a property that no term holds an ASCII separator; query rules (dedupe, 8 terms, empty); sections (levels, fences, `#hashtag`, a preamble, setext, an item, indented code); `ln` against `math.log`; BM25 on a hand-computed example (three sections, lengths 4, 6 and 2), and the same scores from `search` in SQL; reindexing touches only changed and removed files; snippets (the densest window, escaping, marks, no hit); the page and the API through `pages::handle` (marks, 400s, 404, 503 before indexing, the query escaped).
+`kio test suite.kio --grants tests.grants`: 11 tests, one a property. Terms (case, separators, non-ASCII, byte spans) and a property that no term holds an ASCII separator; query rules (dedupe, 8 terms, empty); sections (levels, fences, `#hashtag`, a preamble, setext, an item, indented code); BM25 on a hand-computed example (three sections, lengths 4, 6 and 2), and the same scores from `search` in SQL; reindexing touches only changed and removed files; snippets (the densest window, escaping, marks, no hit); the page and the API through `pages::handle` (marks, 400s, 404, 503 before indexing, the query escaped).
 
 `KIO=path/to/kio ./test.sh`: the checks, tests and authority lines, then index.kio over a copy of testdata/docs (48, a rerun 0, one changed file 1 with one `transaction` in the audit log) and site.kio on the read-only index: `capability grant`'s top hit is proposals/cap-groups.md "What must survive", `fuel`'s top 3 include proposals/fuel-model.md, `contended`'s top hit is guide.md "Kv"; 10 hits ranked, marks, all terms required, the changed file found without a restart, the page, errors and access lines without the query. 27 checks.
 
@@ -74,7 +74,7 @@ testdata/docs is a copy of kiolang's docs/ at 0.1.34 (936609c) without the task 
 
 ## Size and cost
 
-Code lines (no blanks or comments): search.kio 271, pages.kio 54, the two mains 16, so **341** of app; tests.kio 149; test.sh 78 and load.sh 54 lines.
+Code lines (no blanks or comments): search.kio 257, pages.kio 54, the two mains 16, so **327** of app; tests.kio 142; test.sh 78 and load.sh 54 lines.
 
 Measured with kio 0.1.34 on testdata/docs (446 sections, 175 K terms, 70,825 postings; search.db 7.5 MB):
 

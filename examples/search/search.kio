@@ -10,7 +10,6 @@ pub const TOP: Int = 10;
 // A snippet's window in bytes, and the bytes of context kept before its first hit.
 pub const WIDTH: Int = 160;
 pub const BEFORE: Int = 40;
-const LN2: Float = 0.6931471805599453;
 
 // ---- terms ----
 
@@ -84,25 +83,9 @@ fn body_of(text: Str, a: Int, e: Int) -> Str {
 
 // ---- ranking ----
 
-// The natural logarithm (kio has none): x = m * 2^e with m in [0.75, 1.5), then
-// ln m = 2 atanh(z) with z = (m - 1) / (m + 1), |z| < 0.2, by its series to z^39.
-#[requires(x > 0.0 && x.is_finite())]
-pub fn ln(x: Float) -> Float {
-  let mut m = x;
-  let mut e = 0;
-  while m >= 1.5 { m = m / 2.0; e += 1; }
-  while m < 0.75 { m = m * 2.0; e -= 1; }
-  let z = (m - 1.0) / (m + 1.0);
-  let mut term = z;
-  let mut sum = 0.0;
-  let mut k = 1;
-  while k < 40 { sum = sum + term / k.to_float(); term = term * z * z; k += 2; }
-  2.0 * sum + e.to_float() * LN2
-}
-
 // A term's weight among `n` sections, `df` of which hold it (Lucene's form, never negative).
 #[requires(n >= df && df > 0)]
-pub fn idf(n: Int, df: Int) -> Float { ln(((n - df).to_float() + 0.5) / (df.to_float() + 0.5) + 1.0) }
+pub fn idf(n: Int, df: Int) -> Float { (((n - df).to_float() + 0.5) / (df.to_float() + 0.5) + 1.0).ln() }
 
 // BM25 of a section `len` terms long, holding each query term `tfs[i]` times, the terms weighing
 // `idfs[i]`, sections averaging `avgdl` terms. The same sum as `score_sql`, term by term.
