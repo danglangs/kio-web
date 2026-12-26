@@ -19,7 +19,7 @@ pub fn coder() -> Coder {
   let lext = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
   let dbase = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
   let dext = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
-  let mut lpack = zeros(257);
+  let mut lpack = [0].repeat(257);
   for i in 0..29 { lpack.push(pack(lbase[i], lext[i])); }
   let mut dpack: List<Int> = [];
   for i in 0..30 { dpack.push(pack(dbase[i], dext[i])); }
@@ -27,14 +27,6 @@ pub fn coder() -> Coder {
 }
 
 fn pack(base: Int, extra: Int) -> Int { base.shl(24) + (1.shl(extra) - 1).shl(4) + extra }
-
-// n zeros, by doubling (`extend` copies far faster than a loop of `push`)
-fn zeros(n: Int) -> List<Int> {
-  let mut xs: List<Int> = [0];
-  while xs.len() * 2 <= n { xs.extend(xs); }
-  if xs.len() < n { xs.extend(xs.slice(0, n - xs.len())); }
-  xs
-}
 
 // The code whose symbol s has length lens[s] (0: unused). Refused when over-subscribed, or
 // incomplete with more than one code (a lone code may stand: a block with one distance).
@@ -64,8 +56,8 @@ pub fn build(lens: List<Int>) -> Result<Huff, Str> {
   while bits > 1 && count[bits] == 0 { bits -= 1; }
   for l in bits + 1..16 { if count[l] > 0 { bits = FAST; } }
   let size = 1.shl(bits);
-  let mut syms = zeros(codes);
-  let mut fast = zeros(size);
+  let mut syms = [0].repeat(codes);
+  let mut fast = [0].repeat(size);
   for s in 0..lens.len() {
     let l = lens[s];
     if l > 0 {
@@ -169,7 +161,7 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
       cnt -= 14;
       if hlit > 286 { return Err("dynamic block: " + hlit.to_str() + " literal/length codes (at most 286)"); }
       if hdist > 30 { return Err("dynamic block: " + hdist.to_str() + " distance codes (at most 30)"); }
-      let mut cl = zeros(19);
+      let mut cl = [0].repeat(19);
       for i in 0..hclen {
         while cnt <= 48 && pos < src.len() { buf = buf.bit_or(src[pos].shl(cnt)); pos += 1; cnt += 8; }
         cl[order[i]] = buf.bit_and(0x7);
