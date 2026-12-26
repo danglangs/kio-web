@@ -56,6 +56,9 @@ write(os.path.join(out, "many.zip"),
       [("d%02d/f%04d.txt" % (i % 37, i), words(rng, rng.randint(0, 3000))) for i in range(1000)],
       zipfile.ZIP_DEFLATED, 6)
 write(os.path.join(out, "none.zip"), [], zipfile.ZIP_DEFLATED)
+# testdata/hello.zip, the committed one (test.sh checks they are equal)
+write(os.path.join(out, "hello.zip"), [("hello.txt", b"hello, zip\n"), ("dir/", None), ("dir/world.txt", b"world " * 20 + b"\n")],
+      zipfile.ZIP_DEFLATED, 6)
 if "--big" in sys.argv and not os.path.exists(os.path.join(out, "big.zip")):
     rng = random.Random(3)
     chunk = words(rng, 4_000_000) + rng.randbytes(1_000_000)

@@ -1,0 +1,136 @@
+// unzip's tests (root: suite.kio): kio test suite.kio --grants tests.grants
+// CRC-32 vectors, Huffman tables, each block type and its errors, the name check, and the
+// central directory of testdata/hello.zip.
+mod inflate;
+mod zip;
+
+fn crc(s: Str) -> Int { inflate::crc32(inflate::crc_table(), 0, s.to_bytes()) }
+
+fn inflate_hex(hex: Str, want: Int) -> Result<Bytes, Str> {
+  inflate::inflate(inflate::coder(), hex.from_hex().unwrap(), want)
+}
+
+#[test]
+fn crc32_vectors() {
+  assert_eq(crc(""), 0);
+  assert_eq(crc("a"), 3904355907);                  // e8b7be43
+  assert_eq(crc("123456789"), 3421780262);          // cbf43926, the check value
+  assert_eq(crc("The quick brown fox jumps over the lazy dog"), 1095738169);   // 414fa339
+  assert_eq(zip::hex8(crc("123456789")), "cbf43926");
+  let t = inflate::crc_table();
+  assert_eq(inflate::crc32(t, inflate::crc32(t, 0, "1234".to_bytes()), "56789".to_bytes()), crc("123456789"));
+}
+
+// CRC-32 over pieces is the CRC-32 of the whole, at every split.
+#[test]
+fn crc32_pieces(b: Bytes, cut: Int) {
+  let t = inflate::crc_table();
+  let at = cut.within(0, b.len() + 1);
+  assert_eq(inflate::crc32(t, inflate::crc32(t, 0, b.slice(0, at)), b.slice(at, b.len())), inflate::crc32(t, 0, b));
+}
+
+#[test]
+fn huffman_tables() {
+  // lengths 2, 1, 3, 3: codes 10, 0, 110, 111; indexed by the stream's bits, first bit lowest
+  let h = inflate::build([2, 1, 3, 3]).unwrap();
+  assert_eq(h.mask, 7);
+  assert_eq(h.fast, [17, 2, 17, 35, 17, 2, 17, 51]);
+  assert_eq(inflate::build([1, 1, 1]).unwrap_err(), "over-subscribed");
+  assert_eq(inflate::build([1, 2]).unwrap_err(), "incomplete");
+  assert_eq(inflate::build([0, 1]).unwrap().fast, [1 * 16 + 1, 0]);   // a lone code stands: code 0
+  assert_eq(inflate::build([0, 0]).unwrap().count[1], 0);             // no code: a block of literals
+  // lengths 1 to 12 and 12 again: the codes past FAST bits are decoded bit by bit
+  let long = inflate::build([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12]).unwrap();
+  assert_eq(long.mask, 1023);
+  assert_eq(long.fast[1023], 0);
+  assert_eq(inflate::slow(long, 4095), 12 * 16 + 12);      // 111111111111
+  assert_eq(inflate::slow(long, 2047), 11 * 16 + 12);      // 111111111110, first bit lowest
+  assert_eq(inflate::slow(long, 511), 9 * 16 + 10);
+  assert_eq(long.fast[511], 9 * 16 + 10);
+  assert_eq(inflate::slow(inflate::build([0, 1]).unwrap(), 1), -1);   // the code a lone code leaves free
+}
+
+#[test]
+fn block_types() {
+  // made by zlib (raw DEFLATE): level 0 (stored), level 6 on a short text (fixed), level 9 (dynamic)
+  assert_eq(inflate_hex("010d00f2ff68656c6c6f2c2073746f726564", 13).unwrap().to_str(), "hello, stored");
+  assert_eq(inflate_hex("cb48cdc9c957c840903a0a699915a92900", 24).unwrap().to_str(), "hello hello hello, fixed");
+  let mut want = "";
+  for i in 0..40 { want = want + i.to_str() + " squares is " + (i * i).to_str() + "; "; }
+  let dynamic = "5d92b111433108435761040336b6cfd3a4489132f997fd837e85529ae3a427e126d7fbfbf83c2f795dd28e687deb11abef7ec4eb7b1fe9b41f47461dd8381275e0b931493235561d449aec3a5849a18d6c1a4099d4b045b0da53499df9d24d197927913234a8353807b608dc16b408dd0d8e9bf3a243a2efa037a2ef1d5b5cf54a2d23fa61e968443f667219d107e88de8e3de22fa796b11fdbc1db97a7039d16fd03bd16f6474eebea10ae7f21b1a736e5f51ac0f3e251278f00c67728aa08e6bfafabb397c29840efc8d1f";
+  assert_eq(inflate_hex(dynamic, 744).unwrap().to_str(), want);
+  // a stored block that is not last, then a fixed one: 'a' and a copy of 3 at distance 1
+  assert_eq(inflate_hex("000100feff7a" + "4b040200", 5).unwrap().to_str(), "zaaaa");
+}
+
+#[test]
+fn block_errors() {
+  assert_eq(inflate_hex("", 1).unwrap_err(), "truncated");
+  assert_eq(inflate_hex("07", 1).unwrap_err(), "invalid block type 3");
+  assert_eq(inflate_hex("010d00f2fe68656c6c6f2c2073746f726564", 13).unwrap_err(), "stored block length does not match its complement");
+  assert_eq(inflate_hex("010d00f2ff68656c6c6f", 13).unwrap_err(), "truncated");
+  assert_eq(inflate_hex("cb48cdc9c957c840903a0a699915a92900", 23).unwrap_err(), "inflates past its declared size");
+  assert_eq(inflate_hex("cb48cdc9c957c840903a0a699915a92900", 25).unwrap_err(), "inflates to 24 bytes, declared 25");
+  assert_eq(inflate_hex("010d00f2ff68656c6c6f2c2073746f726564", 12).unwrap_err(), "inflates past its declared size");
+  // fixed: 'a', then length 3 at distance 5
+  assert_eq(inflate_hex("4b041200", 4).unwrap_err(), "distance 5 goes back past the start (1 decoded)");
+  // fixed: the end-of-block code cut short
+  assert_eq(inflate_hex("4b04", 1).unwrap_err(), "truncated");
+  // dynamic: 19 code length codes of length 1
+  assert_eq(inflate_hex("05e09324499224499200", 1).unwrap_err(), "bad code length code: over-subscribed");
+}
+
+#[test]
+fn names() {
+  assert_eq(zip::bad_name("a/b.txt"), None);
+  assert_eq(zip::bad_name("dir/"), None);
+  assert_eq(zip::bad_name("na\u{ef}ve/\u{65e5}.txt"), None);
+  assert_eq(zip::bad_name("a..b/..c"), None);
+  assert_eq(zip::bad_name("c:"), Some("the name starts with a drive letter"));
+  assert_eq(zip::bad_name("C:/x"), Some("the name starts with a drive letter"));
+  assert_eq(zip::bad_name("1:/x"), None);
+  assert_eq(zip::bad_name(""), Some("the name is empty"));
+  assert_eq(zip::bad_name("/etc/passwd"), Some("the name is absolute"));
+  assert_eq(zip::bad_name("a\\b"), Some("the name has a backslash"));
+  assert_eq(zip::bad_name(".."), Some("the name has a `..` part"));
+  assert_eq(zip::bad_name("../a"), Some("the name has a `..` part"));
+  assert_eq(zip::bad_name("a/../../b"), Some("the name has a `..` part"));
+  assert_eq(zip::bad_name("a/.."), Some("the name has a `..` part"));
+  assert_eq(zip::bad_name("a//b"), Some("the name has an empty or `.` part"));
+  assert_eq(zip::bad_name("./a"), Some("the name has an empty or `.` part"));
+  assert_eq(zip::bad_name("a\nb"), Some("the name has a control character"));
+  assert_eq(zip::bad_name("a\x1b[2Jb"), Some("the name has a control character"));
+  assert_eq(zip::printable("a\x1b[2J\nb"), "a?[2J?b");
+}
+
+// No name that passes the check climbs out of `out` or starts at the root.
+#[test]
+fn names_stay_inside(raw: Str) {
+  let name = raw.into_alphabet("./a");
+  if zip::bad_name(name).is_none() {
+    assert(!name.starts_with("/"), "absolute: " + name);
+    for s in name.split("/") { assert(s != "..", "a `..` part: " + name); }
+  }
+}
+
+#[test]
+fn little_endian() {
+  let b = "\x01\x02\x03\x04".to_bytes();
+  assert_eq(zip::le(b, 0, 2), 513);
+  assert_eq(zip::le(b, 0, 4), 67305985);
+  assert_eq(zip::le("\x7f\x7f\x7f\x7f".to_bytes(), 0, 4), 2139062143);
+}
+
+#[test]
+fn hello_zip(archive: Dir) {
+  let a = zip::open(archive, "hello.zip").unwrap();
+  assert_eq(a.entries.map(|e| e.name), ["hello.txt", "dir/", "dir/world.txt"]);
+  assert_eq(zip::check(a), Ok(()));
+  let c = inflate::coder();
+  assert_eq(zip::data(archive, "hello.zip", a, a.entries[0], c).unwrap().to_str(), "hello, zip\n");
+  assert_eq(zip::data(archive, "hello.zip", a, a.entries[2], c).unwrap().len(), 121);
+  let bad = zip::Entry { crc: 1, ..a.entries[0] };
+  assert_eq(zip::data(archive, "hello.zip", a, bad, c).unwrap_err(), "entry \"hello.txt\": CRC-32 mismatch (computed cb72381b, declared 00000001)");
+  let twice = zip::Archive { entries: [a.entries[0], a.entries[0]], ..a };
+  assert_eq(zip::check(twice).unwrap_err(), "entry \"hello.txt\": the name appears twice");
+}

@@ -1,0 +1,5 @@
+# kio run unzip.grants: extracts testdata/hello.zip into out (mkdir -p out first)
+--dir archive=testdata:ro
+--dir out=out
+--value name=hello.zip
+--value mode=extract
