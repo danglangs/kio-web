@@ -38,6 +38,7 @@ KIO="$KIO" examples/filedrop/test.sh
 KIO="$KIO" examples/board/test.sh
 KIO="$KIO" examples/search/test.sh
 KIO="$KIO" examples/sitegen/test.sh
+KIO="$KIO" examples/logstats/test.sh
 KIO="$KIO" examples/search/load.sh 4 10 >/dev/null 2>&1 || { KIO="$KIO" examples/search/load.sh 4 10 | tail -3; exit 1; }
 KIO="$KIO" examples/board/load.sh 8 3 4 >/dev/null 2>&1 || { KIO="$KIO" examples/board/load.sh 8 3 4 | tail -5; exit 1; }
 KIO="$KIO" python3 examples/board/failures.py >/dev/null 2>&1 || { KIO="$KIO" python3 examples/board/failures.py 2>&1 | grep -v capability | tail -5; exit 1; }

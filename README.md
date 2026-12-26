@@ -191,6 +191,8 @@ KIO=../kiolang/target/release/kio ./test.sh
 
 [examples/sitegen](examples/sitegen) builds kio's website from its Markdown with two kiolang libraries (markdown, template), as kiolang's site/build.py does: heading anchors as GitHub makes them, links to the pages rewritten and to any other repo file sent to GitHub, the layout from site/template.html; then every relative link and `#anchor` checked, and a broken one fails the run with nothing written. The repo is granted read-only; `out` is its only write. test.sh compares its output with build.py's.
 
+[examples/logstats](examples/logstats) reports on access logs larger than memory with one kiolang library (template): every `*.log` read in 1 MB pieces with `read_range`, NDJSON or the common log format per file, and per route the requests, error rates, exact p50/p95/p99 and bytes, per hour counts, the slowest requests and the bad lines. The logs are granted read-only; 200 MB runs in 4.2 MB of memory. test.sh checks its report against a Python reference on generated logs.
+
 ## License
 
 MIT or Apache-2.0, as kiolang.

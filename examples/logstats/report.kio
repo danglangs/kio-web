@@ -159,41 +159,29 @@ fn bad(st0: St, file: Str, line: Int, why: Str, text: Bytes) -> St {
 // One request folded in.
 pub fn add(st0: St, r: Rec, file: Str, line: Int) -> St {
   let mut st = st0;
-  let name = route(r.path);
-  let id = match st.ids.get(name) {
+  let mut name = route(r.path);
+  let mut found = st.ids.get(name);
+  if found.is_none() && st.routes.len() >= MAX_ROUTES {
+    name = "(other)";
+    found = st.ids.get(name);
+  }
+  let id = match found {
     Some(i) => i,
     None => {
-      if st.routes.len() < MAX_ROUTES || name == "(other)" {
-        // a new route; past MAX_ROUTES the last one, "(other)", takes the rest
-        let i = st.routes.len();
-        st.ids.insert(name, i);
-        st.routes.push(name);
-        st.count.push(0);
-        st.c4.push(0);
-        st.c5.push(0);
-        st.bytes.push(0);
-        i
-      } else {
-        match st.ids.get("(other)") {
-          Some(o) => o,
-          None => {
-            let i = st.routes.len();
-            st.ids.insert("(other)", i);
-            st.routes.push("(other)");
-            st.count.push(0);
-            st.c4.push(0);
-            st.c5.push(0);
-            st.bytes.push(0);
-            i
-          }
-        }
-      }
+      let i = st.routes.len();
+      st.ids.insert(name, i);
+      st.routes.push(name);
+      st.count.push(0);
+      st.c4.push(0);
+      st.c5.push(0);
+      st.bytes.push(0);
+      i
     }
   };
   st.count[id] += 1;
   if r.status >= 500 { st.c5[id] += 1; } else if r.status >= 400 { st.c4[id] += 1; }
   st.bytes[id] += r.bytes;
-  let h = datetime_hour(r.ts);
+  let h = hour_of(r.ts);
   st.hours.insert(h, st.hours.get(h).unwrap_or(0) + 1);
   if r.ms >= 0 {
     let k = id * SHIFT + r.ms;
@@ -205,7 +193,7 @@ pub fn add(st0: St, r: Rec, file: Str, line: Int) -> St {
   st
 }
 
-fn datetime_hour(ms: Int) -> Int { if ms >= 0 { ms / HOUR } else { (ms - HOUR + 1) / HOUR } }
+fn hour_of(ms: Int) -> Int { if ms >= 0 { ms / HOUR } else { (ms - HOUR + 1) / HOUR } }
 
 // `s` placed after every entry at least as slow, the list cut to SLOWEST.
 fn slower(xs: List<Slow>, s: Slow) -> List<Slow> {
@@ -216,7 +204,7 @@ fn slower(xs: List<Slow>, s: Slow) -> List<Slow> {
     if out.len() < SLOWEST { out.push(x); }
   }
   if !placed && out.len() < SLOWEST { out.push(s); }
-  out.slice(0, out.len().min(SLOWEST))
+  out
 }
 
 // The route of a path: the query and fragment dropped, each segment of digits or a UUID as `:id`.
