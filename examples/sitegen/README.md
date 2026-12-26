@@ -1,0 +1,81 @@
+# sitegen
+
+kio's website built by a kio program (kiolang LIB80), as kiolang's `site/build.py --no-playground` builds it, from kio's public docs and libs/ only. sitegen.kio renders the seven pages with libs/markdown, gives each heading GitHub's anchor, rewrites relative links, wraps each page in site/template.html through libs/template, copies the stylesheet and the mascot, and checks that every relative link and `#anchor` resolves. A broken one fails the run, listing each, and nothing is written.
+
+```
+repo (:ro) ──> site/index.md, docs/*.md, README.md ──> markdown::to_html, anchors, links
+               site/template.html ──> template::render_map ──> 7 pages, in memory
+                                                                  │ every href, src and #anchor checked
+out <── 7 pages, style.css, assets/kio-unicorn.svg <──────────────┘ only if all resolve
+```
+
+| File | What it does |
+|---|---|
+| [sitegen.kio](sitegen.kio) | `fn main(repo: Dir, out: Dir) -> Result<Int, Str>`: the number of pages written |
+| [site.kio](site.kio) | the pages, `slug`, `resolve`, raw HTML, the layout and the link check; no capability |
+
+## Rules
+
+- **Pages**: build.py's PAGES less the playground: site/index.md (links relative to the repo root), docs/first-job.md, review-a-change.md, guide.md, language.md, primer.md and README.md, to `index.html`, `first-job.html` and so on. The nav lists the seven, the current one `aria-current=page`.
+- **Anchors**: each heading libs/markdown renders (`markdown::headings`) gets `id="slug"` and a `#` link to it: links reduced to their text, backticks and `**` dropped, lowercased, everything but letters and digits of any script, `_`, `-` and spaces dropped, spaces to `-`; a repeat on the page gets `-1`, `-2`.
+- **Links**: a link with a scheme, or one that starts with `#`, stays as it is; a page goes to its `.html` with the anchor kept; the mascot goes to its copy; any other repo file or directory goes to GitHub (`blob` or `tree`). A link to a missing file fails the run: `docs/guide.md: link to missing file: no-such.md (from docs/)`.
+- **Raw HTML** (libs/markdown shows it as text): a line starting with `<` at the top level, at the start of a block and outside code, passes through up to the next blank line with its `src` and `href` resolved. An HTML comment ends at its `-->` and is dropped. `<a id="name"></a>` inside a paragraph becomes a real anchor (language.md's `#init`).
+- **Layout**: site/template.html is Python `string.Template` (`$title`); each `$name` is read as libs/template's raw `{{{name}}}`, which inserts values the way `substitute` does.
+- **Check**: every `href` and `src` in the seven pages, the layout's included, is checked against the output: the pages, style.css and assets/. Lines are build.py's: `guide.html: #no-such-anchor (no #no-such-anchor)`, `guide.html: gone.html (no file)`. The check runs on the pages in memory, before any write, so a failed run leaves `out` as it was.
+
+## Authority
+
+```
+$ kio check sitegen.kio --grants sitegen.grants
+main : repo exists list read, out create_dir write
+kind : repo exists list
+text : repo read
+```
+
+The repo is read-only: `read` for the sources, `exists` and `list` to tell a linked file from a directory. `out` is the only thing written. test.sh checks the line, and checks that a `:ro` grant of `out` is refused.
+
+## Run
+
+```
+mkdir -p out && kio run sitegen.kio --grants sitegen.grants      # 7
+```
+
+[sitegen.grants](sitegen.grants): `--dir repo=testdata/repo:ro --dir out=out`. Use `--dir repo=path/to/kiolang:ro` for the live repo.
+
+testdata/repo is a copy of kiolang at 5859fad: the seven pages, site/template.html, site/style.css, docs/assets/kio-unicorn.svg and site/build.py. It also holds empty stand-ins for the 25 other repo paths the pages link to, so `resolve` finds them in both builds.
+
+## Compared with build.py
+
+test.sh builds testdata/repo with both programs. [compare.py](compare.py) then checks that both write the same files, and that each page has the same anchors and the same links. On the copy and on kiolang itself, all seven pages match: 113 anchors, 304 distinct links, the same count of each per page.
+
+The rendering differs where libs/markdown and build.py's Markdown subset differ. Neither is changed here:
+
+| Where | build.py | sitegen (libs/markdown) |
+|---|---|---|
+| tables: 35 in the seven pages, 307 rows | `<table>` | paragraphs of `\|` text (libs/markdown has no tables); links in cells still links |
+| language.md: the code blocks after `<!-- reserved-names -->` and `<!-- clause-reserved-names -->` | dropped: its comment runs to the next blank line | rendered (CommonMark: the comment ends at `-->`) |
+| language.md: the paragraph opening `<a id="init"></a>` | passed through raw, its backticks literal | Markdown, with the anchor |
+| a code span holding backticks (3 in guide.md) | mispaired: text and code swapped from there to the line's end | CommonMark's pairing |
+| `*n*`, `_x_` (3 in language.md) | as written | `<em>` |
+| `"` and `'` in text | as written | `&quot;`, `&#39;` (the same characters on screen) |
+| fenced code | `</code></pre>` right after the last line | a line end before `</code></pre>` (CommonMark's layout) |
+| block layout | blocks joined by one line end | libs/markdown's (`</li>\n</ul>`) |
+
+## Tests
+
+`kio test suite.kio`: 11 tests, one of them a property. They cover `slug` (punctuation, code, links, any script) and a property that a slug holds only anchor characters; repeats numbered; ids and `#` links on headings, one in a list item, none in code; raw HTML, comments and explicit anchors; `resolve` against build.py's cases (schemes, `#`, pages, `../`, the mascot, `blob` and `tree`, missing files, paths outside the repo); `rewrite` over Markdown and raw links, escaped once; the layout (`$name`, `${name}`, `$$`, a bare `$`); and the link check (a missing file, a missing anchor on the page and on another page, comments, quoting, an anchor on a file that is not a page).
+
+`KIO=path/to/kio ./test.sh`: the check, the tests, the authority line and `out` refused on `:ro`. Then both builds of a copy, compare.py, and a rerun into the same `out`. Then four planted breaks in guide.md, each of which fails with its line and writes nothing: a missing file, a missing anchor, a missing anchor on first-job.html, and two at once, both listed. 17 checks.
+
+## Size and cost
+
+Code lines (no blanks or comments): site.kio 372, sitegen.kio 51, so **423** of app. tests.kio 119, test.sh 51 lines, compare.py 52.
+
+Measured with kio 0.1.35 (Apple M3 Max) on testdata/repo (383 KB of Markdown):
+
+| | Fuel | Wall time |
+|---|---|---|
+| `kio run sitegen.kio` | 141.7 M (of `kio run`'s 10 G) | 0.10-0.11 s (the run itself 15 ms) |
+| `python3 site/build.py --no-playground` | | 0.06 s |
+
+Where the fuel goes: `markdown::to_html` 69.6 M (49%), the link check 21.8 M (15%), `markdown::headings` 16.1 M (11%; it parses the blocks a second time to find the headings), raw-HTML splitting 7.6 M, link rewriting 7.6 M, anchors 5.5 M. A first version cut `html.slice(0, j)` at every attribute to test what came before it, which was quadratic and cost 215.6 M.
