@@ -133,4 +133,6 @@ fn hello_zip(archive: Dir) {
   assert_eq(zip::data(archive, "hello.zip", a, bad, c).unwrap_err(), "entry \"hello.txt\": CRC-32 mismatch (computed cb72381b, declared 00000001)");
   let twice = zip::Archive { entries: [a.entries[0], a.entries[0]], ..a };
   assert_eq(zip::check(twice).unwrap_err(), "entry \"hello.txt\": the name appears twice");
+  let under = zip::Archive { entries: [a.entries[0], zip::Entry { name: "hello.txt/x", ..a.entries[0] }], ..a };
+  assert_eq(zip::check(under).unwrap_err(), "entry \"hello.txt/x\": \"hello.txt\" is a file in this archive");
 }

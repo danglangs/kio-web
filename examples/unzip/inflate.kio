@@ -144,7 +144,6 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
     if cnt < 0 { return Err("truncated"); }
     if kind == 0 {
       // stored: skip to a byte boundary, hand back whole bytes the reader holds
-      buf = buf.shr(cnt % 8);
       pos -= cnt / 8;
       buf = 0;
       cnt = 0;

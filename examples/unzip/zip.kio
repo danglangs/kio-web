@@ -107,14 +107,24 @@ pub fn refusal(e: Entry) -> Option<Str> {
   None
 }
 
-// Every entry checked before anything is written; a name may appear once (`a` and `a/` too).
+// Every entry checked before anything is written. A name may appear once (`a` and `a/` too), and
+// a file's name may not be another entry's directory (`a`, then `a/b`).
 pub fn check(a: Archive) -> Result<(), Str> {
-  let mut seen: HashMap<Str, Int> = HashMap::new();
+  let mut seen: HashMap<Str, Int> = HashMap::new();   // name without a final `/` -> 1 file, 2 directory
   for e in a.entries {
     if let Some(why) = refusal(e) { return Err("entry " + quote(e.name) + ": " + why); }
     let key = e.name.strip_suffix("/").unwrap_or(e.name);
     if seen.get(key).is_some() { return Err("entry " + quote(e.name) + ": the name appears twice"); }
-    seen.insert(key, 1);
+    seen.insert(key, if e.name.ends_with("/") { 2 } else { 1 });
+  }
+  for e in a.entries {
+    let parts = e.name.split("/");
+    let mut dir = "";
+    for i in 0..parts.len() - 1 {
+      dir = dir + parts[i];
+      if seen.get(dir) == Some(1) { return Err("entry " + quote(e.name) + ": " + quote(dir) + " is a file in this archive"); }
+      dir = dir + "/";
+    }
   }
   Ok(())
 }
