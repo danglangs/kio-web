@@ -6,8 +6,8 @@ pub const MAX_ENTRY: Int = 67108864;    // 64 MB: a larger declared size is refu
 pub const MAX_ENTRIES: Int = 65535;     // past this a zip needs ZIP64
 const PIECE: Int = 8388608;             // bytes per read_range of an entry's data
 const TAIL: Int = 65557;                // the end record (22) and the longest comment (65535)
-const U16: Int = 65535;
-const U32: Int = 4294967295;
+const U16: Int = 0xFFFF;
+const U32: Int = 0xFFFF_FFFF;
 
 // One central directory record: what the archive says about an entry.
 pub struct Entry { name: Str, flags: Int, method: Int, crc: Int, csize: Int, size: Int, offset: Int }

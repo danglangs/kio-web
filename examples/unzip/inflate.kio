@@ -1,7 +1,7 @@
 // DEFLATE (RFC 1951) and CRC-32 for zip entries. No capability: bytes in, bytes or a message out.
 
 pub const FAST: Int = 10;       // at most this many bits looked up at once; a longer code is read bit by bit
-const CRC_POLY: Int = 3988292384;  // 0xEDB88320, the reflected CRC-32 polynomial
+const CRC_POLY: Int = 0xEDB8_8320;  // the reflected CRC-32 polynomial
 
 // A canonical Huffman code. `fast[bits & mask]` is sym * 16 + length for a code of at most
 // log2(mask + 1) bits (the stream's next bits, least significant first; the longest code's length,
@@ -138,7 +138,7 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
   while !last {
     while cnt <= 48 && pos < src.len() { buf = buf.bit_or(src[pos].shl(cnt)); pos += 1; cnt += 8; }
     last = buf.bit_and(1) == 1;
-    let kind = buf.shr(1).bit_and(3);
+    let kind = buf.shr(1).bit_and(0x3);
     buf = buf.shr(3);
     cnt -= 3;
     if cnt < 0 { return Err("truncated"); }
@@ -149,7 +149,7 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
       cnt = 0;
       if pos + 4 > n { return Err("truncated"); }
       let len = src[pos].bit_or(src[pos + 1].shl(8));
-      if len.bit_xor(src[pos + 2].bit_or(src[pos + 3].shl(8))) != 65535 { return Err("stored block length does not match its complement"); }
+      if len.bit_xor(src[pos + 2].bit_or(src[pos + 3].shl(8))) != 0xFFFF { return Err("stored block length does not match its complement"); }
       pos += 4;
       if pos + len > n { return Err("truncated"); }
       if out.len() + len > want { return Err("inflates past its declared size"); }
@@ -162,9 +162,9 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
     let mut dist = c.dist;
     if kind == 2 {
       while cnt <= 48 && pos < src.len() { buf = buf.bit_or(src[pos].shl(cnt)); pos += 1; cnt += 8; }
-      let hlit = buf.bit_and(31) + 257;
-      let hdist = buf.shr(5).bit_and(31) + 1;
-      let hclen = buf.shr(10).bit_and(15) + 4;
+      let hlit = buf.bit_and(0x1F) + 257;
+      let hdist = buf.shr(5).bit_and(0x1F) + 1;
+      let hclen = buf.shr(10).bit_and(0xF) + 4;
       buf = buf.shr(14);
       cnt -= 14;
       if hlit > 286 { return Err("dynamic block: " + hlit.to_str() + " literal/length codes (at most 286)"); }
@@ -172,7 +172,7 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
       let mut cl = zeros(19);
       for i in 0..hclen {
         while cnt <= 48 && pos < src.len() { buf = buf.bit_or(src[pos].shl(cnt)); pos += 1; cnt += 8; }
-        cl[order[i]] = buf.bit_and(7);
+        cl[order[i]] = buf.bit_and(0x7);
         buf = buf.shr(3);
         cnt -= 3;
       }
@@ -184,8 +184,8 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
         let mut e = clh.fast[buf.bit_and(clh.mask)];
         if e == 0 { e = slow(clh, buf); }
         if e < 0 { return Err("bad code length code"); }
-        buf = buf.shr(e.bit_and(15));
-        cnt -= e.bit_and(15);
+        buf = buf.shr(e.bit_and(0xF));
+        cnt -= e.bit_and(0xF);
         let sym = e.shr(4);
         if sym < 16 {
           lens.push(sym);
@@ -195,15 +195,15 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
           if sym == 16 {
             if lens.is_empty() { return Err("bad code lengths: a repeat with nothing before it"); }
             val = lens[lens.len() - 1];
-            rep = 3 + buf.bit_and(3);
+            rep = 3 + buf.bit_and(0x3);
             buf = buf.shr(2);
             cnt -= 2;
           } else if sym == 17 {
-            rep = 3 + buf.bit_and(7);
+            rep = 3 + buf.bit_and(0x7);
             buf = buf.shr(3);
             cnt -= 3;
           } else {
-            rep = 11 + buf.bit_and(127);
+            rep = 11 + buf.bit_and(0x7F);
             buf = buf.shr(7);
             cnt -= 7;
           }
@@ -238,7 +238,7 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
         e = slow(lit, buf);
         if e < 0 { return Err("invalid literal/length code"); }
       }
-      let l = e.bit_and(15);
+      let l = e.bit_and(0xF);
       buf = buf.shr(l);
       cnt -= l;
       let sym = e.shr(4);
@@ -255,9 +255,9 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
       if sym > 285 { return Err("invalid length symbol " + sym.to_str()); }
       // a packed entry: base * 2^24 + mask of the extra bits * 16 + their count
       let lp = lpack[sym];
-      let len = lp.shr(24) + buf.bit_and(lp.shr(4).bit_and(65535));
-      buf = buf.shr(lp.bit_and(15));
-      cnt -= lp.bit_and(15);
+      let len = lp.shr(24) + buf.bit_and(lp.shr(4).bit_and(0xFFFF));
+      buf = buf.shr(lp.bit_and(0xF));
+      cnt -= lp.bit_and(0xF);
       if cnt < 32 {
         if pos <= lim {
           let w = src[pos].bit_or(src[pos + 1].shl(8)).bit_or(src[pos + 2].shl(16)).bit_or(src[pos + 3].shl(24));
@@ -273,14 +273,14 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
         d = slow(dist, buf);
         if d < 0 { return Err("invalid distance code"); }
       }
-      buf = buf.shr(d.bit_and(15));
-      cnt -= d.bit_and(15);
+      buf = buf.shr(d.bit_and(0xF));
+      cnt -= d.bit_and(0xF);
       let ds = d.shr(4);
       if ds > 29 { return Err("invalid distance symbol " + ds.to_str()); }
       let dp = dpack[ds];
-      let back = dp.shr(24) + buf.bit_and(dp.shr(4).bit_and(65535));
-      buf = buf.shr(dp.bit_and(15));
-      cnt -= dp.bit_and(15);
+      let back = dp.shr(24) + buf.bit_and(dp.shr(4).bit_and(0xFFFF));
+      buf = buf.shr(dp.bit_and(0xF));
+      cnt -= dp.bit_and(0xF);
       if cnt < 0 { return Err("truncated"); }
       let at = out.len();
       if back > at { return Err("distance " + back.to_str() + " goes back past the start (" + at.to_str() + " decoded)"); }
@@ -310,7 +310,7 @@ pub fn crc_table() -> List<Int> {
 // CRC-32 (ISO-HDLC, zip's and zlib's) of `b`, continuing from `crc` (0 to start); `t` is crc_table().
 pub fn crc32(t: List<Int>, crc: Int, b: Bytes) -> Int {
   if t.len() < 256 { return -1; }  // not crc_table(): a CRC no entry has; the guard lets the compiler drop t[..]'s bounds check
-  let mut c = crc.bit_xor(4294967295);
-  for x in b { c = t[c.bit_xor(x).bit_and(255)].bit_xor(c.shr(8)); }
-  c.bit_xor(4294967295)
+  let mut c = crc.bit_xor(0xFFFF_FFFF);
+  for x in b { c = t[c.bit_xor(x).bit_and(0xFF)].bit_xor(c.shr(8)); }
+  c.bit_xor(0xFFFF_FFFF)
 }
