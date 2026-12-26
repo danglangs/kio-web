@@ -140,8 +140,8 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
       buf = 0;
       cnt = 0;
       if pos + 4 > n { return Err("truncated"); }
-      let len = src[pos].bit_or(src[pos + 1].shl(8));
-      if len.bit_xor(src[pos + 2].bit_or(src[pos + 3].shl(8))) != 0xFFFF { return Err("stored block length does not match its complement"); }
+      let len = src.le_int(pos, 2);
+      if len.bit_xor(src.le_int(pos + 2, 2)) != 0xFFFF { return Err("stored block length does not match its complement"); }
       pos += 4;
       if pos + len > n { return Err("truncated"); }
       if out.len() + len > want { return Err("inflates past its declared size"); }
@@ -217,7 +217,7 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
     loop {
       if cnt < 32 {
         if pos <= lim {
-          let w = src[pos].bit_or(src[pos + 1].shl(8)).bit_or(src[pos + 2].shl(16)).bit_or(src[pos + 3].shl(24));
+          let w = src.le_int(pos, 4);
           buf = buf.bit_or(w.shl(cnt));
           pos += 4;
           cnt += 32;
@@ -252,7 +252,7 @@ pub fn inflate(c: Coder, src: Bytes, want: Int) -> Result<Bytes, Str> {
       cnt -= lp.bit_and(0xF);
       if cnt < 32 {
         if pos <= lim {
-          let w = src[pos].bit_or(src[pos + 1].shl(8)).bit_or(src[pos + 2].shl(16)).bit_or(src[pos + 3].shl(24));
+          let w = src.le_int(pos, 4);
           buf = buf.bit_or(w.shl(cnt));
           pos += 4;
           cnt += 32;
