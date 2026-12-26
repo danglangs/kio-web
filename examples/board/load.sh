@@ -21,8 +21,7 @@ else
     sed -e '/^origins = /d' conf/board.toml >"$store/conf/board.toml"
 fi
 export BOARD_LOGIN_KEY="load-login-$$" BOARD_CSRF_KEY="load-csrf-$$"
-grep -v -e '^--dir ' -e '^--db ' -e '^--kv sessions=' -e '^--log ' -e '^--listen ' server.grants >"$store/server.grants"
-grep -v -e '^--dir ' token.grants >"$store/token.grants"
+grep -v '^--listen ' server.grants >"$store/server.grants"
 "$KIO" run migrate.kio --db db="$store/board.db" >/dev/null
 "$KIO" run server.kio --grants "$store/server.grants" --dir conf="$store/conf:ro" --db db="$store/board.db" \
     --kv sessions="$store/sessions.kv" --log out="$store/server.log" --audit "$store/audit.log" \
@@ -37,7 +36,7 @@ done
 [ -n "$base" ] || { echo "server did not start"; cat "$store/server.out"; exit 1; }
 : >"$store/tokens"
 for u in $(seq "$N"); do
-    printf 'u%s %s\n' "$u" "$("$KIO" run token.kio --grants "$store/token.grants" --dir conf="$store/conf:ro" --value sub="u$u")" >>"$store/tokens"
+    printf 'u%s %s\n' "$u" "$("$KIO" run token.kio --grants token.grants --dir conf="$store/conf:ro" --value sub="u$u")" >>"$store/tokens"
 done
 # Thread 1, by u1, for everyone to reply to.
 python3 - "$base" "$store/tokens" <<'PY'

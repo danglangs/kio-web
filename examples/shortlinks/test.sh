@@ -44,8 +44,7 @@ sed -e "s|^base_url = .*|base_url = \"$base\"|" -e 's|^anon_burst = .*|anon_burs
 db=$store/shortlinks.db
 printf 'shortlinks-e2e-key-%s\n' "$$" >"$store/key"
 export SHORTLINKS_KEY=$(head -1 "$store/key")
-grep -v -e '^--dir ' -e '^--db ' -e '^--log ' -e '^--listen ' server.grants >"$store/server.grants"
-grep -v -e '^--dir ' token.grants >"$store/token.grants"
+grep -v '^--listen ' server.grants >"$store/server.grants"
 start() {
     "$KIO" run server.kio --grants "$store/server.grants" --dir conf="$store/conf:ro" --db db="$db" --log out="$store/server.log" \
         --audit "$store/audit.log" --listen "[::]:$port" >/dev/null 2>>"$store/stderr" & server=$!
@@ -53,7 +52,7 @@ start() {
     echo "server did not start"; cat "$store/stderr"; exit 1
 }
 token() {
-    "$KIO" run token.kio --grants "$store/token.grants" --dir conf="$store/conf:ro" --value sub=$1 --value role=$2 --json 2>>"$store/stderr" | python3 -c "$jv"
+    "$KIO" run token.kio --grants token.grants --dir conf="$store/conf:ro" --value sub=$1 --value role=$2 --json 2>>"$store/stderr" | python3 -c "$jv"
 }
 # post BODY [CURL ARGS..]: status and body
 post() { local b=$1; shift; curl -s -w ' %{http_code}' -X POST -H 'content-type: application/json' --data "$b" "$@" "$base/api/links"; }

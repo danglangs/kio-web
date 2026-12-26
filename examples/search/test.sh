@@ -38,7 +38,7 @@ want "one changed" "$(index --audit "$store/reindex.log")" 1
 want "one transaction" "$(grep -c '"method":"transaction"' "$store/reindex.log")" 1
 
 # ---- the site, on the index read-only
-grep -v -e '^--dir ' -e '^--db ' -e '^--log ' -e '^--listen ' site.grants >"$store/site.grants"
+grep -v '^--listen ' site.grants >"$store/site.grants"
 "$KIO" run site.kio --grants "$store/site.grants" --dir conf=conf:ro --db db="$db:ro" --log out="$store/server.log" \
     --audit "$store/audit.log" --listen 127.0.0.1:0 >"$store/server.out" 2>&1 & server=$!
 base=

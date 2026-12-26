@@ -47,8 +47,7 @@ printf 'board-e2e-login-%s\n' "$$" >"$store/login.key"
 printf 'board-e2e-csrf-%s\n' "$$" >"$store/csrf.key"
 printf 'board-e2e-other-%s\n' "$$" >"$store/other.key"
 export BOARD_LOGIN_KEY=$(head -1 "$store/login.key") BOARD_CSRF_KEY=$(head -1 "$store/csrf.key")
-grep -v -e '^--dir ' -e '^--db ' -e '^--kv sessions=' -e '^--log ' -e '^--listen ' server.grants >"$store/server.grants"
-grep -v -e '^--dir ' token.grants >"$store/token.grants"
+grep -v '^--listen ' server.grants >"$store/server.grants"
 # No `origins`: a form must come from the request's own Host (csrf::same_origin_host), so the
 # server listens on port 0 and needs no origin before it starts.
 sed -e '/^origins = /d' -e 's|^moderators = .*|moderators = ["mod"]|' -e 's|^burst = .*|burst = 80|' -e 's|^post_burst = .*|post_burst = 50|' conf/board.toml >"$store/conf/board.toml"
@@ -91,7 +90,7 @@ nonce=${c0#__Host-csrf=}
 t0=$(csrf_of <"$store/login.html")
 want "form token mac" "${t0#*.}" "$(mac "$store/csrf.key" "csrf-pre\\n${t0%%.*}\\n$nonce")"
 want "no session for the form" "$(writes)" "$w0"
-tok=$("$KIO" run token.kio --grants "$store/token.grants" --dir conf="$store/conf:ro" --value sub=alice 2>>"$store/stderr")
+tok=$("$KIO" run token.kio --grants token.grants --dir conf="$store/conf:ro" --value sub=alice 2>>"$store/stderr")
 IFS=. read -r th tp ts <<<"$tok"
 want "login token mac" "$(mac "$store/login.key" "$th.$tp")" "$ts"
 form() { curl -s -D - -o "$store/post.html" -H "cookie: $1" -H "origin: $2" "${@:4}" "$base$3" | tr -d '\r'; }
@@ -186,7 +185,7 @@ hasnt "nothing forged" "$(curl -s $base/)" "forged"
 login_as() {
     local h ck tk lt
     h=$(curl -s -D - -o "$store/l.html" $base/login | tr -d '\r'); ck=$(echo "$h" | set_cookie); tk=$(csrf_of <"$store/l.html")
-    lt=$("$KIO" run token.kio --grants "$store/token.grants" --dir conf="$store/conf:ro" --value sub=$1 2>>"$store/stderr")
+    lt=$("$KIO" run token.kio --grants token.grants --dir conf="$store/conf:ro" --value sub=$1 2>>"$store/stderr")
     form "$ck" "$base" /login --data-urlencode "csrf_token=$tk" --data-urlencode "login_token=$lt" | set_cookie
 }
 has "edit form" "$(curl -s -H "cookie: $c" $base/p/2/edit)" '<form method="post" action="/p/2/edit">'
