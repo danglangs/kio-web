@@ -1,0 +1,11 @@
+{"ts":"2026-11-20T10:00:01.000Z","method":"GET","path":"/api/items/42","status":200,"ms":12,"bytes":512}
+{"ts":"2026-11-20T10:15:00Z","method":"POST","path":"/api/items","status":201,"ms":40,"bytes":0}
+{"ts":"2026-11-20T10:59:59.999Z","method":"GET","path":"/api/users/0b7e2c1a-9f3d-4c55-8e21-3a4b5c6d7e8f/orders/7?full=1","status":500,"ms":900,"bytes":128}
+
+{"ts":"2026-11-20T11:00:00+01:00","method":"GET","path":"/api/items/43","status":404,"ms":5,"bytes":64}
+{"ts":"2026-11-20T11:30:00Z","method":"GET","path":"/api/items/44","status":200,"ms":"7","bytes":64}
+{"ts":"2026-11-20T11:31:00Z","method":"GET","path":"/health","status":200,"ms":1,"bytes":2}
+{"ts":"2026-11-20T11:32:00Z","method":"GET","path":"/health"
+not json
+{"ts":"yesterday","method":"GET","path":"/health","status":200,"ms":1,"bytes":2}
+{"ts":"2026-11-20T11:33:00Z","method":"GET","path":"/api/items/45","status":503,"ms":300,"bytes":10}

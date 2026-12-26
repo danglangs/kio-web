@@ -1,0 +1,4 @@
+# kio test suite.kio --grants tests.grants
+--dir logs=testdata/logs:ro
+--dir long=testdata/long:ro
+--calls 100000

@@ -1,0 +1,129 @@
+// logstats' tests (root: suite.kio): kio test suite.kio --grants tests.grants
+// The route normalizer, the percentile rule, both line formats, and a line split at every piece
+// boundary of the files in testdata/logs.
+mod template;
+mod report;
+
+#[test]
+fn route_ids() {
+  assert_eq(report::route("/api/items/42"), "/api/items/:id");
+  assert_eq(report::route("/api/users/0b7e2c1a-9f3d-4c55-8E21-3a4b5c6d7e8f/orders/7?full=1"), "/api/users/:id/orders/:id");
+  assert_eq(report::route("/search?q=1"), "/search");
+  assert_eq(report::route("/a#7"), "/a");
+  assert_eq(report::route("/"), "/");
+  assert_eq(report::route("/v2/x"), "/v2/x");
+  assert_eq(report::route("/static/12.png"), "/static/12.png");
+  assert_eq(report::route("/0b7e2c1a-9f3d-4c55-8e21-3a4b5c6d7e8"), "/0b7e2c1a-9f3d-4c55-8e21-3a4b5c6d7e8");
+  assert_eq(report::route("/0b7e2c1a_9f3d-4c55-8e21-3a4b5c6d7e8f"), "/0b7e2c1a_9f3d-4c55-8e21-3a4b5c6d7e8f");
+  assert_eq(report::route("/g0000000-0000-0000-0000-000000000000"), "/g0000000-0000-0000-0000-000000000000");
+  assert_eq(report::route("//1//"), "//:id//");
+}
+
+// Nearest rank: the smallest value with at least ceil(p * n / 100) values at or below it.
+#[test]
+fn percentile_rule() {
+  let ms = [10, 20, 30, 40];
+  let one = [1, 1, 1, 1];
+  assert_eq(report::percentile(ms, one, 4, 50), 20);
+  assert_eq(report::percentile(ms, one, 4, 51), 30);
+  assert_eq(report::percentile(ms, one, 4, 95), 40);
+  assert_eq(report::percentile(ms, one, 4, 1), 10);
+  assert_eq(report::percentile([7], [1], 1, 99), 7);
+  // counts: 98 at 1 ms, 1 at 50, 1 at 900 (n = 100)
+  assert_eq(report::percentile([1, 50, 900], [98, 1, 1], 100, 50), 1);
+  assert_eq(report::percentile([1, 50, 900], [98, 1, 1], 100, 99), 50);
+  assert_eq(report::percentile([1, 50, 900], [98, 1, 1], 100, 100), 900);
+  // n = 101: rank ceil(99.99) = 100
+  assert_eq(report::percentile([1, 50, 900], [99, 1, 1], 101, 99), 50);
+}
+
+#[test]
+fn ndjson_lines() {
+  let r = report::parse_ndjson("{\"ts\":\"2026-11-20T11:00:00.5+01:00\",\"method\":\"GET\",\"path\":\"/a\",\"status\":404,\"ms\":5,\"bytes\":64}").unwrap();
+  assert_eq(r.ts.iso_utc(), "2026-11-20T10:00:00.500Z");
+  assert_eq(r.status, 404);
+  assert_eq(r.ms, 5);
+  assert_eq(r.bytes, 64);
+  assert_eq(report::parse_ndjson("{\"ts\":\"2026-11-20T10:00:00Z\"").unwrap_err(), "not JSON");
+  assert_eq(report::parse_ndjson("[1]").unwrap_err(), "no \"ts\" string");
+  assert_eq(report::parse_ndjson("{\"ts\":\"x\",\"method\":\"GET\",\"path\":\"/a\",\"status\":200,\"ms\":1.5,\"bytes\":1}").unwrap_err(), "no \"ms\" integer");
+  assert_eq(report::parse_ndjson("{\"ts\":\"x\",\"method\":\"GET\",\"path\":\"/a\",\"status\":200,\"ms\":1,\"bytes\":1}").unwrap_err(), "\"ts\" is not ISO 8601");
+  assert_eq(report::parse_ndjson("{\"ts\":\"2026-11-20\",\"method\":\"GET\",\"path\":\"a\",\"status\":200,\"ms\":1,\"bytes\":1}").unwrap_err(), "path does not start with /");
+  assert_eq(report::parse_ndjson("{\"ts\":\"2026-11-20\",\"method\":\"GET\",\"path\":\"/\",\"status\":600,\"ms\":1,\"bytes\":1}").unwrap_err(), "status not 100-599");
+  assert_eq(report::parse_ndjson("{\"ts\":\"2026-11-20\",\"method\":\"GET\",\"path\":\"/\",\"status\":200,\"ms\":-1,\"bytes\":1}").unwrap_err(), "ms not 0 to 4294967295");
+  assert_eq(report::parse_ndjson("{\"ts\":\"2026-11-20\",\"method\":\"GET\",\"path\":\"/\",\"status\":200,\"ms\":4294967296,\"bytes\":1}").unwrap_err(), "ms not 0 to 4294967295");
+}
+
+#[test]
+fn clf_lines() {
+  let r = report::parse_clf("10.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] \"GET /a.gif HTTP/1.0\" 200 2326").unwrap();
+  assert_eq(r.ts.iso_utc(), "2000-10-10T20:55:36.000Z");
+  assert_eq(r.method, "GET");
+  assert_eq(r.path, "/a.gif");
+  assert_eq(r.ms, -1);
+  assert_eq(r.bytes, 2326);
+  let d = report::parse_clf("::1 - - [01/Jan/2026:00:00:00 +0530] \"POST /x HTTP/1.1\" 503 - 1999").unwrap();
+  assert_eq(d.ts.iso_utc(), "2025-12-31T18:30:00.000Z");
+  assert_eq(d.ms, 1);
+  assert_eq(d.bytes, 0);
+  assert_eq(report::parse_clf("garbage").unwrap_err(), "not common log format");
+  assert_eq(report::parse_clf("h - - [10/oct/2000:13:55:36 -0700] \"GET / HTTP/1.0\" 200 1").unwrap_err(), "time is not dd/Mon/yyyy:HH:MM:SS +hhmm");
+  assert_eq(report::parse_clf("h - - [10/Oct/2000:13:55:36 -07:00] \"GET / HTTP/1.0\" 200 1").unwrap_err(), "time is not dd/Mon/yyyy:HH:MM:SS +hhmm");
+  assert_eq(report::parse_clf("h - - [31/Feb/2000:13:55:36 -0700] \"GET / HTTP/1.0\" 200 1").unwrap_err(), "time is not dd/Mon/yyyy:HH:MM:SS +hhmm");
+  assert_eq(report::parse_clf("h - - [10/Oct/2000:13:55:36 -0700] \"GET /\" 200 1").unwrap_err(), "request is not \"METHOD PATH PROTOCOL\"");
+  assert_eq(report::parse_clf("h - - [10/Oct/2000:13:55:36 -0700] \"GET / HTTP/1.0\" 20 1").unwrap_err(), "status not 100-599");
+  assert_eq(report::parse_clf("h - - [10/Oct/2000:13:55:36 -0700] \"GET / HTTP/1.0\" 200 1 x").unwrap_err(), "%D not a number");
+  assert_eq(report::parse_clf("h - - [10/Oct/2000:13:55:36 -0700] \"GET / HTTP/1.0\" 200 1 2 \"ref\"").unwrap_err(), "not common log format");
+  assert_eq(report::detect("{\"ts\":1}"), report::Format::Ndjson);
+  assert_eq(report::detect("10.0.0.1 - -"), report::Format::Clf);
+}
+
+// testdata/logs: an NDJSON file (a CRLF line, an empty line, four bad lines, no final line end)
+// and a common log format one in a subdirectory; notes.txt is not read.
+#[test]
+fn the_report(logs: Dir) {
+  let doc = report::to_json(report::read_all(logs, report::PIECE).unwrap());
+  assert_eq(doc.get_int("requests"), Some(10));
+  assert_eq(doc.get_int("bad_lines"), Some(8));
+  let files = doc.get_list("files").unwrap();
+  assert_eq(files.map(|f| f.get_str("file").unwrap() + " " + f.get_str("format").unwrap()), ["app.log ndjson", "edge/web.log clf"]);
+  assert_eq(files.map(|f| f.get_int("lines").unwrap()), [11, 7]);
+  let r = doc.get_list("routes").unwrap();
+  assert_eq(r.map(|x| x.get_str("route").unwrap()), ["/api/items/:id", "/api/items", "/api/users/:id/orders/:id", "/health", "/static/app.js"]);
+  let items = r[0];
+  assert_eq([items.get_int("count"), items.get_int("4xx"), items.get_int("5xx"), items.get_int("p50"), items.get_int("p95"), items.get_int("bytes")],
+            [Some(6), Some(1), Some(2), Some(12), Some(300), Some(2122)]);
+  assert_eq(r[4].get("p50"), Some(Json::Null));
+  let hours = doc.get_list("hours").unwrap();
+  assert_eq(hours.map(|h| h.get_str("hour").unwrap() + " " + h.get_int("count").unwrap().to_str()), ["2026-11-20T10 8", "2026-11-20T11 2"]);
+  let slow = doc.get_list("slowest").unwrap();
+  assert_eq(slow.len(), 8);
+  assert_eq(slow.map(|s| s.get_int("ms").unwrap()), [900, 300, 250, 40, 12, 12, 5, 1]);
+  assert_eq(slow[5].get_str("file"), Some("edge/web.log"));
+  let bad = doc.get_list("first_bad").unwrap();
+  assert_eq(bad.map(|b| b.get_int("line").unwrap().to_str() + " " + b.get_str("why").unwrap()),
+            ["4 empty line", "6 no \"ms\" integer", "8 not JSON", "9 not JSON", "10 \"ts\" is not ISO 8601"]);
+}
+
+// Every piece size from 1 byte to past the larger file: the same report as one piece.
+#[test]
+fn split_at_every_boundary(logs: Dir) {
+  let whole = report::read_all(logs, report::PIECE).unwrap();
+  for p in 1..1000 { assert_eq(report::read_all(logs, p).unwrap(), whole); }
+}
+
+// Lines over MAX_LINE (65,536 bytes) are bad and never held whole, wherever the pieces fall;
+// one of exactly 65,536 bytes is read.
+#[test]
+fn long_lines(long: Dir) {
+  let whole = report::read_all(long, report::PIECE).unwrap();
+  let doc = report::to_json(whole);
+  assert_eq(doc.get_int("requests"), Some(2));
+  let bad = doc.get_list("first_bad").unwrap();
+  assert_eq(bad.map(|b| b.get_int("line").unwrap().to_str() + " " + b.get_str("why").unwrap()),
+            ["2 line over 65536 bytes", "4 not JSON", "5 line over 65536 bytes"]);
+  assert_eq(bad[0].get_str("text").unwrap().len(), 100);
+  for p in [1000, 65535, 65536, 65537, 65538, 70000, 100000, 131072] {
+    assert_eq(report::read_all(long, p).unwrap(), whole);
+  }
+}

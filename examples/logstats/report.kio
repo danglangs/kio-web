@@ -1,0 +1,451 @@
+// The report: each file read in pieces, its lines parsed (NDJSON or the common log format, decided
+// per file) and folded into `St`, then the report as JSON and HTML. No capability but `Dir`'s reads.
+mod template;
+
+pub const PIECE: Int = 1048576;     // bytes per read_range
+pub const MAX_LINE: Int = 65536;    // a longer line is a bad line, never held whole
+pub const MAX_ROUTES: Int = 1000;   // routes past these count as "(other)"
+pub const SLOWEST: Int = 10;
+pub const FIRST_BAD: Int = 5;
+const SHIFT: Int = 4294967296;      // a latency key is route * SHIFT + ms
+const HOUR: Int = 3600000;
+
+pub enum Format { Ndjson, Clf }
+
+// One request. `ms` is -1 when the line has none (the common log format without `%D`).
+pub struct Rec { ts: Int, method: Str, path: Str, status: Int, ms: Int, bytes: Int }
+
+pub struct Slow { ms: Int, method: Str, path: Str, status: Int, ts: Int, file: Str, line: Int }
+pub struct Bad { file: Str, line: Int, why: Str, text: Str }
+pub struct FileSum { name: Str, format: Str, lines: Int, requests: Int, bad: Int }
+
+pub struct St {
+  ids: HashMap<Str, Int>,
+  routes: List<Str>,
+  count: List<Int>,
+  c4: List<Int>,
+  c5: List<Int>,
+  bytes: List<Int>,
+  lat: HashMap<Int, Int>,     // route * SHIFT + ms -> requests
+  hours: HashMap<Int, Int>,   // hours since the epoch -> requests
+  slow: List<Slow>,
+  bad: Int,
+  first_bad: List<Bad>,
+  files: List<FileSum>,
+}
+
+pub fn new_st() -> St {
+  St { ids: HashMap::new(), routes: [], count: [], c4: [], c5: [], bytes: [], lat: HashMap::new(),
+       hours: HashMap::new(), slow: [], bad: 0, first_bad: [], files: [] }
+}
+
+// Every `*.log` under `logs`, sorted by path, read in pieces of `piece` bytes.
+pub fn read_all(logs: Dir, piece: Int) -> Result<St, Str> {
+  let mut st = new_st();
+  for f in log_files(logs, "")? { st = read_file(logs, f, piece, st)?; }
+  Ok(st)
+}
+
+fn log_files(logs: Dir, dir: Str) -> Result<List<Str>, Str> {
+  let mut out: List<Str> = [];
+  let names = logs.list(dir).map_err(|e| "list " + dir + ": " + e.to_str())?;
+  for n in names {
+    let p = dir + n;
+    if p.ends_with("/") { out.extend(log_files(logs, p)?); } else if p.ends_with(".log") { out.push(p); }
+  }
+  Ok(out)
+}
+
+// The lines of `file` folded into `st0`. A line may span pieces: its start is carried, up to
+// MAX_LINE bytes; past that the line is bad and its bytes are dropped up to its end.
+pub fn read_file(logs: Dir, file: Str, piece: Int, st0: St) -> Result<St, Str> {
+  let mut st = st0;
+  let mut sum = FileSum { name: file, format: "", lines: 0, requests: 0, bad: 0 };
+  let nl = "\n".to_bytes();
+  let mut carry = "".to_bytes();
+  let mut long = false;
+  let mut off = 0;
+  let mut fmt: Option<Format> = None;
+  loop {
+    let got = logs.read_range(file, off, piece).map_err(|e| file + ": " + e.to_str())?;
+    off += got.len();
+    let mut start = 0;
+    loop {
+      let Some(i) = got.find_from(nl, start) else { break; };
+      let mut line = got.slice(start, i);
+      if long || !carry.is_empty() {
+        let mut whole = carry;
+        whole.extend(line);
+        line = whole;
+        carry = "".to_bytes();
+      }
+      sum.lines += 1;
+      if long || line.len() > MAX_LINE {
+        st = bad(st, file, sum.lines, "line over 65536 bytes", line);
+        sum.bad += 1;
+        long = false;
+      } else {
+        let r = take(st, sum, fmt, line);
+        st = r.st;
+        sum = r.sum;
+        fmt = r.fmt;
+      }
+      start = i + 1;
+    }
+    if !long {
+      carry.extend(got.slice(start, got.len()));
+      if carry.len() > MAX_LINE { long = true; carry = carry.slice(0, 100); }
+    }
+    if got.len() < piece { break; }
+  }
+  if long || !carry.is_empty() {
+    sum.lines += 1;
+    if long {
+      st = bad(st, file, sum.lines, "line over 65536 bytes", carry);
+      sum.bad += 1;
+    } else {
+      let r = take(st, sum, fmt, carry);
+      st = r.st;
+      sum = r.sum;
+      fmt = r.fmt;
+    }
+  }
+  sum.format = match fmt { Some(Format::Ndjson) => "ndjson", Some(Format::Clf) => "clf", None => "" };
+  st.files.push(sum);
+  Ok(st)
+}
+
+struct Took { st: St, sum: FileSum, fmt: Option<Format> }
+
+// One complete line (without its `\n`), numbered `sum.lines`.
+fn take(st0: St, sum0: FileSum, fmt0: Option<Format>, raw: Bytes) -> Took {
+  let mut st = st0;
+  let mut sum = sum0;
+  let mut fmt = fmt0;
+  let mut b = raw;
+  if !b.is_empty() && b[b.len() - 1] == 13 { b = b.slice(0, b.len() - 1); }
+  let parsed = match b.try_to_str() {
+    None => Err("not UTF-8"),
+    Some(line) => {
+      if line.is_empty() { Err("empty line") } else {
+        if fmt.is_none() { fmt = Some(detect(line)); }
+        match fmt {
+          Some(Format::Ndjson) => parse_ndjson(line),
+          _ => parse_clf(line),
+        }
+      }
+    }
+  };
+  match parsed {
+    Ok(r) => { st = add(st, r, sum.name, sum.lines); sum.requests += 1; }
+    Err(why) => { st = bad(st, sum.name, sum.lines, why, b); sum.bad += 1; }
+  }
+  Took { st: st, sum: sum, fmt: fmt }
+}
+
+// A file whose first non-empty line starts with `{` is NDJSON, else the common log format.
+pub fn detect(line: Str) -> Format { if line.starts_with("{") { Format::Ndjson } else { Format::Clf } }
+
+fn bad(st0: St, file: Str, line: Int, why: Str, text: Bytes) -> St {
+  let mut st = st0;
+  st.bad += 1;
+  if st.first_bad.len() < FIRST_BAD {
+    let cut = if text.len() > 100 { text.slice(0, 100) } else { text };
+    st.first_bad.push(Bad { file: file, line: line, why: why, text: cut.to_str_lossy() });
+  }
+  st
+}
+
+// One request folded in.
+pub fn add(st0: St, r: Rec, file: Str, line: Int) -> St {
+  let mut st = st0;
+  let name = route(r.path);
+  let id = match st.ids.get(name) {
+    Some(i) => i,
+    None => {
+      if st.routes.len() < MAX_ROUTES || name == "(other)" {
+        // a new route; past MAX_ROUTES the last one, "(other)", takes the rest
+        let i = st.routes.len();
+        st.ids.insert(name, i);
+        st.routes.push(name);
+        st.count.push(0);
+        st.c4.push(0);
+        st.c5.push(0);
+        st.bytes.push(0);
+        i
+      } else {
+        match st.ids.get("(other)") {
+          Some(o) => o,
+          None => {
+            let i = st.routes.len();
+            st.ids.insert("(other)", i);
+            st.routes.push("(other)");
+            st.count.push(0);
+            st.c4.push(0);
+            st.c5.push(0);
+            st.bytes.push(0);
+            i
+          }
+        }
+      }
+    }
+  };
+  st.count[id] += 1;
+  if r.status >= 500 { st.c5[id] += 1; } else if r.status >= 400 { st.c4[id] += 1; }
+  st.bytes[id] += r.bytes;
+  let h = datetime_hour(r.ts);
+  st.hours.insert(h, st.hours.get(h).unwrap_or(0) + 1);
+  if r.ms >= 0 {
+    let k = id * SHIFT + r.ms;
+    st.lat.insert(k, st.lat.get(k).unwrap_or(0) + 1);
+    if st.slow.len() < SLOWEST || r.ms > st.slow[st.slow.len() - 1].ms {
+      st.slow = slower(st.slow, Slow { ms: r.ms, method: r.method, path: r.path, status: r.status, ts: r.ts, file: file, line: line });
+    }
+  }
+  st
+}
+
+fn datetime_hour(ms: Int) -> Int { if ms >= 0 { ms / HOUR } else { (ms - HOUR + 1) / HOUR } }
+
+// `s` placed after every entry at least as slow, the list cut to SLOWEST.
+fn slower(xs: List<Slow>, s: Slow) -> List<Slow> {
+  let mut out: List<Slow> = [];
+  let mut placed = false;
+  for x in xs {
+    if !placed && s.ms > x.ms { out.push(s); placed = true; }
+    if out.len() < SLOWEST { out.push(x); }
+  }
+  if !placed && out.len() < SLOWEST { out.push(s); }
+  out.slice(0, out.len().min(SLOWEST))
+}
+
+// The route of a path: the query and fragment dropped, each segment of digits or a UUID as `:id`.
+pub fn route(path: Str) -> Str {
+  let mut p = path;
+  if let Some(q) = p.find("?") { p = p.slice(0, q); }
+  if let Some(h) = p.find("#") { p = p.slice(0, h); }
+  let segs = p.split("/");
+  if !segs.any(|s| is_id(s)) { return p; }
+  segs.map(|s| if is_id(s) { ":id" } else { s }).join("/")
+}
+
+fn is_id(s: Str) -> Bool {
+  if s.is_empty() { return false; }
+  if is_digits(s) { return true; }
+  if s.len() != 36 { return false; }
+  let b = s.to_bytes();
+  for i in 0..36 {
+    let c = b[i];
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if c != 45 { return false; }
+    } else if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) {
+      return false;
+    }
+  }
+  true
+}
+
+// One or more ASCII digits.
+pub fn is_digits(s: Str) -> Bool { !s.is_empty() && s.to_bytes().all(|c| c >= 48 && c <= 57) }
+
+// An NDJSON line: an object with `ts` (ISO 8601), `method`, `path` (from `/`), `status`
+// (100-599), `ms` and `bytes` (integers from 0; `ms` below 2^32).
+pub fn parse_ndjson(line: Str) -> Result<Rec, Str> {
+  let Ok(j) = line.parse_json() else { return Err("not JSON"); };
+  let Some(ts) = j.get_str("ts") else { return Err("no \"ts\" string"); };
+  let Some(method) = j.get_str("method") else { return Err("no \"method\" string"); };
+  let Some(path) = j.get_str("path") else { return Err("no \"path\" string"); };
+  let Some(status) = j.get_int("status") else { return Err("no \"status\" integer"); };
+  let Some(ms) = j.get_int("ms") else { return Err("no \"ms\" integer"); };
+  let Some(bytes) = j.get_int("bytes") else { return Err("no \"bytes\" integer"); };
+  let Some(t) = ts.parse_iso_utc() else { return Err("\"ts\" is not ISO 8601"); };
+  if ms < 0 { return Err("ms not 0 to 4294967295"); }
+  rec(t, method, path, status, ms, bytes)
+}
+
+fn rec(ts: Int, method: Str, path: Str, status: Int, ms: Int, bytes: Int) -> Result<Rec, Str> {
+  if !path.starts_with("/") { return Err("path does not start with /"); }
+  if status < 100 || status > 599 { return Err("status not 100-599"); }
+  if ms >= SHIFT { return Err("ms not 0 to 4294967295"); }
+  if bytes < 0 { return Err("bytes below 0"); }
+  Ok(Rec { ts: ts, method: method, path: path, status: status, ms: ms, bytes: bytes })
+}
+
+// A common log format line, `host ident user [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.0" 200 2326`,
+// optionally followed by Apache's `%D` (microseconds), which gives `ms` (rounded down).
+pub fn parse_clf(line: Str) -> Result<Rec, Str> {
+  let Some(a) = line.find(" [") else { return Err("not common log format"); };
+  let rest = line.slice(a + 2, line.len());
+  let Some(b) = rest.find("] \"") else { return Err("not common log format"); };
+  let Some(ts) = clf_time(rest.slice(0, b)) else { return Err("time is not dd/Mon/yyyy:HH:MM:SS +hhmm"); };
+  let rest2 = rest.slice(b + 3, rest.len());
+  let Some(q) = rest2.find("\" ") else { return Err("not common log format"); };
+  let req = rest2.slice(0, q).split(" ");
+  if req.len() != 3 { return Err("request is not \"METHOD PATH PROTOCOL\""); }
+  let tail = rest2.slice(q + 2, rest2.len()).split(" ");
+  if tail.len() != 2 && tail.len() != 3 { return Err("not common log format"); }
+  if !is_digits(tail[0]) || tail[0].len() != 3 { return Err("status not 100-599"); }
+  let bytes = if tail[1] == "-" { 0 } else if is_digits(tail[1]) && tail[1].len() <= 18 { tail[1].parse_int().unwrap_or(0) } else { return Err("bytes not a number or -"); };
+  let mut ms = -1;
+  if tail.len() == 3 {
+    if !is_digits(tail[2]) || tail[2].len() > 18 { return Err("%D not a number"); }
+    ms = tail[2].parse_int().unwrap_or(0) / 1000;
+  }
+  rec(ts, req[0], req[1], tail[0].parse_int().unwrap_or(0), ms, bytes)
+}
+
+const MONTHS: Str = "JanFebMarAprMayJunJulAugSepOctNovDec";
+
+// `10/Oct/2000:13:55:36 -0700` as Unix ms, through `parse_iso_utc`.
+pub fn clf_time(s: Str) -> Option<Int> {
+  if s.len() != 26 { return None; }
+  let b = s.to_bytes();
+  if !b.all(|c| c < 128) { return None; }
+  if b[2] != 47 || b[6] != 47 || b[11] != 58 || b[20] != 32 || (b[21] != 43 && b[21] != 45) { return None; }
+  let Some(m) = MONTHS.find(s.slice(3, 6)) else { return None; };
+  if m % 3 != 0 { return None; }
+  let mm = (m / 3 + 1).to_str().pad_start(2, "0");
+  let iso = s.slice(7, 11) + "-" + mm + "-" + s.slice(0, 2) + "T" + s.slice(12, 20) + s.slice(21, 24) + ":" + s.slice(24, 26);
+  iso.parse_iso_utc()
+}
+
+// The rank-`p` latency of `n` requests: the nearest-rank rule, the smallest ms with at least
+// ceil(p * n / 100) requests at or below it (`p` 1 to 100). `ms` ascending, `counts` beside it.
+pub fn percentile(ms: List<Int>, counts: List<Int>, n: Int, p: Int) -> Int {
+  let k = ((p * n + 99) / 100).max(1);
+  let mut seen = 0;
+  for i in 0..ms.len() {
+    seen += counts[i];
+    if seen >= k { return ms[i]; }
+  }
+  -1
+}
+
+fn num_or_null(x: Int) -> Json { if x < 0 { Json::Null } else { Json::Num(x) } }
+
+fn rate(a: Int, n: Int) -> Json { Json::Float(a.to_float() / n.to_float()) }
+
+pub fn to_json(st: St) -> Json {
+  let nr = st.routes.len();
+  let mut p50: List<Int> = [];
+  let mut p95: List<Int> = [];
+  let mut p99: List<Int> = [];
+  for _ in 0..nr { p50.push(-1); p95.push(-1); p99.push(-1); }
+  let mut keys = st.lat.keys();
+  keys.sort();
+  let mut i = 0;
+  while i < keys.len() {
+    let id = keys[i] / SHIFT;
+    let mut ms: List<Int> = [];
+    let mut counts: List<Int> = [];
+    let mut n = 0;
+    while i < keys.len() && keys[i] / SHIFT == id {
+      let c = st.lat.get(keys[i]).unwrap_or(0);
+      ms.push(keys[i] % SHIFT);
+      counts.push(c);
+      n += c;
+      i += 1;
+    }
+    p50[id] = percentile(ms, counts, n, 50);
+    p95[id] = percentile(ms, counts, n, 95);
+    p99[id] = percentile(ms, counts, n, 99);
+  }
+  let mut order: List<Int> = [];
+  for r in 0..nr { order.push(r); }
+  let count = st.count;
+  let names = st.routes;
+  order.sort_by(|a, b| count[a] > count[b] || (count[a] == count[b] && names[a] < names[b]));
+  let mut routes: List<Json> = [];
+  let mut requests = 0;
+  for r in order {
+    requests += count[r];
+    routes.push(Json::obj()
+      .with("route", Json::Str(names[r]))
+      .with("count", Json::Num(count[r]))
+      .with("4xx", Json::Num(st.c4[r]))
+      .with("5xx", Json::Num(st.c5[r]))
+      .with("rate_4xx", rate(st.c4[r], count[r]))
+      .with("rate_5xx", rate(st.c5[r], count[r]))
+      .with("p50", num_or_null(p50[r]))
+      .with("p95", num_or_null(p95[r]))
+      .with("p99", num_or_null(p99[r]))
+      .with("bytes", Json::Num(st.bytes[r])));
+  }
+  let mut hk = st.hours.keys();
+  hk.sort();
+  let mut hours: List<Json> = [];
+  for h in hk {
+    hours.push(Json::obj().with("hour", Json::Str((h * HOUR).iso_utc().slice(0, 13))).with("count", Json::Num(st.hours.get(h).unwrap_or(0))));
+  }
+  let slowest = st.slow.map(|s| Json::obj()
+    .with("ms", Json::Num(s.ms))
+    .with("method", Json::Str(s.method))
+    .with("path", Json::Str(s.path))
+    .with("status", Json::Num(s.status))
+    .with("ts", Json::Str(s.ts.iso_utc()))
+    .with("file", Json::Str(s.file))
+    .with("line", Json::Num(s.line)));
+  let first_bad = st.first_bad.map(|b| Json::obj()
+    .with("file", Json::Str(b.file))
+    .with("line", Json::Num(b.line))
+    .with("why", Json::Str(b.why))
+    .with("text", Json::Str(b.text)));
+  let files = st.files.map(|f| Json::obj()
+    .with("file", Json::Str(f.name))
+    .with("format", Json::Str(f.format))
+    .with("lines", Json::Num(f.lines))
+    .with("requests", Json::Num(f.requests))
+    .with("bad", Json::Num(f.bad)));
+  Json::obj()
+    .with("requests", Json::Num(requests))
+    .with("bad_lines", Json::Num(st.bad))
+    .with("files", Json::Arr(files))
+    .with("routes", Json::Arr(routes))
+    .with("hours", Json::Arr(hours))
+    .with("slowest", Json::Arr(slowest))
+    .with("first_bad", Json::Arr(first_bad))
+}
+
+pub fn to_html(doc: Json) -> Result<Str, Str> {
+  let t = template::parse(PAGE).map_err(|e| "page template: " + template::err_to_str(e))?;
+  template::render(t, doc).map_err(|e| "page template: " + template::err_to_str(e))
+}
+
+const PAGE: Str = r#"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Access log report</title>
+<style>
+body { font: 14px/1.4 system-ui, sans-serif; margin: 2em; color: #222; }
+table { border-collapse: collapse; margin-bottom: 2em; }
+th, td { padding: 2px 8px; border-bottom: 1px solid #ddd; text-align: right; }
+th:first-child, td:first-child { text-align: left; }
+</style>
+<h1>Access log report</h1>
+<p>{{requests}} requests, {{bad_lines}} bad lines.</p>
+<h2>Files</h2>
+<table>
+<tr><th>File</th><th>Format</th><th>Lines</th><th>Requests</th><th>Bad</th></tr>
+{{#files}}<tr><td>{{file}}</td><td>{{format}}</td><td>{{lines}}</td><td>{{requests}}</td><td>{{bad}}</td></tr>
+{{/files}}</table>
+<h2>Routes</h2>
+<table>
+<tr><th>Route</th><th>Requests</th><th>4xx</th><th>5xx</th><th>p50 ms</th><th>p95 ms</th><th>p99 ms</th><th>Bytes</th></tr>
+{{#routes}}<tr><td>{{route}}</td><td>{{count}}</td><td>{{4xx}}</td><td>{{5xx}}</td><td>{{#p50}}{{p50}}{{/p50}}</td><td>{{#p95}}{{p95}}{{/p95}}</td><td>{{#p99}}{{p99}}{{/p99}}</td><td>{{bytes}}</td></tr>
+{{/routes}}</table>
+<h2>Slowest requests</h2>
+<table>
+<tr><th>Path</th><th>ms</th><th>Method</th><th>Status</th><th>Time</th><th>Where</th></tr>
+{{#slowest}}<tr><td>{{path}}</td><td>{{ms}}</td><td>{{method}}</td><td>{{status}}</td><td>{{ts}}</td><td>{{file}}:{{line}}</td></tr>
+{{/slowest}}</table>
+<h2>Requests per hour (UTC)</h2>
+<table>
+<tr><th>Hour</th><th>Requests</th></tr>
+{{#hours}}<tr><td>{{hour}}</td><td>{{count}}</td></tr>
+{{/hours}}</table>
+<h2>Bad lines</h2>
+{{^first_bad}}<p>None.</p>{{/first_bad}}
+<table>
+{{#first_bad}}<tr><td>{{file}}:{{line}}</td><td>{{why}}</td><td><code>{{text}}</code></td></tr>
+{{/first_bad}}</table>
+"#;

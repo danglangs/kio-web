@@ -1,0 +1,13 @@
+// An access-log report over logs of any size: every `*.log` under `logs` read in pieces with
+// `read_range`, never whole. Writes report.json and report.html to `out`; prints the number of
+// requests counted.
+//   kio run logstats.kio --grants logstats.grants
+mod report;
+
+fn main(logs: Dir, out: Dir) -> Result<Int, Str> {
+  let st = report::read_all(logs, report::PIECE)?;
+  let doc = report::to_json(st);
+  out.write("report.json", (doc.to_json() + "\n").to_bytes()).map_err(|e| "report.json: " + e.to_str())?;
+  out.write("report.html", report::to_html(doc)?.to_bytes()).map_err(|e| "report.html: " + e.to_str())?;
+  Ok(doc.get_int("requests").unwrap_or(0))
+}

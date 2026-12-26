@@ -1,0 +1,2 @@
+--dir logs=testdata:ro
+--dir out=out
