@@ -46,6 +46,11 @@ plant '[x](no-such.md)' "missing file" "docs/guide.md: link to missing file: no-
 plant '[x](#no-such-anchor)' "missing anchor" "guide.html: #no-such-anchor (no #no-such-anchor)"
 plant '[x](first-job.md#no-such-anchor)' "anchor elsewhere" "guide.html: first-job.html#no-such-anchor (no #no-such-anchor)"
 plant 'see [x](#no-such-anchor) and [y](#nor-this)' "each listed" "guide.html: #no-such-anchor (no #no-such-anchor)
+guide.html: #nor-this (no #nor-this)"
+# kio prints the error one link per line, each after the first indented
+want "listed as lines" "$("$KIO" run sitegen.kio --dir repo="$tmp/bad:ro" --dir out="$tmp/out" 2>&1 >/dev/null | grep -A2 '^error: ')" \
+    "error: broken links:
+  guide.html: #no-such-anchor (no #no-such-anchor)
   guide.html: #nor-this (no #nor-this)"
 echo "ok: $n checks"
 status=0

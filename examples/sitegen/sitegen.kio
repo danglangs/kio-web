@@ -24,9 +24,9 @@ fn main(repo: Dir, out: Dir) -> Result<Int, Str> {
     for e in r.errors { errors.push(ps[i].src + ": " + e); }
     outs.push(site::Out { name: ps[i].out, html: site::page(tpl, ps[i], r.html)? });
   }
-  if !errors.is_empty() { return Err("build:\n  " + errors.join("\n  ")); }
+  if !errors.is_empty() { return Err("build:\n" + errors.join("\n")); }
   let bad = site::check(outs, site::copies().map(|c| c.out));
-  if !bad.is_empty() { return Err("broken links:\n  " + bad.join("\n  ")); }
+  if !bad.is_empty() { return Err("broken links:\n" + bad.join("\n")); }
   for o in outs { out.write(o.name, o.html.to_bytes()).map_err(|e| o.name + ": " + e.to_str())?; }
   for c in site::copies() {
     if let Some(slash) = c.out.rfind("/") {
