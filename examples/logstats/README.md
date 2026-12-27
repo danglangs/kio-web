@@ -21,7 +21,7 @@ out <── report.json, report.html (libs/template) ┘
 ## Rules
 
 - **Files**: every name ending `.log` under `logs`, subdirectories included, in `Dir.list`'s order (sorted by bytes, a directory as `name/`). Each file's format is set by its first non-empty line: `{` starts NDJSON, anything else is the common log format.
-- **NDJSON**: an object with `ts` (ISO 8601, as `Str.parse_iso_utc` reads it), `method`, `path` (from `/`), `status` (100-599), `ms` and `bytes` (integers from 0; `ms` below 2^32).
+- **NDJSON**: an object with `ts` (ISO 8601, as `Str.parse_iso_utc` reads it), `method`, `path` (from `/`), `status` (100-599), `ms` and `bytes` (integers from 0).
 - **Common log format**: `host ident user [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.0" 200 2326`, `-` for no bytes, optionally followed by Apache's `%D` (microseconds, rounded down to ms). Without `%D` a request has no latency: it counts everywhere but percentiles and the slowest. The combined format's referer and user agent make a bad line.
 - **Lines**: split at `\n`, a `\r` before it dropped; a last line without `\n` counts. An empty line, one that is not UTF-8, one over 64 KB (never held whole) or one that breaks the rules above is a bad line.
 - **Routes**: the path without query or fragment, each segment of ASCII digits or a UUID (8-4-4-4-12 hex) as `:id`: `/api/users/<uuid>/orders/7?x=1` is `/api/users/:id/orders/:id`; `/static/12.png` stays. Past 1,000 routes the rest count as `(other)`. Sorted by requests, then route.

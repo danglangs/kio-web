@@ -7,13 +7,15 @@ pub const MAX_LINE: Int = 65536;    // a longer line is a bad line, never held w
 pub const MAX_ROUTES: Int = 1000;   // routes past these count as "(other)"
 pub const SLOWEST: Int = 10;
 pub const FIRST_BAD: Int = 5;
-const SHIFT: Int = 4294967296;      // a latency key is route * SHIFT + ms
 const HOUR: Int = 3600000;
 
 pub enum Format { Ndjson, Clf }
 
 // One request. `ms` is -1 when the line has none (the common log format without `%D`).
 pub struct Rec { ts: Int, method: Str, path: Str, status: Int, ms: Int, bytes: Int }
+
+// A latency key: a route's id and a latency in ms.
+pub struct K { route: Int, ms: Int }
 
 pub struct Slow { ms: Int, method: Str, path: Str, status: Int, ts: Int, file: Str, line: Int }
 pub struct Bad { file: Str, line: Int, why: Str, text: Str }
@@ -26,7 +28,7 @@ pub struct St {
   c4: List<Int>,
   c5: List<Int>,
   bytes: List<Int>,
-  lat: HashMap<Int, Int>,     // route * SHIFT + ms -> requests
+  lat: HashMap<K, Int>,       // (route, ms) -> requests
   hours: HashMap<Int, Int>,   // hours since the epoch -> requests
   slow: List<Slow>,
   bad: Int,
@@ -170,7 +172,7 @@ pub fn add(st0: St, r: Rec, file: Str, line: Int) -> St {
   let h = hour_of(r.ts);
   st.hours.insert(h, st.hours.get(h).unwrap_or(0) + 1);
   if r.ms >= 0 {
-    let k = id * SHIFT + r.ms;
+    let k = K { route: id, ms: r.ms };
     st.lat.insert(k, st.lat.get(k).unwrap_or(0) + 1);
     if st.slow.len() < SLOWEST || r.ms > st.slow[st.slow.len() - 1].ms {
       st.slow = slower(st.slow, Slow { ms: r.ms, method: r.method, path: r.path, status: r.status, ts: r.ts, file: file, line: line });
@@ -223,7 +225,7 @@ fn is_id(s: Str) -> Bool {
 pub fn is_digits(s: Str) -> Bool { !s.is_empty() && s.to_bytes().all(|c| c >= 48 && c <= 57) }
 
 // An NDJSON line: an object with `ts` (ISO 8601), `method`, `path` (from `/`), `status`
-// (100-599), `ms` and `bytes` (integers from 0; `ms` below 2^32).
+// (100-599), `ms` and `bytes` (integers from 0).
 pub fn parse_ndjson(line: Str) -> Result<Rec, Str> {
   let Ok(j) = line.parse_json() else { return Err("not JSON"); };
   let Some(ts) = j.get_str("ts") else { return Err("no \"ts\" string"); };
@@ -233,14 +235,13 @@ pub fn parse_ndjson(line: Str) -> Result<Rec, Str> {
   let Some(ms) = j.get_int("ms") else { return Err("no \"ms\" integer"); };
   let Some(bytes) = j.get_int("bytes") else { return Err("no \"bytes\" integer"); };
   let Some(t) = ts.parse_iso_utc() else { return Err("\"ts\" is not ISO 8601"); };
-  if ms < 0 { return Err("ms not 0 to 4294967295"); }
+  if ms < 0 { return Err("ms below 0"); }
   rec(t, method, path, status, ms, bytes)
 }
 
 fn rec(ts: Int, method: Str, path: Str, status: Int, ms: Int, bytes: Int) -> Result<Rec, Str> {
   if !path.starts_with("/") { return Err("path does not start with /"); }
   if status < 100 || status > 599 { return Err("status not 100-599"); }
-  if ms >= SHIFT { return Err("ms not 0 to 4294967295"); }
   if bytes < 0 { return Err("bytes below 0"); }
   Ok(Rec { ts: ts, method: method, path: path, status: status, ms: ms, bytes: bytes })
 }
@@ -305,20 +306,19 @@ pub fn to_json(st: St) -> Json {
   let mut p95: List<Int> = [];
   let mut p99: List<Int> = [];
   for _ in 0..nr { p50.push(-1); p95.push(-1); p99.push(-1); }
-  let mut keys = st.lat.keys();
-  keys.sort();
-  let mut i = 0;
-  while i < keys.len() {
-    let id = keys[i] / SHIFT;
-    let mut ms: List<Int> = [];
+  // Each route's distinct latencies, sorted, and the requests at each.
+  let mut per: List<List<Int>> = [];
+  for _ in 0..nr { per.push([]); }
+  for k in st.lat.keys() { per[k.route].push(k.ms); }
+  for id in 0..nr {
+    let mut ms = per[id];
+    ms.sort();
     let mut counts: List<Int> = [];
     let mut n = 0;
-    while i < keys.len() && keys[i] / SHIFT == id {
-      let c = st.lat.get(keys[i]).unwrap_or(0);
-      ms.push(keys[i] % SHIFT);
+    for m in ms {
+      let c = st.lat.get(K { route: id, ms: m }).unwrap_or(0);
       counts.push(c);
       n += c;
-      i += 1;
     }
     p50[id] = percentile(ms, counts, n, 50);
     p95[id] = percentile(ms, counts, n, 95);

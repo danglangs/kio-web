@@ -50,8 +50,8 @@ fn ndjson_lines() {
   assert_eq(report::parse_ndjson("{\"ts\":\"x\",\"method\":\"GET\",\"path\":\"/a\",\"status\":200,\"ms\":1,\"bytes\":1}").unwrap_err(), "\"ts\" is not ISO 8601");
   assert_eq(report::parse_ndjson("{\"ts\":\"2026-11-20\",\"method\":\"GET\",\"path\":\"a\",\"status\":200,\"ms\":1,\"bytes\":1}").unwrap_err(), "path does not start with /");
   assert_eq(report::parse_ndjson("{\"ts\":\"2026-11-20\",\"method\":\"GET\",\"path\":\"/\",\"status\":600,\"ms\":1,\"bytes\":1}").unwrap_err(), "status not 100-599");
-  assert_eq(report::parse_ndjson("{\"ts\":\"2026-11-20\",\"method\":\"GET\",\"path\":\"/\",\"status\":200,\"ms\":-1,\"bytes\":1}").unwrap_err(), "ms not 0 to 4294967295");
-  assert_eq(report::parse_ndjson("{\"ts\":\"2026-11-20\",\"method\":\"GET\",\"path\":\"/\",\"status\":200,\"ms\":4294967296,\"bytes\":1}").unwrap_err(), "ms not 0 to 4294967295");
+  assert_eq(report::parse_ndjson("{\"ts\":\"2026-11-20\",\"method\":\"GET\",\"path\":\"/\",\"status\":200,\"ms\":-1,\"bytes\":1}").unwrap_err(), "ms below 0");
+  assert_eq(report::parse_ndjson("{\"ts\":\"2026-11-20\",\"method\":\"GET\",\"path\":\"/\",\"status\":200,\"ms\":4294967296,\"bytes\":1}").unwrap().ms, 4294967296);
 }
 
 #[test]

@@ -3,7 +3,7 @@
 Reads each file whole; the same report, key for key (README, Rules)."""
 import calendar, json, os, re, sys, time
 
-MAX_LINE, MAX_ROUTES, SLOWEST, FIRST_BAD, SHIFT = 65536, 1000, 10, 5, 1 << 32
+MAX_LINE, MAX_ROUTES, SLOWEST, FIRST_BAD = 65536, 1000, 10, 5
 MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec"
 ISO = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2}))?\Z")
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
@@ -60,8 +60,6 @@ def rec(ts, method, path, status, ms, b):
         raise ValueError("path does not start with /")
     if status < 100 or status > 599:
         raise ValueError("status not 100-599")
-    if ms >= SHIFT:
-        raise ValueError("ms not 0 to 4294967295")
     if b < 0:
         raise ValueError("bytes below 0")
     return (ts, method, path, status, ms, b)
@@ -86,7 +84,7 @@ def parse_ndjson(line):
     if t is None:
         raise ValueError('"ts" is not ISO 8601')
     if vals[4] < 0:
-        raise ValueError("ms not 0 to 4294967295")
+        raise ValueError("ms below 0")
     return rec(t, *vals[1:])
 
 
