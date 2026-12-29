@@ -78,6 +78,24 @@ fn clf_lines() {
   assert_eq(report::detect("10.0.0.1 - -"), report::Format::Clf);
 }
 
+#[test]
+fn combined_lines() {
+  let c = report::parse_clf("127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] \"GET /apache_pb.gif HTTP/1.0\" 200 2326 \"http://www.example.com/start.html\" \"Mozilla/4.08 [en] (Win98; I ;Nav)\"").unwrap();
+  assert_eq(c.path, "/apache_pb.gif");
+  assert_eq(c.status, 200);
+  assert_eq(c.bytes, 2326);
+  assert_eq(c.ms, -1);
+  let e = report::parse_clf("h - - [10/Oct/2000:13:55:36 -0700] \"GET /a HTTP/1.1\" 404 - \"-\" \"curl \\\"8\\\" x\" 2500").unwrap();
+  assert_eq(e.status, 404);
+  assert_eq(e.bytes, 0);
+  assert_eq(e.ms, 2);
+  assert_eq(report::parse_clf("h - - [10/Oct/2000:13:55:36 -0700] \"GET / HTTP/1.0\" 200 1 \"-\" \"curl").unwrap_err(), "referer and user agent are not two quoted fields");
+  assert_eq(report::parse_clf("h - - [10/Oct/2000:13:55:36 -0700] \"GET / HTTP/1.0\" 200 1 \"-\"").unwrap_err(), "referer and user agent are not two quoted fields");
+  assert_eq(report::parse_clf("h - - [10/Oct/2000:13:55:36 -0700] \"GET / HTTP/1.0\" 200 1 \"-\" \"ua\" x").unwrap_err(), "%D not a number");
+  assert_eq(report::parse_clf("h - - [10/Oct/2000:13:55:36 -0700] \"GET / HTTP/1.0\" 200 1 \"-\" ").unwrap_err(), "referer and user agent are not two quoted fields");
+  assert_eq(report::parse_clf("h - - [10/Oct/2000:13:55:36 -0700] \"GET / HTTP/1.0\" 200 1 2 \"-\" \"ua\"").unwrap_err(), "not common log format");
+}
+
 // testdata/logs: an NDJSON file (a CRLF line, an empty line, four bad lines, no final line end)
 // and a common log format one in a subdirectory; notes.txt is not read.
 #[test]

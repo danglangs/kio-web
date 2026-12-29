@@ -99,6 +99,27 @@ def clf_time(s):
     return iso_ms("%s-%02d-%sT%s%s:%s" % (s[7:11], m // 3 + 1, s[0:2], s[12:20], s[21:24], s[24:26]))
 
 
+def quoted_end(s, i):
+    if i >= len(s) or s[i] != '"':
+        return None
+    j = i + 1
+    while j < len(s):
+        if s[j] == "\\":
+            j += 2
+        elif s[j] == '"':
+            return j + 1
+        else:
+            j += 1
+    return None
+
+
+def referer_agent_end(s, i):
+    e = quoted_end(s, i)
+    if e is None or e >= len(s) or s[e] != " ":
+        return None
+    return quoted_end(s, e + 1)
+
+
 def parse_clf(line):
     a = line.find(" [")
     if a < 0:
@@ -117,7 +138,16 @@ def parse_clf(line):
     req = rest2[:q].split(" ")
     if len(req) != 3:
         raise ValueError('request is not "METHOD PATH PROTOCOL"')
-    tail = rest2[q + 2:].split(" ")
+    t = rest2[q + 2:]
+    c = t.find(' "')
+    if c >= 0:
+        if len(t[:c].split(" ")) != 2:
+            raise ValueError("not common log format")
+        e = referer_agent_end(t, c + 1)
+        if e is None:
+            raise ValueError("referer and user agent are not two quoted fields")
+        t = t[:c] + t[e:]
+    tail = t.split(" ")
     if len(tail) not in (2, 3):
         raise ValueError("not common log format")
     if not digits(tail[0]) or len(tail[0]) != 3:
