@@ -1,4 +1,5 @@
 // Extracts the zip `name` from `archive` into `out`, or with `mode` `list` lists it. Every entry
+// (trial: kio review on v0.1.42; not merged)
 // is checked before anything is written (names, encryption, methods, declared sizes); each entry
 // is decoded and its CRC-32 checked before it is written, so a bad entry leaves nothing of itself.
 //   kio run unzip.kio --grants unzip.grants
