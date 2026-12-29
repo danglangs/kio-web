@@ -173,7 +173,8 @@ start
 stripe "$ev" 200 '{"duplicate":true}'
 stripe '{"id":"evt_g","type":"other.thing"}' 200 'received'
 # The log: one line per accepted event, in the form `<id> <type> <outcome>` (under --listen `req N: ` first).
-got=$(sed 's/^req [0-9]*: //' "$store/app.log" | head -2)
+# Under load a slow request's line can land after the next one's, so the first two in either order.
+got=$(sed 's/^req [0-9]*: //' "$store/app.log" | head -2 | sort)
 [ "$got" = "evt_1 payment_intent.succeeded notified
 evt_2 other.thing stored" ] || { echo "FAIL log start:"; cat "$store/app.log"; exit 1; }
 for line in 'evt_a payment_intent.succeeded notified' 'evt_b charge.refunded notified' 'evt_f customer.created stored' \
@@ -192,12 +193,15 @@ evt_g other.thing stored" ] || { echo "FAIL log after restart"; cat "$store/app.
 n=$((n + 7))
 # The chat: one message per new notifying event (evt_1, a, b, c, d), none for replays, none for
 # other types, each with the Authorization the host injects (the stand-in answers 401 without it).
-wait_for 'five chat messages' 5 sh -c "grep -c . '$events'"
+# A slow notify retried by a later request (logged `retried`) may reach the chat twice: delivery is at
+# least once.
+retried=$(grep -c ' retried$' "$store/app.log" || true)
+wait_for 'five chat messages' $((5 + retried)) sh -c "grep -c . '$events'"
 for line in 'OK	{"text":"Payment succeeded: $12.34 USD from cus_x"}' 'OK	{"text":"Payment succeeded: $0.05 EUR from cus_a"}' \
     'OK	{"text":"Refund: $1.00 USD to cus_b"}' 'OK	{"text":"Payment succeeded: $0.00 USD from cus_c"}' 'OK	{"text":"Refund: $999.99 JPY to cus_d"}'; do
     grep -qxF "$line" "$events" || { echo "FAIL chat lacks: $line"; chat; exit 1; }
 done
-[ "$(grep -c . "$events")" = 5 ] || { echo "FAIL extra chat messages"; chat; exit 1; }
+[ "$(grep -c . "$events")" = $((5 + retried)) ] || { echo "FAIL extra chat messages"; chat; exit 1; }
 n=$((n + 6))
 # ok_ev ID TYPE CENTS CUSTOMER: a signed new notifying event, answered 200 {"received":true}.
 ev_of() { printf '{"id":"%s","type":"%s","data":{"object":{"amount":%s,"currency":"usd","customer":"%s"}}}' "$1" "$2" "$3" "$4"; }
