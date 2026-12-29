@@ -1,4 +1,0 @@
-# examples/filedrop/tests.grants with paths from the repository root, where the kio review job runs.
-# Keep in step with that file.
---dir conf=examples/filedrop/conf:ro
---hmac login=file:examples/filedrop/testdata/login.key

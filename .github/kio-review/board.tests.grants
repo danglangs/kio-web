@@ -1,6 +1,0 @@
-# examples/board/tests.grants with paths from the repository root, where the kio review job runs.
-# Keep in step with that file.
---dir conf=examples/board/conf:ro
---hmac login=file:examples/board/testdata/login.key
---hmac csrf=file:examples/board/testdata/csrf.key
---db-mb 1

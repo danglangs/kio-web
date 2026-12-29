@@ -1,6 +1,6 @@
 # kio review on every pull request, one job per app with kio tests. It runs the pull request's code
-# (inside kio's sandbox) with a read-only token and no secrets. kio-review-comment.yml posts the
-# summary. From kiolang's examples/action.
+# (inside kio's sandbox) with a read-only token and no secrets. kio-review-comment.yml posts
+# every job's summary in one comment. From kiolang's examples/action.
 name: kio review
 on: pull_request
 permissions:
@@ -14,79 +14,75 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Paths are from the repository root, where the review runs; grants files' paths are read
-        # from there too, so tests whose grants name files use the copies in .github/kio-review/.
-        # A suite.kio test root is an --entry. etl is left out: kio-review v0.1.41's review.py
-        # stops with KeyError 'grant' on its review (a not_checked.methods row with no grant).
+        # Each job runs kio in examples/APP, so paths here and in grants files are relative to
+        # it, as in a local run. A suite.kio test root is an --entry.
         include:
           - app: agent-tools
-            program: examples/agent-tools/query.kio
-            tests: .github/kio-review/agent-tools.tests.grants
-            # main's grants file leaves out `args` (kio mcp passes it) and the action has no way to
-            # add `--value` after `--grants`, so query.kio's grants are not bound here.
+            program: query.kio
+            grants: query.grants
+            grant-args: --value args={} # kio mcp passes args per call
+            tests: tests.grants
             args: >-
-              --entry validate.kio --entry-grants examples/agent-tools/validate.grants --value args={} --entry-test-grants .github/kio-review/agent-tools.tests.grants
-              --entry render.kio --entry-grants examples/agent-tools/render.grants --value args={} --entry-test-grants .github/kio-review/agent-tools.tests.grants
-              --entry filediff.kio --entry-grants examples/agent-tools/filediff.grants --value args={} --entry-test-grants .github/kio-review/agent-tools.tests.grants
-              --entry schedule.kio --entry-grants examples/agent-tools/schedule.grants --value args={} --entry-test-grants .github/kio-review/agent-tools.tests.grants
+              --entry validate.kio --entry-grants validate.grants --value args={} --entry-test-grants tests.grants
+              --entry render.kio --entry-grants render.grants --value args={} --entry-test-grants tests.grants
+              --entry filediff.kio --entry-grants filediff.grants --value args={} --entry-test-grants tests.grants
+              --entry schedule.kio --entry-grants schedule.grants --value args={} --entry-test-grants tests.grants
           - app: board
-            program: examples/board/server.kio
-            grants: examples/board/server.grants
-            args: --entry suite.kio --entry-test-grants .github/kio-review/board.tests.grants
+            program: server.kio
+            grants: server.grants
+            args: --entry suite.kio --entry-test-grants tests.grants
+          - app: etl
+            program: import.kio
+            grants: import.grants
+            args: --entry suite.kio --entry-test-grants tests.grants
           - app: filedrop
-            program: examples/filedrop/server.kio
-            grants: examples/filedrop/server.grants
-            args: --entry suite.kio --entry-test-grants .github/kio-review/filedrop.tests.grants
+            program: server.kio
+            grants: server.grants
+            args: --entry suite.kio --entry-test-grants tests.grants
           - app: flow
-            program: examples/flow/app.kio
-            grants: examples/flow/app.grants
-            tests: examples/flow/test.grants
-            args: --entry worker.kio --entry-grants examples/flow/worker.grants --entry-test-grants examples/flow/test.grants
+            program: app.kio
+            grants: app.grants
+            tests: test.grants
+            args: --entry worker.kio --entry-grants worker.grants --entry-test-grants test.grants
           - app: logstats
-            program: examples/logstats/logstats.kio
-            grants: examples/logstats/logstats.grants
-            args: --entry suite.kio --entry-test-grants .github/kio-review/logstats.tests.grants
+            program: logstats.kio
+            grants: logstats.grants
+            args: --entry suite.kio --entry-test-grants tests.grants
           - app: monitor
-            program: examples/monitor/server.kio
-            grants: examples/monitor/server.grants
-            args: --entry suite.kio --entry-test-grants .github/kio-review/monitor.tests.grants
+            program: server.kio
+            grants: server.grants
+            args: --entry suite.kio --entry-test-grants tests.grants
           - app: search
-            program: examples/search/site.kio
-            grants: examples/search/site.grants
-            args: --entry suite.kio --entry-test-grants .github/kio-review/search.tests.grants
+            program: site.kio
+            grants: site.grants
+            args: --entry suite.kio --entry-test-grants tests.grants
           - app: shortlinks
-            program: examples/shortlinks/server.kio
-            grants: examples/shortlinks/server.grants
-            args: --entry suite.kio --entry-test-grants .github/kio-review/shortlinks.tests.grants
+            program: server.kio
+            grants: server.grants
+            args: --entry suite.kio --entry-test-grants tests.grants
           - app: sitegen
-            program: examples/sitegen/sitegen.kio
-            grants: examples/sitegen/sitegen.grants
+            program: sitegen.kio
+            grants: sitegen.grants
             args: --entry suite.kio
           - app: unzip
-            program: examples/unzip/unzip.kio
-            grants: examples/unzip/unzip.grants
-            args: --entry suite.kio --entry-test-grants .github/kio-review/unzip.tests.grants
+            program: unzip.kio
+            grants: unzip.grants
+            args: --entry suite.kio --entry-test-grants tests.grants
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }} # NEW is the head; OLD is the base commit
           fetch-depth: 0 # the base's files are read from git
           persist-credentials: false
-      - uses: danglangs/kiolang@1e7d382dfb1d88122b6231ad182ff2d63a9d25f8 # v0.1.41
+      - uses: danglangs/kiolang@a13e965ca1d9bfe6780b6affb9770d1fb9160890 # v0.1.42
         with:
-          kio-version: v0.1.41
-          kio-sha256: cb1f2f0a38e257471f9a424bc087a0f9ae80329dcad1b5ad6803f9fec5c33d5b # v0.1.41, kio-x86_64-unknown-linux-musl.tar.gz
+          kio-version: v0.1.42
+          kio-sha256: 79486bcdc8e3a231147cb716024d9d0e893d202025994c53e83078b9dff84d49 # v0.1.42, kio-x86_64-unknown-linux-musl.tar.gz
+          working-directory: examples/${{ matrix.app }}
           program: ${{ matrix.program }}
           grants: ${{ matrix.grants }}
+          grant-args: ${{ matrix.grant-args }}
           tests: ${{ matrix.tests }}
           args: ${{ matrix.args }}
-          policy: .github/kio-review.policy # read at the base, so a pull request cannot loosen it
-      # The action's artifact is named kio-review in every job; this one names the app, for
-      # kio-review-comment.yml.
-      - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: kio-review-${{ matrix.app }}
-          path: ${{ runner.temp }}/kio-review/summary.md
-          if-no-files-found: ignore
-          retention-days: 14
+          policy: .github/kio-review.policy # from the repository root, read at the base, so a pull request cannot loosen it
+          artifact-name: kio-review-${{ matrix.app }} # kio-review-comment.yml matches it to job `review (APP)`

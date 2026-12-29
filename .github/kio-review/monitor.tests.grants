@@ -1,8 +1,0 @@
-# examples/monitor/tests.grants with paths from the repository root, where the kio review job runs.
-# Keep in step with that file.
---dir conf=examples/monitor/conf:ro
---http target=fake:examples/monitor/target.http
---http hook=fake:examples/monitor/hook.http
---http-methods hook=POST
---http-record hook=sent
---hmac key=file:examples/monitor/test.key
