@@ -5,7 +5,7 @@
 mod zip;
 mod inflate;
 
-fn main(archive: Dir, out: Dir, name: Value, mode: Value) -> Result<Str, Str> {
+fn main(archive: Dir, out: Dir, name: Value, mode: Value, log: Log) -> Result<Str, Str> {
   let file = name.get();
   let m = mode.get();
   if m != "extract" && m != "list" { return Err("mode must be `extract` or `list`, not " + zip::quote(m)); }
@@ -34,6 +34,7 @@ fn main(archive: Dir, out: Dir, name: Value, mode: Value) -> Result<Str, Str> {
     }
     if !e.name.ends_with("/") {
       out.write(e.name, b).map_err(|x| "entry " + zip::quote(e.name) + ": " + x.to_str())?;
+      let _ = log.write("extracted " + zip::printable(e.name) + " " + e.size.to_str() + " bytes");
       files += 1;
       bytes += e.size;
     }
