@@ -1,8 +1,9 @@
-# kio-review-comment.yml: posts kio-review.yml's summaries on the pull request in one comment,
-# from each kio-review-APP artifact of the run. It runs from the default branch after the review
-# finishes and never checks out or runs the pull request's code. A pull request can change the
-# review workflow, so it can write anything into the artifacts: they are untrusted text, the pull
-# request is found from the event, and a pull request that changes .github/ gets no summary.
+# .github/workflows/kio-review-comment.yml (optional): posts kio-review.yml's summary on the pull
+# request, from each kio-review* artifact of the run (one per job in a matrix). It runs from the
+# default branch after the review finishes and never checks out or runs the pull request's code.
+# A pull request can change the review workflow, so it can write anything into the artifacts:
+# they are untrusted text, the pull request is found from the event, and a pull request that
+# changes .github/ gets no summary.
 name: kio review comment
 on:
   workflow_run:
@@ -32,11 +33,35 @@ jobs:
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           python3 -I - <<'EOF'
-          import json, os, re, stat, subprocess, sys, tempfile, urllib.parse
+          import json, os, re, stat, subprocess, sys, tempfile, unicodedata, urllib.parse
           env = os.environ
           repo, sha = env["REPO"], env["HEAD_SHA"]
           MARKER = "<!-- kio-review -->"
-          UNSAFE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+          HIDDEN = {0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0, 0xFFFC}
+
+          def safe(s):
+              """S with each control (but newline and tab), format (zero-width, bidi, tag), private,
+              unassigned or surrogate character, line or paragraph separator, variation selector or blank
+              filler as `?`, and at most 2 combining marks in a row (review.py's safe())."""
+              out, marks = [], 0
+              for ch in s:
+                  o, cat = ord(ch), unicodedata.category(ch)
+                  if ch in "\n\t":
+                      out.append(ch)
+                      marks = 0
+                  elif cat[0] == "C" or cat in ("Zl", "Zp") or o in HIDDEN or 0x180B <= o <= 0x180F or 0xFE00 <= o <= 0xFE0F or 0xE0100 <= o <= 0xE01EF:
+                      out.append("?")
+                      marks = 0
+                  elif cat in ("Mn", "Me"):
+                      marks += 1
+                      if marks <= 2:
+                          out.append(ch)
+                      elif marks == 3:
+                          out.append("?")
+                  else:
+                      out.append(ch)
+                      marks = 0
+              return "".join(out)
 
           def gh(*args, check=True):
               return subprocess.run(["gh", *args], capture_output=True, text=True, check=check)
@@ -92,7 +117,7 @@ jobs:
           # capped, only summary.md read, and only up to a cap.
           ART = re.compile(r"kio-review(-[A-Za-z0-9_.-]{1,79})?")
           MAX_ARTIFACTS, MAX_BYTES, BODY = 30, 50 * 1024 * 1024, 55000
-          SAME_AUTHOR = "tests and properties were written by the same author as the code unless stated"
+          COLLAPSIBLE = "### Kio review: OK\n<!-- kio-review: collapsible -->\n"
           CUT = "\n.. cut here (the artifact has it all)"
 
           def summary_of(name):
@@ -101,8 +126,10 @@ jobs:
               p = os.path.join(d, "summary.md")
               if not stat.S_ISREG(os.lstat(p).st_mode):
                   raise OSError(f"{name}: summary.md is not a regular file")
+              # BODY characters are at most 4 * BODY bytes: read that much and more, so a longer
+              # summary is longer than BODY characters and block() cuts it with CUT.
               with open(p, "rb") as f:
-                  return UNSAFE.sub("?", f.read(BODY).decode("utf-8", errors="replace"))
+                  return safe(f.read(4 * BODY + 4).decode("utf-8", errors="replace"))
 
           try:
               if not re.fullmatch(r"[0-9]+", env["RUN_ID"]):
@@ -119,8 +146,8 @@ jobs:
                   raise OSError(f"{len(sizes)} kio-review artifacts, {sum(sizes.values())} bytes: over {MAX_ARTIFACTS} or {MAX_BYTES}")
               texts = {n: summary_of(n) for n in sorted(sizes)}
               # The run's jobs, so a job that uploaded nothing (cancelled, killed) is named.
-              jobs = [r.partition("\t") for r in gh("api", "--paginate", f"repos/{repo}/actions/runs/{env['RUN_ID']}/jobs?per_page=100", "--jq",
-                                                    '.jobs[] | [.name, (.conclusion // .status // "unknown")] | @tsv').stdout.splitlines()]
+              jobs = [(r.split("\t") + ["", ""])[:3] for r in gh("api", "--paginate", f"repos/{repo}/actions/runs/{env['RUN_ID']}/jobs?per_page=100", "--jq",
+                                                                  '.jobs[] | [.name, (.conclusion // .status // "unknown"), .html_url] | @tsv').stdout.splitlines()]
           except (OSError, subprocess.CalledProcessError) as e:
               post(f"No review summary for {sha}.")
               sys.exit(f"no review summary: {e}")
@@ -129,9 +156,10 @@ jobs:
               return n[len("kio-review-"):] if n != "kio-review" else n
 
           def plain(text):
-              """An OK summary with nothing to read: no Why, Authority exactly `no change in
-              authority` (and the grants bind line), Not checked only the same-author line."""
-              if not text.startswith("### Kio review: OK\n"):
+              """An OK summary with nothing new to read: line 2 is review.py's collapsible marker
+              (every Not checked line standing, RV6; text from the review is inside the fence
+              below it), and, checked again here, no Why and Authority `no change in authority`."""
+              if not text.startswith(COLLAPSIBLE):
                   return False
               secs, cur = {}, None
               for line in text.split("\n"):
@@ -144,14 +172,16 @@ jobs:
                       secs[cur] = []
                   else:
                       cur = None
-              a = secs.get("Authority") or []
-              return ("Why" not in secs and a[:1] == ["no change in authority"] and len(a) <= 2
-                      and all(x.startswith("grants bind main: ") for x in a[1:]) and secs.get("Not checked") == [SAME_AUTHOR])
+              return "Why" not in secs and (secs.get("Authority") or [])[:1] == ["no change in authority"]
 
-          missing = []
-          for name, _, conclusion in jobs:
+          missing, link = [], {}
+          for name, conclusion, url in jobs:
               m = re.fullmatch(r".*\((.*)\)", name)
               tokens = [t.strip() for t in m.group(1).split(",")] if m else []
+              # Each artifact's job summary, when the API gives a job of this run.
+              for n in texts:
+                  if (label(n) == name or label(n) in tokens) and re.fullmatch(re.escape(env["RUN_URL"]) + r"/job/[0-9]+", url):
+                      link.setdefault(n, url)
               if len(jobs) == 1 and len(texts) == 1:
                   continue
               if not any(label(n) == name or label(n) in tokens for n in texts):
@@ -175,7 +205,9 @@ jobs:
           ok = [n for n, t in texts.items() if plain(t)]
           bad = [n for n, t in texts.items() if n not in ok and not t.startswith("### Kio review: OK\n")]
           okfull = [n for n in texts if n not in ok and n not in bad]
-          lines = ([f"OK: {', '.join(f'`{label(n)}`' for n in ok)}"] if ok else []) + missing
+          # An OK app links its job summary (the run's page when the API gave no job).
+          ok_link = {n: link.get(n, env["RUN_URL"]) for n in ok}
+          lines = ([f"OK: {', '.join(f'[`{label(n)}`]({ok_link[n]})' for n in ok)}"] if ok else []) + missing
           heads = {n: f"**`{label(n)}`**, the review job's summary, as text:" for n in bad + okfull}
           left = BODY - sum(len(x) + 2 for x in lines) - sum(len(h) + 2 * len(fence(texts[n])) + len(CUT) + 16 for n, h in heads.items())
           caps = {}
