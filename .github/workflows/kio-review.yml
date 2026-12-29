@@ -1,4 +1,4 @@
-# kio review on every pull request, one job per app with kio tests. It runs the pull request's code
+# kio review on every pull request, one job per app with a program or grants file. It runs the pull request's code
 # (inside kio's sandbox) with a read-only token and no secrets. kio-review-comment.yml posts
 # every job's summary in one comment. From kiolang's examples/action.
 name: kio review
@@ -15,7 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         # Each job runs kio in examples/APP, so paths here and in grants files are relative to
-        # it, as in a local run. A suite.kio test root is an --entry.
+        # it, as in a local run. A suite.kio test root is an --entry, and so is every other
+        # program with a main, with the grants file it runs with (agent-tools: tools.json's) and
+        # a --value for each one its run passes on the command line.
         include:
           - app: agent-tools
             program: query.kio
@@ -27,23 +29,51 @@ jobs:
               --entry render.kio --entry-grants render.grants --value args={} --entry-test-grants tests.grants
               --entry filediff.kio --entry-grants filediff.grants --value args={} --entry-test-grants tests.grants
               --entry schedule.kio --entry-grants schedule.grants --value args={} --entry-test-grants tests.grants
+          - app: hello
+            program: app.kio
+          - app: kvnotes
+            program: app.kio
+          - app: links
+            program: app.kio
+            grants: app.grants
+            args: --entry set_token.kio
+          - app: notes
+            program: app.kio
+          - app: payhook
+            program: app.kio
+            grants: app.grants
+          - app: sqlnotes
+            program: app.kio
+          - app: ws
+            program: app.kio
+            args: --entry set_token.kio
           - app: board
             program: server.kio
             grants: server.grants
-            args: --entry suite.kio --entry-test-grants tests.grants
+            args: >-
+              --entry suite.kio --entry-test-grants tests.grants
+              --entry token.kio --entry-grants token.grants --value sub=NAME
+              --entry migrate.kio
           - app: etl
             program: import.kio
             grants: import.grants
-            args: --entry suite.kio --entry-test-grants tests.grants
+            args: --entry suite.kio --entry-test-grants tests.grants --entry migrate.kio
           - app: filedrop
             program: server.kio
             grants: server.grants
-            args: --entry suite.kio --entry-test-grants tests.grants
+            args: >-
+              --entry suite.kio --entry-test-grants tests.grants
+              --entry token.kio --entry-grants token.grants --value sub=NAME
+              --entry migrate.kio
           - app: flow
             program: app.kio
             grants: app.grants
             tests: test.grants
-            args: --entry worker.kio --entry-grants worker.grants --entry-test-grants test.grants
+            args: >-
+              --entry worker.kio --entry-grants worker.grants --entry-test-grants test.grants
+              --entry cli.kio --entry-grants cli.grants --value cmd=counts
+              --entry token.kio
+              --entry migrate.kio
           - app: logstats
             program: logstats.kio
             grants: logstats.grants
@@ -51,15 +81,24 @@ jobs:
           - app: monitor
             program: server.kio
             grants: server.grants
-            args: --entry suite.kio --entry-test-grants tests.grants
+            args: >-
+              --entry suite.kio --entry-test-grants tests.grants
+              --entry checker.kio --entry-grants checker.grants
+              --entry notifier.kio --entry-grants notifier.grants
+              --entry migrate.kio
           - app: search
             program: site.kio
             grants: site.grants
-            args: --entry suite.kio --entry-test-grants tests.grants
+            args: >-
+              --entry suite.kio --entry-test-grants tests.grants
+              --entry index.kio --entry-grants index.grants
           - app: shortlinks
             program: server.kio
             grants: server.grants
-            args: --entry suite.kio --entry-test-grants tests.grants
+            args: >-
+              --entry suite.kio --entry-test-grants tests.grants
+              --entry token.kio --entry-grants token.grants --value sub=NAME --value role=client
+              --entry migrate.kio
           - app: sitegen
             program: sitegen.kio
             grants: sitegen.grants
