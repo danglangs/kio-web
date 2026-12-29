@@ -247,7 +247,8 @@ fn rec(ts: Int, method: Str, path: Str, status: Int, ms: Int, bytes: Int) -> Res
 }
 
 // A common log format line, `host ident user [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.0" 200 2326`,
-// optionally followed by Apache's `%D` (microseconds), which gives `ms` (rounded down).
+// optionally followed by Apache's combined format's `"referer" "user agent"` (skipped), then by
+// Apache's `%D` (microseconds), which gives `ms` (rounded down).
 pub fn parse_clf(line: Str) -> Result<Rec, Str> {
   let Some(a) = line.find(" [") else { return Err("not common log format"); };
   let rest = line.slice(a + 2, line.len());
@@ -257,7 +258,13 @@ pub fn parse_clf(line: Str) -> Result<Rec, Str> {
   let Some(q) = rest2.find("\" ") else { return Err("not common log format"); };
   let req = rest2.slice(0, q).split(" ");
   if req.len() != 3 { return Err("request is not \"METHOD PATH PROTOCOL\""); }
-  let tail = rest2.slice(q + 2, rest2.len()).split(" ");
+  let mut t = rest2.slice(q + 2, rest2.len());
+  if let Some(c) = t.find(" \"") {
+    if t.slice(0, c).split(" ").len() != 2 { return Err("not common log format"); }
+    let Some(e) = referer_agent_end(t.to_bytes(), c + 1) else { return Err("referer and user agent are not two quoted fields"); };
+    t = t.slice(0, c) + t.slice(e, t.len());
+  }
+  let tail = t.split(" ");
   if tail.len() != 2 && tail.len() != 3 { return Err("not common log format"); }
   if !is_digits(tail[0]) || tail[0].len() != 3 { return Err("status not 100-599"); }
   let bytes = if tail[1] == "-" { 0 } else if is_digits(tail[1]) && tail[1].len() <= 18 { tail[1].parse_int().unwrap_or(0) } else { return Err("bytes not a number or -"); };
@@ -267,6 +274,23 @@ pub fn parse_clf(line: Str) -> Result<Rec, Str> {
     ms = tail[2].parse_int().unwrap_or(0) / 1000;
   }
   rec(ts, req[0], req[1], tail[0].parse_int().unwrap_or(0), ms, bytes)
+}
+
+// The end of `"referer" "user agent"` starting at `b[i]`, a `\"` inside a field escaped.
+fn referer_agent_end(b: Bytes, i: Int) -> Option<Int> {
+  let e = quoted_end(b, i)?;
+  if e >= b.len() || b[e] != 32 { return None; }
+  quoted_end(b, e + 1)
+}
+
+// The index after the closing quote of the field opening at `b[i]`.
+fn quoted_end(b: Bytes, i: Int) -> Option<Int> {
+  if i >= b.len() || b[i] != 34 { return None; }
+  let mut j = i + 1;
+  while j < b.len() {
+    if b[j] == 92 { j += 2; } else if b[j] == 34 { return Some(j + 1); } else { j += 1; }
+  }
+  None
 }
 
 const MONTHS: Str = "JanFebMarAprMayJunJulAugSepOctNovDec";
