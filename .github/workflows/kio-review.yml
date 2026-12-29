@@ -81,3 +81,12 @@ jobs:
           tests: ${{ matrix.tests }}
           args: ${{ matrix.args }}
           policy: .github/kio-review.policy # read at the base, so a pull request cannot loosen it
+      # The action's artifact is named kio-review in every job; this one names the app, for
+      # kio-review-comment.yml.
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kio-review-${{ matrix.app }}
+          path: ${{ runner.temp }}/kio-review/summary.md
+          if-no-files-found: ignore
+          retention-days: 14

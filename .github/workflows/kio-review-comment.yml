@@ -75,18 +75,33 @@ jobs:
               post("This pull request changes .github/ (or more files than the API lists); no review summary shown.")
               sys.exit(0)
 
-          try:
+          # One artifact per app, kio-review-APP (kio-review.yml's matrix): the action's own
+          # artifact is named kio-review in every job, so it cannot tell the apps apart.
+          def summary_of(name, cap):
               d = tempfile.mkdtemp(dir=env.get("RUNNER_TEMP"))
-              gh("run", "download", env["RUN_ID"], "--repo", repo, "--name", "kio-review", "--dir", d)
+              gh("run", "download", env["RUN_ID"], "--repo", repo, "--name", name, "--dir", d)
               p = os.path.join(d, "summary.md")
               if not stat.S_ISREG(os.lstat(p).st_mode):
                   raise OSError("summary.md is not a regular file")
               with open(p, "rb") as f:
-                  text = f.read(60000).decode("utf-8", errors="replace")
+                  return UNSAFE.sub("?", f.read(cap).decode("utf-8", errors="replace"))
+
+          try:
+              names = sorted({n for n in gh("api", "--paginate", f"repos/{repo}/actions/runs/{env['RUN_ID']}/artifacts?per_page=100",
+                                           "--jq", ".artifacts[].name").stdout.split()
+                             if re.fullmatch(r"kio-review-[a-z0-9-]{1,40}", n)})
+              if not names:
+                  raise OSError("no kio-review-APP artifact")
+              texts = {n[len("kio-review-"):]: summary_of(n, 60000) for n in names[:30]}
           except (OSError, subprocess.CalledProcessError) as e:
               post(f"No review summary for {sha}.")
               sys.exit(f"no review summary: {e}")
-          text = UNSAFE.sub("?", text)
-          fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)
-          post(f"The review job's summary, as text:\n\n{fence}text\n{text}\n{fence}")
+          ok = [a for a, t in texts.items() if t.startswith("### Kio review: OK\n")]
+          rest = [(a, t) for a, t in texts.items() if a not in ok]
+          parts = [f"OK: {', '.join(ok)}"] if ok else []
+          for app, text in rest:
+              text = text[: 55000 // len(rest)]
+              fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)
+              parts.append(f"**{app}**, the review job's summary, as text:\n\n{fence}text\n{text}\n{fence}")
+          post("\n\n".join(parts))
           EOF
