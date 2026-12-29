@@ -1,0 +1,5 @@
+# examples/agent-tools/tests.grants with paths from the repository root, where the kio review job runs.
+# Keep in step with that file.
+--dir data=examples/agent-tools/data:ro
+--dir schemas=examples/agent-tools/schemas:ro
+--dir files=examples/agent-tools/files:ro

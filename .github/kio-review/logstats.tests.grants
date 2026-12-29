@@ -1,0 +1,5 @@
+# examples/logstats/tests.grants with paths from the repository root, where the kio review job runs.
+# Keep in step with that file.
+--dir logs=examples/logstats/testdata/logs:ro
+--dir long=examples/logstats/testdata/long:ro
+--calls 100000
