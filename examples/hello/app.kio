@@ -9,3 +9,4 @@ fn main(req: Incoming, res: Outgoing, public: Dir) -> Result<(), WebErr> {
     };
     web::send(res, out)
 }
+// status workflow check (throwaway)
