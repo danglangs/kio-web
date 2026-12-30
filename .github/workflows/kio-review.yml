@@ -2,7 +2,9 @@
 # (inside kio's sandbox) with a read-only token and no secrets. kio-review-comment.yml posts
 # every job's summary in one comment. From kiolang's examples/action.
 name: kio review
-on: pull_request
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited] # edited: a retarget reviews against the new base
 permissions:
   contents: read
 env:
@@ -10,6 +12,7 @@ env:
 jobs:
   review:
     name: review (${{ matrix.app }})
+    if: github.event.action != 'edited' || github.event.changes.base # an edit of the title or body is not reviewed
     runs-on: ubuntu-24.04 # the pinned z3 needs glibc 2.39
     strategy:
       fail-fast: false
@@ -113,10 +116,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }} # NEW is the head; OLD is the base commit
           fetch-depth: 0 # the base's files are read from git
           persist-credentials: false
-      - uses: danglangs/kiolang@3d8afdc56162ef8dd22d3c0df67955edef468fbc # v0.1.44
+      - uses: danglangs/kiolang@367ebde2cbb6ed26b8206e484e62725d3b4a99d7 # v0.1.45
         with:
-          kio-version: v0.1.44
-          kio-sha256: 0a2552e4435e4909b2f7214d573297aadbaaf2b33603fa6b94e9f9895b905af6 # v0.1.44, kio-x86_64-unknown-linux-musl.tar.gz
+          kio-version: v0.1.45
+          kio-sha256: d53b01cf666b50d07c41c5347a9338b317699dabf80c65a08eb3f4ef89a540da # v0.1.45, kio-x86_64-unknown-linux-musl.tar.gz
           working-directory: examples/${{ matrix.app }}
           program: ${{ matrix.program }}
           grants: ${{ matrix.grants }}
@@ -124,4 +127,5 @@ jobs:
           tests: ${{ matrix.tests }}
           args: ${{ matrix.args }}
           policy: .github/kio-review.policy # from the repository root, read at the base, so a pull request cannot loosen it
+          review-required: pass # kio-review-status.yml holds the `kio review` status until approved
           artifact-name: kio-review-${{ matrix.app }} # kio-review-comment.yml matches it to job `review (APP)`

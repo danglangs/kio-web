@@ -3,3 +3,5 @@
 allow = contracts.ensures_added  # a new ensures is more evidence; a new requires is reviewed
 fuel_growth = 10                 # a test whose fuel grows over 10% fails the step
 # A growth limit with `allow = tests.removed` is refused: a renamed test is not compared.
+# A changed file outside every app's directory needs approval; these do not:
+unreviewed_ok = *.md LICENSE-*
