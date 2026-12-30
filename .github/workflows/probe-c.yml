@@ -1,0 +1,11 @@
+name: probe c concurrency
+on:
+  pull_request_target:
+    types: [edited]
+concurrency:
+  group: probe-c-${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha }}
+jobs:
+  p:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
