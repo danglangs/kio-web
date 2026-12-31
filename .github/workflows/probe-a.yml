@@ -1,9 +1,0 @@
-name: probe a minimal
-on:
-  pull_request_target:
-    types: [edited]
-jobs:
-  p:
-    runs-on: ubuntu-24.04
-    steps:
-      - run: echo ok
