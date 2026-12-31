@@ -116,10 +116,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }} # NEW is the head; OLD is the base commit
           fetch-depth: 0 # the base's files are read from git
           persist-credentials: false
-      - uses: danglangs/kiolang@367ebde2cbb6ed26b8206e484e62725d3b4a99d7 # v0.1.45
+      - uses: danglangs/kiolang@aaf143e48954896742c8ee221ee651cd55b21a88 # v0.1.46
         with:
-          kio-version: v0.1.45
-          kio-sha256: d53b01cf666b50d07c41c5347a9338b317699dabf80c65a08eb3f4ef89a540da # v0.1.45, kio-x86_64-unknown-linux-musl.tar.gz
+          kio-version: v0.1.46
+          kio-sha256: db867287944876bafb53f3ef34c5f6ca61d13d21b7b1ba31de42dc3d523c4e03 # v0.1.46, kio-x86_64-unknown-linux-musl.tar.gz
           working-directory: examples/${{ matrix.app }}
           program: ${{ matrix.program }}
           grants: ${{ matrix.grants }}
