@@ -5,3 +5,8 @@ fuel_growth = 10                 # a test whose fuel grows over 10% fails the st
 # A growth limit with `allow = tests.removed` is refused: a renamed test is not compared.
 # A changed file outside every app's directory needs approval; these do not:
 unreviewed_ok = *.md LICENSE-*
+# Grants an agent may add without a person (kio-review-status.yml approves them); anything else,
+# a secret, or a removed limit or --audit still needs the label:
+envelope = --dir *=conf:ro
+envelope = --dir *=data:ro
+envelope = --timeout <= 10
